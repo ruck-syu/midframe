@@ -1,0 +1,89 @@
+#!/bin/bash
+# Builds, packages and signs build/Midframe.app.
+#
+# Signing (first match wins):
+#   SIGN_IDENTITY=...           see below
+#   local identity              if scripts/setup-local-signing.sh has been run: a self-signed
+#                               identity that stays stable across rebuilds, so macOS keeps the
+#                               Screen Recording permission (this Mac only)
+#   otherwise                   ad-hoc signature (macOS asks for permission again after every
+#                               rebuild; avoid)
+#   SIGN_IDENTITY="Developer ID Application: Name (TEAMID)"
+#                               real signature with hardened runtime + secure timestamp
+#   NOTARY_PROFILE=<profile>    also notarize and staple (needs SIGN_IDENTITY; create the profile
+#                               once with `xcrun notarytool store-credentials <profile>`)
+#
+# Output: build/Midframe.app and build/Midframe-<version>.zip
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+VERSION="$(cat VERSION)"
+BUILD="$(date +%Y%m%d%H%M)"
+APP="build/Midframe.app"
+IDENTITY="${SIGN_IDENTITY:--}"
+LOCAL_KEYCHAIN="$HOME/Library/Keychains/midframe-signing.keychain-db"
+LOCAL_NAME="Midframe Local Signing"
+KEYCHAIN_ARGS=()
+if [[ -z "${SIGN_IDENTITY:-}" && -f "$LOCAL_KEYCHAIN" ]]; then
+    security unlock-keychain -p midframe-local "$LOCAL_KEYCHAIN"
+    IDENTITY="$(security find-identity -p codesigning "$LOCAL_KEYCHAIN" | awk -v n="\"$LOCAL_NAME\"" '$0 ~ n {print $2; exit}')"
+    KEYCHAIN_ARGS=(--keychain "$LOCAL_KEYCHAIN")
+fi
+
+echo "==> Building release binary"
+swift build -c release --arch arm64
+BIN="$(swift build -c release --arch arm64 --show-bin-path)/Midframe"
+
+echo "==> Rendering icon"
+mkdir -p build
+if [[ ! -f build/AppIcon.icns || scripts/make-icon.swift -nt build/AppIcon.icns ]]; then
+    ICONSET="build/AppIcon.iconset"
+    rm -rf "$ICONSET"; mkdir -p "$ICONSET"
+    swift scripts/make-icon.swift build/icon-1024.png
+    for s in 16 32 128 256 512; do
+        sips -z $s $s build/icon-1024.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
+        sips -z $((s * 2)) $((s * 2)) build/icon-1024.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$ICONSET" -o build/AppIcon.icns
+    rm -rf "$ICONSET"
+fi
+
+echo "==> Assembling $APP"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN" "$APP/Contents/MacOS/Midframe"
+cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD/" Packaging/Info.plist > "$APP/Contents/Info.plist"
+plutil -lint "$APP/Contents/Info.plist" >/dev/null
+
+if [[ "$IDENTITY" == "-" ]]; then
+    echo "==> Signing (ad-hoc — run scripts/setup-local-signing.sh to keep permissions across rebuilds)"
+    codesign --force --options runtime --sign - "$APP"
+elif [[ ${#KEYCHAIN_ARGS[@]} -gt 0 ]]; then
+    echo "==> Signing ($LOCAL_NAME)"
+    codesign --force --options runtime "${KEYCHAIN_ARGS[@]}" --sign "$IDENTITY" "$APP"
+else
+    echo "==> Signing ($IDENTITY)"
+    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
+fi
+codesign --verify --strict --verbose=2 "$APP"
+
+ZIP="build/Midframe-$VERSION.zip"
+rm -f "$ZIP"
+ditto -c -k --keepParent "$APP" "$ZIP"
+
+if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+    if [[ -z "${SIGN_IDENTITY:-}" ]]; then
+        echo "error: notarization needs SIGN_IDENTITY (a Developer ID Application certificate)" >&2
+        exit 1
+    fi
+    echo "==> Notarizing"
+    xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$APP"
+    rm -f "$ZIP"
+    ditto -c -k --keepParent "$APP" "$ZIP"
+    spctl --assess --type execute --verbose "$APP"
+fi
+
+echo "==> Done: $APP ($VERSION, build $BUILD)"
+echo "    $ZIP"

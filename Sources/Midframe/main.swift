@@ -1,0 +1,163 @@
+import AppKit
+
+enum TargetSpec {
+    case list
+    case window(CGWindowID)
+    case app(String)
+    case display(Int)
+    case displayID(CGDirectDisplayID)
+    case selftest
+}
+
+/// What is being watched/played; tunes how frames are generated.
+enum ContentType: String, CaseIterable {
+    /// Interpolates camera motion (pans) only; hand-drawn frames are never morphed. Steady pacing.
+    case anime
+    /// Full per-pixel motion interpolation, strict matching, lowest-latency pacing.
+    case games
+    /// Full per-pixel motion interpolation, tolerant of film grain/compression. Steady pacing.
+    case video
+
+    var label: String {
+        switch self {
+        case .anime: return "Anime"
+        case .games: return "Games"
+        case .video: return "Movies & Shows"
+        }
+    }
+
+    /// Video content plays against audio, so a steady delay (a fixed A/V offset) matters more
+    /// than shaving latency.
+    var steadyPacing: Bool { self != .games }
+
+    /// Scales the colour-match thresholds: grain and compression noise make exact matches rare.
+    var matchTolerance: Float {
+        switch self {
+        case .games: return 1.0
+        case .anime: return 1.5
+        case .video: return 2.5
+        }
+    }
+}
+
+struct Options {
+    var target: TargetSpec = .list
+    /// Output frames per source frame. 1 = passthrough, 2/3 = interpolate, 0 = auto (fill refresh rate).
+    var multiplier = 0
+    var content: ContentType = .games
+    var debugFlow = false
+    /// 1 = native resolution, 0.5 = half (¼ of the pixels; much less GPU, softer image).
+    var renderScale = 1.0
+    var modeName: String { multiplier == 0 ? "auto" : "\(multiplier)x" }
+    var showHUD = true
+    var logStats = false
+}
+
+let usage = """
+midframe — screen-capture frame generation prototype
+
+USAGE:
+  midframe                          (no arguments) menu bar app with a settings window
+  midframe list                     List capturable displays and windows
+  midframe window <window-id>       Overlay a single window (id from `list`)
+  midframe app <name>               Overlay the largest window of an app (name substring or bundle id)
+  midframe display [index]          Overlay a whole display (default 0)
+  midframe selftest                 Offscreen accuracy + timing test of the interpolator
+
+OPTIONS:
+  --content <anime|games|video>     anime: smooth camera pans, never morph drawings
+                                    games: full motion interpolation, lowest latency (default)
+                                    video: movies/shows; tolerant of grain, steady A/V delay
+  --mode <1|2|3|auto>               1 = passthrough, 2/3 = frame multiplier,
+                                    auto = generate a frame for every display refresh (default)
+  --show-flow                       Tint generated frames by motion direction/magnitude
+  --half-res                        Process at half resolution (~4x less GPU, softer image;
+                                    not available for games)
+  --no-hud                          Hide the stats overlay
+  --log                             Print stats to stdout every 0.5 s
+  -h, --help                        Show this help
+
+Quit with Ctrl-C or the "MF" menu bar item.
+"""
+
+func parseArgs() -> Options {
+    var opts = Options()
+    var args = Array(CommandLine.arguments.dropFirst())
+    func fail(_ msg: String) -> Never {
+        fputs("error: \(msg)\n\n\(usage)\n", stderr)
+        exit(2)
+    }
+    var positional: [String] = []
+    while !args.isEmpty {
+        let a = args.removeFirst()
+        switch a {
+        case "-h", "--help":
+            print(usage); exit(0)
+        case "--no-hud":
+            opts.showHUD = false
+        case "--log":
+            opts.logStats = true
+        case "--mode":
+            guard let a = args.first else { fail("--mode expects 1, 2, 3 or auto") }
+            if a == "auto" { opts.multiplier = 0 }
+            else if let v = Int(a), (1...3).contains(v) { opts.multiplier = v }
+            else { fail("--mode expects 1, 2, 3 or auto") }
+            args.removeFirst()
+        case "--show-flow":
+            opts.debugFlow = true
+        case "--half-res":
+            opts.renderScale = 0.5
+        case "--content":
+            guard let a = args.first, let c = ContentType(rawValue: a) else { fail("--content expects anime, games or video") }
+            args.removeFirst()
+            opts.content = c
+        default:
+            if a.hasPrefix("-") { fail("unknown option \(a)") }
+            positional.append(a)
+        }
+    }
+    guard let cmd = positional.first else { print(usage); exit(2) }
+    let rest = Array(positional.dropFirst())
+    switch cmd {
+    case "list":
+        opts.target = .list
+    case "window":
+        guard let s = rest.first, let id = UInt32(s) else { fail("window expects a numeric window id") }
+        opts.target = .window(CGWindowID(id))
+    case "app":
+        guard !rest.isEmpty else { fail("app expects a name") }
+        opts.target = .app(rest.joined(separator: " "))
+    case "display":
+        let idx = rest.first.flatMap(Int.init) ?? 0
+        opts.target = .display(idx)
+    case "selftest":
+        opts.target = .selftest
+    default:
+        fail("unknown command \(cmd)")
+    }
+    if opts.content == .games && opts.renderScale != 1 {
+        fputs("note: --half-res is ignored for games (native resolution only)\n", stderr)
+        opts.renderScale = 1
+    }
+    return opts
+}
+
+// No arguments (e.g. launched from Finder) → menu bar app with a settings window.
+// Arguments → command-line mode. Ignore flags the system or Xcode may inject.
+let cliArgs = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-psn_") && !$0.hasPrefix("-NS") && !$0.hasPrefix("-Apple") }
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    if cliArgs.isEmpty {
+        let delegate = GUIAppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    } else {
+        let options = parseArgs()
+        signal(SIGINT) { _ in exit(0) }
+        let delegate = CLIAppDelegate(options: options)
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}
