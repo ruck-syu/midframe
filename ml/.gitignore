@@ -1,0 +1,11 @@
+.venv/
+data/
+third_party/
+runs/
+exports/
+__pycache__/
+*.pyc
+kaggle/ckpt_ds_*/
+kaggle/code_ds/*.tar.gz
+*.pt
+*.mlpackage/

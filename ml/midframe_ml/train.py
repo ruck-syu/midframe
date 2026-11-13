@@ -1,0 +1,303 @@
+"""Train MidNet by distillation from RIFE 4.25 plus real in-between frames.
+
+Built for free GPU tiers (Kaggle, Colab): resumable from run/last.pt, stops cleanly before a
+--hours budget runs out, float16 mixed precision on T4/P100 (bfloat16 where supported), and JPEGs
+decoded on the GPU so a 2–4 core VM doesn't starve it.
+
+Each batch mixes two kinds of samples:
+  * t = 0.5 with the real middle frame as the target (ground truth from the video), and
+  * random t in (0.05, 0.95) with RIFE's output as the target (3× and Auto need arbitrary phases).
+Losses: Charbonnier + Laplacian-pyramid L1 on the synthesized frame, plus matching RIFE's flows and
+blend mask (weight decays over training so the student can surpass the teacher on real frames).
+
+    python -m midframe_ml.train --data data/triplets --run runs/v1 --steps 100000 --batch 32
+"""
+from __future__ import annotations
+
+import os
+
+# Apple GPUs (MPS) lack grid_sample's backward pass; let PyTorch run that one op on the CPU.
+# Only matters for local smoke tests — real training runs on CUDA.
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
+import argparse
+import json
+import math
+import random
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image
+from torch.utils.data import DataLoader, Dataset
+
+from .rife_teacher import RIFETeacher
+from .student import MidNet, count_params, synthesize
+
+
+# ----------------------------------------------------------------------------- data
+
+class Triplets(Dataset):
+    """Yields the three JPEGs of a triplet as raw bytes; decoding/augmentation run on the device."""
+
+    def __init__(self, root: Path, split: str, contents: set[str] | None = None):
+        self.root = root
+        rows = [json.loads(l) for l in (root / "manifest.jsonl").read_text().splitlines() if l.strip()]
+        self.rows = [r for r in rows if r["split"] == split and (not contents or r["content"] in contents)]
+        if not self.rows:
+            raise SystemExit(f"no {split} triplets in {root}")
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, i):
+        return [torch.frombuffer(bytearray((self.root / p).read_bytes()), dtype=torch.uint8)
+                for p in self.rows[i]["frames"]]
+
+
+def collate(batch):
+    return batch   # list of [a, b, c] byte tensors
+
+
+def decode(batch, device, crop: int | None):
+    """Decode a batch of triplets on `device` (nvJPEG on CUDA) → three (B,3,H,W) float tensors.
+    Training: random crop, flips and time reversal, identical across each triplet."""
+    from torchvision.io import decode_jpeg
+
+    flat = [x for trip in batch for x in trip]
+    if device.type == "cuda":
+        imgs = decode_jpeg(flat, device=device)
+    else:
+        imgs = [im.to(device) for im in decode_jpeg(flat)]
+    out = [[], [], []]
+    for k in range(len(batch)):
+        a, b, c = imgs[3 * k: 3 * k + 3]
+        _, h, w = a.shape
+        if crop:
+            y, x = random.randint(0, h - crop), random.randint(0, w - crop)
+            a, b, c = (t[:, y:y + crop, x:x + crop] for t in (a, b, c))
+            if random.random() < 0.5:
+                a, b, c = (t.flip(2) for t in (a, b, c))
+            if random.random() < 0.1:
+                a, b, c = (t.flip(1) for t in (a, b, c))
+            if random.random() < 0.5:
+                a, c = c, a
+        else:
+            a, b, c = (t[:, : h - h % 32, : w - w % 32] for t in (a, b, c))
+        for j, t in enumerate((a, b, c)):
+            out[j].append(t)
+    return [torch.stack(o).float() / 255 for o in out]
+
+
+# ----------------------------------------------------------------------------- losses
+
+def charbonnier(x, y, eps=1e-3):
+    return torch.sqrt((x - y) ** 2 + eps * eps).mean()
+
+
+def laplacian_loss(x, y, levels=4):
+    loss = 0.0
+    for _ in range(levels):
+        xd, yd = F.avg_pool2d(x, 2), F.avg_pool2d(y, 2)
+        loss = loss + (
+            (x - F.interpolate(xd, size=x.shape[-2:], mode="bilinear", align_corners=False))
+            - (y - F.interpolate(yd, size=y.shape[-2:], mode="bilinear", align_corners=False))
+        ).abs().mean()
+        x, y = xd, yd
+    return loss
+
+
+def psnr(x, y):
+    return (10 * torch.log10(1.0 / F.mse_loss(x.clamp(0, 1), y).clamp_min(1e-10))).item()
+
+
+# ----------------------------------------------------------------------------- training
+
+def pick_device(name: str) -> torch.device:
+    if name != "auto":
+        return torch.device(name)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+@torch.no_grad()
+def evaluate(student, teacher, loader, device, max_batches=40):
+    student.eval()
+    s, te, cf, n = 0.0, 0.0, 0.0, 0
+    for i, raw in enumerate(loader):
+        if i >= max_batches:
+            break
+        a, b, c = decode(raw, device, None)
+        t = torch.full((a.shape[0], 1, 1, 1), 0.5, device=device)
+        flow, mask = student(a, c, t)
+        out, _, _ = synthesize(a, c, flow, mask)
+        s += psnr(out, b)
+        te += psnr(teacher(a, c, 0.5)[2], b)
+        cf += psnr((a + c) / 2, b)
+        n += 1
+    student.train()
+    return s / n, te / n, cf / n
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--data", type=Path, default=Path("data/triplets"))
+    ap.add_argument("--teacher", type=Path, default=Path("third_party/rife425/flownet.pkl"))
+    ap.add_argument("--run", type=Path, required=True)
+    ap.add_argument("--steps", type=int, default=100_000)
+    ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--crop", type=int, default=256)
+    ap.add_argument("--lr", type=float, default=4e-4)
+    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("--contents", default="", help="only these content types, e.g. anime,video (fine-tuning)")
+    ap.add_argument("--init", type=Path, help="start from this checkpoint (fine-tuning)")
+    ap.add_argument("--widths", default="24,48,96,128,160",
+                    help="MidNet channel widths per level (base: 24,48,96,128,160; M: 32,64,128,176,224)")
+    ap.add_argument("--eval-every", type=int, default=2000)
+    ap.add_argument("--log-every", type=int, default=100)
+    ap.add_argument("--save-every", type=int, default=500)
+    ap.add_argument("--hours", type=float, default=0, help="stop and checkpoint after this long (0 = no limit)")
+    a = ap.parse_args()
+    started = time.time()
+
+    device = pick_device(a.device)
+    torch.manual_seed(0)
+    random.seed(0)
+    a.run.mkdir(parents=True, exist_ok=True)
+    contents = set(filter(None, a.contents.split(","))) or None
+
+    if device.type != "cuda":
+        a.workers = 0   # macOS spawns DataLoader workers (slow/fragile); decoding is cheap at smoke-test size
+    train_ds = Triplets(a.data, "train", contents)
+    val_ds = Triplets(a.data, "val", contents)
+    loader = DataLoader(train_ds, batch_size=a.batch, shuffle=True, num_workers=a.workers, collate_fn=collate,
+                        drop_last=True, persistent_workers=a.workers > 0)
+    # A fixed, evenly spread validation subset so scores are comparable across runs.
+    val_idx = list(range(0, len(val_ds), max(1, len(val_ds) // 40)))[:40]
+    val_loader = DataLoader(torch.utils.data.Subset(val_ds, val_idx), batch_size=1, collate_fn=collate)
+
+    widths = tuple(int(w) for w in a.widths.split(","))
+    student = MidNet(widths).to(device)
+    if a.init:
+        student.load_state_dict(torch.load(a.init, map_location="cpu", weights_only=True)["student"])
+    teacher = RIFETeacher(a.teacher).to(device)
+    opt = torch.optim.AdamW(student.parameters(), lr=a.lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: min(1.0, s / 1000) * 0.5 * (1 + math.cos(math.pi * min(s, a.steps) / a.steps)))
+    amp = device.type == "cuda"
+    # Native bfloat16 only (Ampere+). On T4/P100 PyTorch reports bf16 as "supported" via slow
+    # emulation, which also disables loss scaling; use float16 + GradScaler there instead.
+    native_bf16 = amp and torch.cuda.get_device_capability()[0] >= 8
+    amp_dtype = torch.bfloat16 if native_bf16 else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=amp and amp_dtype == torch.float16)
+
+    best, step = -1.0, 0
+    resume = a.run / "last.pt"
+    if resume.exists():
+        ck = torch.load(resume, map_location="cpu", weights_only=False)
+        if tuple(ck.get("widths", widths)) != widths:
+            raise SystemExit(f"checkpoint was trained with widths {ck['widths']}, not {widths}")
+        student.load_state_dict(ck["student"])
+        if "opt" in ck:
+            opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"]); scaler.load_state_dict(ck["scaler"])
+        step, best = ck["step"], ck.get("best", -1.0)
+        print(f"resumed from {resume} at step {step} (best {best:.2f} dB)", flush=True)
+
+    def save(path):
+        torch.save({"student": student.state_dict(), "widths": widths, "opt": opt.state_dict(),
+                    "sched": sched.state_dict(), "scaler": scaler.state_dict(), "step": step, "best": best}, path)
+
+    print(f"widths {widths} | device {device} | student {count_params(student) / 1e6:.2f}M params | "
+          f"{len(train_ds)} train / {len(val_ds)} val triplets", flush=True)
+
+    print(f"mixed precision: {amp_dtype if amp else 'off'}", flush=True)
+    t0 = time.time()
+    out_of_time = False
+    bad_steps = 0
+    log = (a.run / "log.jsonl").open("a")
+    while step < a.steps and not out_of_time:
+        for raw in loader:
+            if step >= a.steps:
+                break
+            if a.hours and time.time() - started > a.hours * 3600:
+                save(a.run / "last.pt")
+                print(f"time budget reached at step {step}; checkpoint saved, resume with the same command",
+                      flush=True)
+                out_of_time = True
+                break
+            x0, xm, x1 = decode(raw, device, a.crop)
+            bsz = x0.shape[0]
+            # Half the batch at t = 0.5 against the real frame, half at random t against RIFE.
+            t = torch.rand(bsz, device=device) * 0.9 + 0.05
+            real = torch.rand(bsz, device=device) < 0.5
+            t = torch.where(real, torch.full_like(t, 0.5), t).view(bsz, 1, 1, 1)
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
+                t_flow, t_mask, t_img = teacher(x0, x1, t)
+            t_flow, t_mask, t_img = t_flow.float(), t_mask.float(), t_img.float()
+            if not (torch.isfinite(t_flow).all() and torch.isfinite(t_img).all()):
+                t_flow, t_mask, t_img = teacher(x0, x1, t)          # rare: redo at full precision
+            target = torch.where(real.view(bsz, 1, 1, 1), xm, t_img)
+
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
+                flow, mask = student(x0, x1, t)
+            flow, mask = flow.float(), mask.float()
+            out, flow_up, mask_up = synthesize(x0, x1, flow, mask)
+
+            distill = max(0.1, 1.0 - step / (0.5 * a.steps))   # fade teacher matching to 10%
+            loss_img = charbonnier(out, target) + 0.5 * laplacian_loss(out, target)
+            loss_flow = (flow_up - t_flow).abs().mean() * 0.01 * distill
+            loss_mask = (mask_up - t_mask).abs().mean() * 0.01 * distill
+            loss = loss_img + loss_flow + loss_mask
+
+            opt.zero_grad(set_to_none=True)
+            if not torch.isfinite(loss):
+                # Never let a bad batch reach the weights; report where it came from.
+                bad_steps += 1
+                parts = {"inputs": torch.isfinite(torch.stack((x0, xm, x1))).all().item(),
+                         "teacher": torch.isfinite(t_img).all().item(), "student_flow": torch.isfinite(flow).all().item(),
+                         "student_mask": torch.isfinite(mask).all().item(), "params": all(
+                             torch.isfinite(p).all().item() for p in student.parameters())}
+                print(json.dumps({"step": step, "skipped_nonfinite": parts}), flush=True)
+                if bad_steps > 50 or not parts["params"]:
+                    raise SystemExit("too many non-finite steps / corrupted weights; stopping")
+                continue
+            bad_steps = 0
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+            scaler.step(opt)
+            scaler.update()
+            sched.step()
+            step += 1
+            if step % a.save_every == 0:
+                save(a.run / "last.pt")
+
+            if step % a.log_every == 0:
+                rec = {"step": step, "loss": loss.item(), "img": loss_img.item(), "flow": loss_flow.item(),
+                       "mask": loss_mask.item(), "lr": sched.get_last_lr()[0],
+                       "samples_per_s": a.log_every * a.batch / (time.time() - t0)}
+                print(json.dumps(rec), flush=True)
+                log.write(json.dumps(rec) + "\n"); log.flush()
+                t0 = time.time()
+            if step % a.eval_every == 0 or step == a.steps:
+                s, te, cf = evaluate(student, teacher, val_loader, device)
+                rec = {"step": step, "val_psnr": s, "teacher_psnr": te, "crossfade_psnr": cf}
+                print(json.dumps(rec), flush=True)
+                log.write(json.dumps(rec) + "\n"); log.flush()
+                if s > best:
+                    best = s
+                    torch.save({"student": student.state_dict(), "widths": widths, "step": step, "val_psnr": s},
+                               a.run / "best.pt")
+                save(a.run / "last.pt")
+    if not out_of_time:
+        print(f"done; best val PSNR {best:.2f} dB", flush=True)
+
+
+if __name__ == "__main__":
+    main()

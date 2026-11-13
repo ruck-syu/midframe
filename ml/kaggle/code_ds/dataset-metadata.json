@@ -1,0 +1,6 @@
+{
+  "title": "midframe-ml-code",
+  "id": "dedruck/midframe-ml-code",
+  "licenses": [{"name": "other"}],
+  "description": "Midframe frame-interpolation training code (MidNet student) and RIFE 4.25 teacher weights (Practical-RIFE, MIT License)."
+}
