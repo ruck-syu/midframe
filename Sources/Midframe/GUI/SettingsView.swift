@@ -144,6 +144,10 @@ struct SettingsView: View {
                     }
                 }
                 .disabled(model.content == .games)
+                Picker("Engine", selection: $model.engine) {
+                    ForEach(Engine.allCases, id: \.self) { e in Text(e.label).tag(e) }
+                }
+                .pickerStyle(.segmented)
             } header: {
                 Text("Output")
             } footer: {
@@ -164,6 +168,13 @@ struct SettingsView: View {
     }
 
     private var modeHelp: String {
+        let engine = model.engine == .neural
+            ? " Neural: a learned motion model on the Neural Engine, sharper on complex motion; switches to Classic by itself if your Mac can't keep up."
+            : " Classic: GPU block matching."
+        return modeText + engine
+    }
+
+    private var modeText: String {
         switch model.mode {
         case .off: return "Passthrough: shows the captured frames as they are. Useful for comparing."
         case .x2: return "Up to two frames per real frame, e.g. 60 → 120 fps. Adds about one source frame of delay."
@@ -222,6 +233,7 @@ struct SettingsView: View {
         var parts = [String(format: "source %.0f fps", s.sourceFPS),
                      String(format: "output %.0f fps", s.presentFPS)]
         if model.mode != .off { parts.append(String(format: "generated %.0f", s.generatedFPS)) }
+        if model.mode != .off && model.engine == .neural && s.neuralMs > 0 { parts.append(String(format: "model %.1f ms", s.neuralMs)) }
         if s.sourceFPS > 0.5 { parts.append(String(format: "latency %.0f ms", s.glassLatencyMs)) }
         return parts.joined(separator: " · ")
     }

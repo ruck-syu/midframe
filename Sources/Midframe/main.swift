@@ -40,11 +40,22 @@ enum ContentType: String, CaseIterable {
     }
 }
 
+/// How motion is estimated.
+enum Engine: String, CaseIterable {
+    /// MidNet on the Neural Engine (see ml/); falls back to classic per frame when unavailable.
+    case neural
+    /// GPU block matching + phase correlation.
+    case classic
+
+    var label: String { self == .neural ? "Neural" : "Classic" }
+}
+
 struct Options {
     var target: TargetSpec = .list
     /// Output frames per source frame. 1 = passthrough, 2/3 = interpolate, 0 = auto (fill refresh rate).
     var multiplier = 0
     var content: ContentType = .games
+    var engine: Engine = .neural
     var debugFlow = false
     /// 1 = native resolution, 0.5 = half (¼ of the pixels; much less GPU, softer image).
     var renderScale = 1.0
@@ -63,6 +74,7 @@ USAGE:
   midframe app <name>               Overlay the largest window of an app (name substring or bundle id)
   midframe display [index]          Overlay a whole display (default 0)
   midframe selftest                 Offscreen accuracy + timing test of the interpolator
+  midframe eval <triplet-dir>       Score both engines on real footage (see ml/scripts/compare_clip.sh)
 
 OPTIONS:
   --content <anime|games|video>     anime: smooth camera pans, never morph drawings
@@ -70,6 +82,8 @@ OPTIONS:
                                     video: movies/shows; tolerant of grain, steady A/V delay
   --mode <1|2|3|auto>               1 = passthrough, 2/3 = frame multiplier,
                                     auto = generate a frame for every display refresh (default)
+  --engine <neural|classic>         neural: learned motion model on the Neural Engine (default)
+                                    classic: GPU block matching
   --show-flow                       Tint generated frames by motion direction/magnitude
   --half-res                        Process at half resolution (~4x less GPU, softer image;
                                     not available for games)
@@ -103,6 +117,10 @@ func parseArgs() -> Options {
             else if let v = Int(a), (1...3).contains(v) { opts.multiplier = v }
             else { fail("--mode expects 1, 2, 3 or auto") }
             args.removeFirst()
+        case "--engine":
+            guard let a = args.first, let e = Engine(rawValue: a) else { fail("--engine expects neural or classic") }
+            args.removeFirst()
+            opts.engine = e
         case "--show-flow":
             opts.debugFlow = true
         case "--half-res":
@@ -145,6 +163,12 @@ func parseArgs() -> Options {
 // No arguments (e.g. launched from Finder) → menu bar app with a settings window.
 // Arguments → command-line mode. Ignore flags the system or Xcode may inject.
 let cliArgs = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-psn_") && !$0.hasPrefix("-NS") && !$0.hasPrefix("-Apple") }
+
+// Offline tools that don't need the app machinery.
+if cliArgs.first == "eval" {
+    guard let o = Eval.parse(Array(cliArgs.dropFirst())) else { print(Eval.usage); exit(2) }
+    do { exit(try Eval.run(o) ? 0 : 1) } catch { fputs("error: \(error)\n", stderr); exit(1) }
+}
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared

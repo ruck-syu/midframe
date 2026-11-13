@@ -28,6 +28,8 @@ final class Session: NSObject {
     private var lastJob = ""
     private var ended = false
     private var spaceObserver: NSObjectProtocol?
+    private var engine: Engine
+    private var engineNote = ""
 
     /// Called once when the session ends on its own (target closed, capture failed). nil = normal.
     var onEnded: ((String?) -> Void)?
@@ -40,6 +42,7 @@ final class Session: NSObject {
         hudVisible = options.showHUD
         debugFlow = options.debugFlow
         pacer = Pacer(multiplier: options.multiplier, steady: options.content.steadyPacing)
+        engine = options.multiplier == 1 ? .classic : options.engine
 
         guard let device = MTLCreateSystemDefaultDevice() else { throw FGError("no Metal device") }
         self.device = device
@@ -104,10 +107,24 @@ final class Session: NSObject {
 
         let pixelSize = CGSize(width: frame.width * pointPixelScale, height: frame.height * pointPixelScale)
         let flow = options.multiplier == 1 ? nil : try FlowEstimator(device: device)
+        var neural: NeuralFlow?
+        if engine == .neural {
+            do {
+                let n = try NeuralFlow(device: device, content: options.content)
+                renderer.neuralForAnime = n.specialization == "anime"
+                if let sp = n.specialization { engineNote = " (\(sp) model)" }
+                neural = n
+            } catch {
+                fputs("warning: neural engine unavailable (\(error)); using classic\n", stderr)
+                engine = .classic
+                engineNote = " (model unavailable)"
+            }
+        }
+        renderer.engine = engine
         // Capture at the full refresh rate: rate-limiting delays frames by up to one capture interval,
         // which adds timing jitter and drops frames from sources near the cap.
         let capture = try Capture(device: device, filter: filter, pixelSize: pixelSize, maxFPS: maxFPS,
-                                  store: store, stats: stats, flow: flow)
+                                  store: store, stats: stats, flow: flow, neural: neural)
         capture.onError = { [weak self] error in
             Task { @MainActor in
                 guard let self else { return }
@@ -151,6 +168,7 @@ final class Session: NSObject {
 
     private func spaceChanged() {
         store.clear()
+        capture?.reset()
         lastJob = ""
         if case .window(let w) = target {
             // Overlay follows the target window to whichever Space shows it now.
@@ -278,6 +296,7 @@ final class Session: NSObject {
         if newFrame != window.frame {
             if newFrame.size != window.frame.size {
                 store.clear()
+                capture?.reset()
                 capture?.resize(to: CGSize(width: newFrame.width * pointPixelScale,
                                            height: newFrame.height * pointPixelScale))
             }
@@ -290,14 +309,15 @@ final class Session: NSObject {
     private func updateHUD() {
         var s = stats.roll()
         s.delayMs = options.multiplier == 1 ? 0 : pacer.delay * 1000
-        onStats?(s)
         var line = String(
             format: " src %5.1f fps (raw %5.1f) │ out %5.1f │ gen %5.1f │ hold %4.1f │ glass %5.1f ms │ capture %4.1f ms",
             s.sourceFPS, s.deliveredFPS, s.presentFPS, s.generatedFPS, s.heldFPS, s.glassLatencyMs, s.captureLatencyMs)
         if options.multiplier != 1 {
-            line += String(format: " │ flow %4.2f ms │ delay %4.1f ms", s.flowMs, pacer.delay * 1000)
+            line += String(format: " │ flow %4.2f ms", s.flowMs)
+            if engine == .neural { line += String(format: " │ model %4.1f ms %3.0f%%", s.neuralMs, s.neuralCoverage * 100) }
+            line += String(format: " │ delay %4.1f ms", pacer.delay * 1000)
         }
-        line += " │ \(options.content.label) · \(options.modeName) "
+        line += " │ \(options.content.label) · \(options.modeName) · \(engine.label)\(engineNote) "
         if options.logStats { print(line); fflush(stdout) }
         if hudVisible { content.setHUD(line) }
     }

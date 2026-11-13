@@ -76,6 +76,9 @@ enum SelfTest {
         ok = try testText(device, cache, flow, renderer) && ok
         ok = try testContentModes(device, cache, flow, renderer) && ok
         renderer.content = .games
+        ok = try testNeural(device, cache, flow, renderer) && ok
+        renderer.content = .games
+        renderer.engine = .classic
 
         // Timing.
         let a = try makeFrame(device, cache, objDX: 0, objDY: 0, index: 1)
@@ -141,6 +144,136 @@ enum SelfTest {
         print("  change detection (per raw delivery, wall): \(ms(diffTimes))")
 
         print(ok ? "\nPASS" : "\nFAIL")
+        return ok
+    }
+
+    // MARK: Neural engine
+
+    /// Gives a frame pair the neural model's motion, as Capture does.
+    static func attachNeural(_ neural: NeuralFlow, _ a: CapturedFrame, _ b: CapturedFrame) throws {
+        a.aux?.small = neural.shrink(a.texture)
+        b.aux?.small = neural.shrink(b.texture)
+        guard let sa = a.aux?.small, let sb = b.aux?.small else { throw FGError("shrink failed") }
+        b.aux?.neural = try neural.infer(sa, sb)
+        b.aux?.neuralOwner = neural
+    }
+
+    /// The neural engine against the classic one on every synthetic scene. It must not fall behind
+    /// classic by more than `slack` dB anywhere (the scenes are classic's home ground: exact
+    /// colours, rigid motion, text), and static content must stay (near) lossless.
+    static func testNeural(_ device: MTLDevice, _ cache: CVMetalTextureCache, _ flow: FlowEstimator,
+                           _ renderer: Renderer) throws -> Bool {
+        let neural: NeuralFlow
+        do { neural = try NeuralFlow(device: device) } catch {
+            print("\nneural engine: skipped (\(error))")
+            return true
+        }
+        print("\nneural engine vs classic (PSNR dB; model \(neural.modelURL.lastPathComponent))")
+        print("  scene                                         t     neural   classic  crossfade")
+        typealias ROI = (x0: Int, y0: Int, x1: Int, y1: Int)
+        struct Scene { let name: String; let content: ContentType; let a: [UInt8]; let b: [UInt8]
+                       let want: (Double) -> [UInt8]; let roi: ROI; let slack: Double }
+        let grainA = addGrain(render(objDX: 0, objDY: 0), seed: 101, amplitude: 0.03)
+        let grainB = addGrain(render(objDX: 96, objDY: 48), seed: 202, amplitude: 0.03)
+        let scenes: [Scene] = [
+            Scene(name: "static", content: .games, a: render(objDX: 0, objDY: 0), b: render(objDX: 0, objDY: 0),
+                  want: { _ in render(objDX: 0, objDY: 0) }, roi: region(dx: 0, dy: 0), slack: 0),
+            Scene(name: "object 24,-12", content: .games, a: render(objDX: 0, objDY: 0), b: render(objDX: 24, objDY: -12),
+                  want: { render(objDX: 24 * $0, objDY: -12 * $0) }, roi: region(dx: 24, dy: -12), slack: 1),
+            Scene(name: "object 96,48", content: .games, a: render(objDX: 0, objDY: 0), b: render(objDX: 96, objDY: 48),
+                  want: { render(objDX: 96 * $0, objDY: 48 * $0) }, roi: region(dx: 96, dy: 48), slack: 1),
+            Scene(name: "object -180,0", content: .games, a: render(objDX: 0, objDY: 0), b: render(objDX: -180, objDY: 0),
+                  want: { render(objDX: -180 * $0, objDY: 0) }, roi: region(dx: -180, dy: 0), slack: 1),
+            Scene(name: "page scrolling 37 px", content: .games, a: textPage(scroll: 0), b: textPage(scroll: 37),
+                  want: { textPage(scroll: 37 * $0) }, roi: (x0: 100, y0: 100, x1: width - 100, y1: height - 100), slack: 1),
+            Scene(name: "HUD text, background panning 60 px", content: .games, a: hudScene(pan: 0), b: hudScene(pan: 60),
+                  want: { hudScene(pan: 60 * $0) }, roi: hudRect, slack: 1),
+            Scene(name: "anime: pan 40 px, new drawing", content: .anime, a: animeScene(pan: 0, drawing: 0),
+                  b: animeScene(pan: 40, drawing: 1), want: { animeScene(pan: 40 * $0, drawing: $0 < 0.5 ? 0 : 1) },
+                  roi: charRect, slack: 1),
+            Scene(name: "film grain, object 96,48", content: .video, a: grainA, b: grainB,
+                  want: { render(objDX: 96 * $0, objDY: 48 * $0) }, roi: region(dx: 96, dy: 48), slack: 1),
+        ]
+        var ok = true
+        for sc in scenes {
+            let a = try makeFrame(device, cache, pixels: sc.a, index: 1, flow: flow)
+            let b = try makeFrame(device, cache, pixels: sc.b, index: 2, prevAux: a.aux, flow: flow)
+            try attachNeural(neural, a, b)
+            guard let field = b.aux?.flowFromPrev else { print("  no flow"); return false }
+            if ProcessInfo.processInfo.environment["FG_NEURAL_DEBUG"] != nil, let nf = b.aux?.neural {
+                let w = nf.flow.width, h = nf.flow.height
+                var raw = [Float16](repeating: 0, count: w * h * 4)
+                nf.flow.getBytes(&raw, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+                let cx = (sc.roi.x0 + sc.roi.x1) / 2 * w / width, cy = (sc.roi.y0 + sc.roi.y1) / 2 * h / height
+                let i = (cy * w + cx) * 4
+                print("    flow@centre (model px) A:(\(raw[i]), \(raw[i+1])) B:(\(raw[i+2]), \(raw[i+3]))  corner A:(\(raw[0]), \(raw[1]))")
+            }
+            renderer.content = sc.content
+            for t in [1.0 / 3.0, 0.5] {
+                let want = sc.want(t)
+                renderer.engine = .neural
+                let gn = readback(device, renderer, .interpolate(a, b, flow: field, t: Float(t)))
+                renderer.engine = .classic
+                let gc = readback(device, renderer, .interpolate(a, b, flow: field, t: Float(t)))
+                let pn = psnr(gn, want, sc.roi), pc = psnr(gc, want, sc.roi)
+                let pf = psnr(crossfade(a: sc.a, b: sc.b, t: t), want, sc.roi)
+                print(String(format: "  %-44@ %.2f  %7.2f  %7.2f  %7.2f", sc.name as NSString, t, pn, pc, pf))
+                if let dir = ProcessInfo.processInfo.environment["FG_SELFTEST_DUMP"], t == 0.5 {
+                    let tag = "neural_\(sc.name.prefix(10).replacingOccurrences(of: " ", with: "_"))"
+                    let full = (x0: 0, y0: 0, x1: width, y1: height)
+                    writePNG(sc.a, full, "\(dir)/\(tag)_A.png", scale: 1)
+                    writePNG(sc.b, full, "\(dir)/\(tag)_B.png", scale: 1)
+                    writePNG(want, full, "\(dir)/\(tag)_GT.png", scale: 1)
+                    print("    roi \(sc.roi)")
+                }
+                if let dir = ProcessInfo.processInfo.environment["FG_SELFTEST_DUMP"] {
+                    let tag = "neural_\(sc.name.prefix(10).replacingOccurrences(of: " ", with: "_"))_t\(Int(t * 100))"
+                    let crop = (x0: sc.roi.x0, y0: sc.roi.y0, x1: min(sc.roi.x1, sc.roi.x0 + 1400), y1: min(sc.roi.y1, sc.roi.y0 + 900))
+                    writePNG(gn, crop, "\(dir)/\(tag)_neural.png", scale: 1)
+                    writePNG(gc, crop, "\(dir)/\(tag)_classic.png", scale: 1)
+                    writePNG(want, crop, "\(dir)/\(tag)_want.png", scale: 1)
+                    renderer.engine = .neural
+                    writePNG(readback(device, renderer, .interpolate(a, b, flow: field, t: Float(t)), debugMode: 2), crop,
+                             "\(dir)/\(tag)_branch.png", scale: 1)
+                    writePNG(readback(device, renderer, .interpolate(a, b, flow: field, t: Float(t)), debugMode: 3), crop,
+                             "\(dir)/\(tag)_classic_kind.png", scale: 1)
+                }
+                let pass = sc.name == "static" ? pn >= 45 : pn >= pc - sc.slack
+                if !pass { print("    ✗ neural below classic"); ok = false }
+            }
+        }
+
+        // Timing: shrink + inference per source frame (wall, as Capture sees it), and the warp.
+        let a = try makeFrame(device, cache, pixels: hudScene(pan: 0), index: 1, flow: flow)
+        let b = try makeFrame(device, cache, pixels: hudScene(pan: 60), index: 2, prevAux: a.aux, flow: flow)
+        try attachNeural(neural, a, b)
+        var shrinkT: [Double] = [], inferT: [Double] = [], warpT: [Double] = []
+        let small = a.aux!.small!
+        for i in 0..<40 {
+            let t0 = CACurrentMediaTime()
+            let sb = neural.shrink(b.texture)!
+            let t1 = CACurrentMediaTime()
+            neural.recycle(try neural.infer(small, sb))
+            let t2 = CACurrentMediaTime()
+            if i >= 5 { shrinkT.append(t1 - t0); inferT.append(t2 - t1) }
+        }
+        renderer.engine = .neural
+        renderer.content = .games
+        let target = makeTarget(device, forTiming: true)
+        for i in 0..<40 {
+            let cmd = renderer.makeCommandBuffer()!
+            renderer.encode(.interpolate(a, b, flow: b.aux!.flowFromPrev!, t: 0.5), into: target, cmd: cmd)
+            cmd.commit(); cmd.waitUntilCompleted()
+            if i >= 5 { warpT.append(cmd.gpuEndTime - cmd.gpuStartTime) }
+        }
+        func ms(_ v: [Double]) -> String {
+            let s = v.sorted()
+            return String(format: "median %.2f ms, p95 %.2f ms", s[s.count / 2] * 1000, s[Int(Double(s.count) * 0.95)] * 1000)
+        }
+        print("  timing at \(width)x\(height) (model input \(neural.inputWidth)x\(neural.inputHeight))")
+        print("    shrink (GPU, wall)              : \(ms(shrinkT))")
+        print("    model (Neural Engine, wall)     : \(ms(inferT))")
+        print("    neural warp, whole screen pan   : \(ms(warpT))")
         return ok
     }
 

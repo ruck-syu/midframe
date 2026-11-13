@@ -53,19 +53,24 @@ class Triplets(Dataset):
         return len(self.rows)
 
     def __getitem__(self, i):
-        return [torch.frombuffer(bytearray((self.root / p).read_bytes()), dtype=torch.uint8)
-                for p in self.rows[i]["frames"]]
+        """The three JPEGs as bytes, and the middle frame's time position (0.5 unless the row says)."""
+        row = self.rows[i]
+        return ([torch.frombuffer(bytearray((self.root / p).read_bytes()), dtype=torch.uint8) for p in row["frames"]],
+                float(row.get("t", 0.5)))
 
 
 def collate(batch):
-    return batch   # list of [a, b, c] byte tensors
+    return batch   # list of ([a, b, c] byte tensors, t)
 
 
 def decode(batch, device, crop: int | None):
-    """Decode a batch of triplets on `device` (nvJPEG on CUDA) → three (B,3,H,W) float tensors.
-    Training: random crop, flips and time reversal, identical across each triplet."""
+    """Decode a batch of triplets on `device` (nvJPEG on CUDA) → three (B,3,H,W) float tensors and
+    the middle frames' time positions (B,). Training: random crop, flips and time reversal,
+    identical across each triplet."""
     from torchvision.io import decode_jpeg
 
+    times = [t for _, t in batch]
+    batch = [trip for trip, _ in batch]
     flat = [x for trip in batch for x in trip]
     if device.type == "cuda":
         imgs = decode_jpeg(flat, device=device)
@@ -84,11 +89,12 @@ def decode(batch, device, crop: int | None):
                 a, b, c = (t.flip(1) for t in (a, b, c))
             if random.random() < 0.5:
                 a, c = c, a
+                times[k] = 1.0 - times[k]
         else:
             a, b, c = (t[:, : h - h % 32, : w - w % 32] for t in (a, b, c))
         for j, t in enumerate((a, b, c)):
             out[j].append(t)
-    return [torch.stack(o).float() / 255 for o in out]
+    return [torch.stack(o).float() / 255 for o in out] + [torch.tensor(times, device=device)]
 
 
 # ----------------------------------------------------------------------------- losses
@@ -132,12 +138,12 @@ def evaluate(student, teacher, loader, device, max_batches=40):
     for i, raw in enumerate(loader):
         if i >= max_batches:
             break
-        a, b, c = decode(raw, device, None)
-        t = torch.full((a.shape[0], 1, 1, 1), 0.5, device=device)
+        a, b, c, tm = decode(raw, device, None)
+        t = tm.view(-1, 1, 1, 1)
         flow, mask = student(a, c, t)
         out, _, _ = synthesize(a, c, flow, mask)
         s += psnr(out, b)
-        te += psnr(teacher(a, c, 0.5)[2], b)
+        te += psnr(teacher(a, c, t)[2], b)
         cf += psnr((a + c) / 2, b)
         n += 1
     student.train()
@@ -231,12 +237,13 @@ def main():
                       flush=True)
                 out_of_time = True
                 break
-            x0, xm, x1 = decode(raw, device, a.crop)
+            x0, xm, x1, tm = decode(raw, device, a.crop)
             bsz = x0.shape[0]
-            # Half the batch at t = 0.5 against the real frame, half at random t against RIFE.
+            # Half the batch against the real middle frame (at its time, usually 0.5), half at random
+            # t against RIFE.
             t = torch.rand(bsz, device=device) * 0.9 + 0.05
             real = torch.rand(bsz, device=device) < 0.5
-            t = torch.where(real, torch.full_like(t, 0.5), t).view(bsz, 1, 1, 1)
+            t = torch.where(real, tm, t).view(bsz, 1, 1, 1)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
                 t_flow, t_mask, t_img = teacher(x0, x1, t)
             t_flow, t_mask, t_img = t_flow.float(), t_mask.float(), t_img.float()

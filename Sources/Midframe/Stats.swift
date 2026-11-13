@@ -15,6 +15,9 @@ final class Stats {
         var glassLatencyMs: Double = 0   // content time → the vsync that shows it
         var flowMs: Double = 0           // GPU time for pyramid + flow per source frame
         var delayMs: Double = 0          // how far output runs behind (≈ audio offset to set)
+        var neuralMs: Double = 0         // shrink + model inference per source frame (wall)
+        var neuralFailures = 0           // inferences that failed this window
+        var neuralCoverage = 0.0         // fraction of interpolatable frames that got the model
     }
 
     private let lock = NSLock()
@@ -29,6 +32,10 @@ final class Stats {
     private var captureLatencySum = 0.0
     private var glassLatencySum = 0.0
     private var flowSum = 0.0
+    private var neurals = 0
+    private var neuralSum = 0.0
+    private var neuralFailures = 0
+    private var neuralSkips = 0
     private var last = Snapshot()
 
     func recordDelivery() {
@@ -46,6 +53,22 @@ final class Stats {
         lock.lock(); defer { lock.unlock() }
         flows += 1
         flowSum += gpuSeconds
+    }
+
+    func recordNeural(seconds: Double) {
+        lock.lock(); defer { lock.unlock() }
+        neurals += 1
+        neuralSum += seconds
+    }
+
+    func recordNeuralSkip() {
+        lock.lock(); defer { lock.unlock() }
+        neuralSkips += 1
+    }
+
+    func recordNeuralFailure() {
+        lock.lock(); defer { lock.unlock() }
+        neuralFailures += 1
     }
 
     /// `glassLatency` is nil when the content is static (nothing new to be late for).
@@ -74,6 +97,11 @@ final class Stats {
         s.captureLatencyMs = captures > 0 ? captureLatencySum / Double(captures) * 1000 : last.captureLatencyMs
         s.glassLatencyMs = latencySamples > 0 ? glassLatencySum / Double(latencySamples) * 1000 : last.glassLatencyMs
         s.flowMs = flows > 0 ? flowSum / Double(flows) * 1000 : last.flowMs
+        s.neuralMs = neurals > 0 ? neuralSum / Double(neurals) * 1000 : last.neuralMs
+        s.neuralFailures = neuralFailures
+        let attempts = neurals + neuralSkips + neuralFailures
+        s.neuralCoverage = attempts > 0 ? Double(neurals) / Double(attempts) : last.neuralCoverage
+        neurals = 0; neuralSum = 0; neuralFailures = 0; neuralSkips = 0
         windowStart = now
         deliveries = 0; captures = 0; presents = 0; generated = 0; held = 0; flows = 0; latencySamples = 0
         captureLatencySum = 0; glassLatencySum = 0; flowSum = 0

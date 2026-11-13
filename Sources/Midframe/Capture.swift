@@ -14,9 +14,17 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private let textureCache: CVMetalTextureCache
     private let detector: ChangeDetector
     private let flow: FlowEstimator?
+    private let neural: NeuralFlow?
+    private let neuralQueue = DispatchQueue(label: "midframe.neural", qos: .userInteractive)
     private let queue = DispatchQueue(label: "midframe.capture", qos: .userInteractive)
     private var stream: SCStream?
     private var frameIndex: UInt64 = 0
+    /// Cleared by the session if the model can't keep up; frames then use the classic flow only.
+    var neuralEnabled = true
+    /// The last accepted frame (the store may not have it yet while its inference runs).
+    private var last: CapturedFrame?
+    private let pendingLock = NSLock()
+    private var neuralPending = 0
     /// Called (on an arbitrary queue) if the stream stops by itself.
     var onError: ((Error) -> Void)?
 
@@ -27,8 +35,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }()
 
     init(device: MTLDevice, filter: SCContentFilter, pixelSize: CGSize, maxFPS: Int,
-         store: FrameStore, stats: Stats, flow: FlowEstimator?) throws {
+         store: FrameStore, stats: Stats, flow: FlowEstimator?, neural: NeuralFlow? = nil) throws {
         self.flow = flow
+        self.neural = neural
         self.filter = filter
         self.store = store
         self.stats = stats
@@ -64,6 +73,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     func stop() async {
         try? await stream?.stopCapture()
         stream = nil
+    }
+
+    /// Forget the previous frame (discontinuity: Space switch, resize).
+    func reset() {
+        queue.async { self.last = nil }
     }
 
     func resize(to pixelSize: CGSize) {
@@ -102,7 +116,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard rc == kCVReturnSuccess, let cvTexture, let texture = CVMetalTextureGetTexture(cvTexture) else { return }
 
         stats.recordDelivery()
-        let prev = store.latest()
+        let prev = last
         var changeMask: MTLTexture?
         var changedFraction = 1.0
         if let prev {
@@ -130,8 +144,41 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         frameIndex += 1
         let frame = CapturedFrame(index: frameIndex, pixelBuffer: pixelBuffer, cvTexture: cvTexture,
                                   texture: texture, displayTime: displayTime, arrivalTime: arrival, aux: aux)
-        store.push(frame, readyTime: CACurrentMediaTime())
-        stats.recordCapture(latency: arrival - displayTime)
+        last = frame
+
+        guard let neural, neuralEnabled, let a = aux else {
+            store.push(frame, readyTime: CACurrentMediaTime())
+            stats.recordCapture(latency: arrival - displayTime)
+            return
+        }
+        // The model runs on its own queue, pipelined with capture: this queue moves on to the next
+        // frame while the Neural Engine works, so the model gets a whole source interval. Frames go
+        // to the store in order, each once its motion is ready. If the previous inference is still
+        // running, this frame skips the model (the warp then uses the classic fields) rather than
+        // building a backlog.
+        a.small = neural.shrink(texture)
+        let prevSmall = prev?.aux?.small
+        pendingLock.lock()
+        let busy = neuralPending > 0
+        neuralPending += 1
+        pendingLock.unlock()
+        neuralQueue.async { [store, stats] in
+            if !busy, let prevSmall, let small = a.small, a.flowFromPrev != nil, !a.isCut {
+                let t0 = CACurrentMediaTime()
+                do {
+                    a.neural = try neural.infer(prevSmall, small)
+                    a.neuralOwner = neural
+                    stats.recordNeural(seconds: CACurrentMediaTime() - t0)
+                } catch { stats.recordNeuralFailure() }
+            } else if a.flowFromPrev != nil {
+                stats.recordNeuralSkip()
+            }
+            store.push(frame, readyTime: CACurrentMediaTime())
+            stats.recordCapture(latency: arrival - displayTime)
+            self.pendingLock.lock()
+            self.neuralPending -= 1
+            self.pendingLock.unlock()
+        }
     }
 
     // MARK: SCStreamDelegate

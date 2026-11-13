@@ -45,18 +45,23 @@ def setup_code(inputs: Path = Path("/kaggle/input")) -> Path:
 
 
 def setup_data(inputs: Path = Path("/kaggle/input")) -> Path:
-    """Unpacks the triplet archives produced by the prep notebook into /tmp/midframe/data/triplets."""
+    """Unpacks every attached triplet archive (triplets_*.tar) into /tmp/midframe/data/triplets and
+    merges their manifests (the prep notebook's output and/or fine-tuning clip datasets)."""
     out = WORK / "data" / "triplets"
     out.mkdir(parents=True, exist_ok=True)
-    manifest = find(inputs, "manifest.jsonl")
-    tars = sorted(inputs.rglob("triplets_*.tar"))
-    if not manifest or not tars:
-        sys.exit("triplet data not found (attach the midframe-prep notebook output)")
+    manifests = sorted(inputs.rglob("manifest.jsonl")) if inputs.exists() else []
+    tars = sorted(inputs.rglob("triplets_*.tar")) if inputs.exists() else []
+    if not manifests or not tars:
+        sys.exit("triplet data not found (attach the midframe-prep output or a clip dataset)")
     for t in tars:
         print("unpacking", t.name, flush=True)
         with tarfile.open(t) as tf:
             tf.extractall(out, filter="data")
-    shutil.copy2(manifest, out / "manifest.jsonl")
+    with open(out / "manifest.jsonl", "w") as dst:
+        for m in manifests:
+            text = m.read_text()
+            dst.write(text if text.endswith("\n") else text + "\n")
+            print(f"  {m.parent.name}/{m.name}: {text.count(chr(10))} rows", flush=True)
     n = sum(1 for _ in open(out / "manifest.jsonl"))
     print(f"data ready: {n} triplets in {out}", flush=True)
     return out

@@ -9,3 +9,5 @@ kaggle/ckpt_ds_*/
 kaggle/code_ds/*.tar.gz
 *.pt
 *.mlpackage/
+kaggle/ft_ds_*/
+kaggle/ft_kernel_*/

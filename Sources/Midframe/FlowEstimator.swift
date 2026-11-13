@@ -1,3 +1,4 @@
+import CoreVideo
 import Foundation
 import Metal
 import simd
@@ -65,6 +66,11 @@ final class FrameAux {
     /// 8×8-block mask of where prev→this changed, grown by how far content can travel by mid-time
     /// (r8Unorm, 1 = may be affected by motion); nil = unknown.
     let changeMask: MTLTexture?
+    /// This frame shrunk to the neural model's input size (kept for the next frame's inference).
+    var small: CVPixelBuffer?
+    /// Neural motion prev→this for the midpoint (see NeuralFlow); nil = use the classic fields.
+    var neural: (flow: MTLTexture, mask: MTLTexture)?
+    var neuralOwner: NeuralFlow?
     private let pool: TexturePool
 
     init(pyramid: [MTLTexture], flowFromPrev: (a: MTLTexture, b: MTLTexture)?, tiles: MTLBuffer?, tileCount: Int,
@@ -85,6 +91,7 @@ final class FrameAux {
         if let tiles { pool.recycle(tiles) }
         if let changeMask { pool.recycle(changeMask) }
         if let copy { pool.recycle(copy) }
+        if let neural, let neuralOwner { neuralOwner.recycle(neural) }
     }
 }
 

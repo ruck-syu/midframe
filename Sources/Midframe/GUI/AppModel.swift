@@ -76,6 +76,12 @@ final class AppModel: ObservableObject {
             if running && oldValue != content { Task { await restart() } }
         }
     }
+    @Published var engine: Engine {
+        didSet {
+            defaults.set(engine.rawValue, forKey: "engine")
+            if running && oldValue != engine { Task { await restart() } }
+        }
+    }
     @Published var halfResolution: Bool {
         didSet {
             defaults.set(halfResolution, forKey: "halfResolution")
@@ -105,6 +111,7 @@ final class AppModel: ObservableObject {
         selectedDisplay = CGDirectDisplayID(defaults.integer(forKey: "selectedDisplay"))
         mode = Mode(rawValue: defaults.object(forKey: "mode") as? Int ?? 0) ?? .auto
         content = ContentType(rawValue: defaults.string(forKey: "content") ?? "") ?? .games
+        engine = Engine(rawValue: defaults.string(forKey: "engine") ?? "") ?? .neural
         showHUD = defaults.object(forKey: "showHUD") as? Bool ?? true
         halfResolution = defaults.bool(forKey: "halfResolution")
         showFlow = defaults.bool(forKey: "showFlow")
@@ -198,6 +205,7 @@ final class AppModel: ObservableObject {
         options.showHUD = showHUD
         options.debugFlow = showFlow
         options.content = content
+        options.engine = engine
         // Games always run at native resolution.
         options.renderScale = (halfResolution && content != .games) ? 0.5 : 1.0
 
@@ -215,7 +223,7 @@ final class AppModel: ObservableObject {
             try await s.start()
             session = s
             running = true
-            status = "Running on \(s.targetDescription) · \(content.label) · \(mode.label)"
+            status = "Running on \(s.targetDescription) · \(content.label) · \(mode.label) · \(engine.label)"
         } catch let e as FGError where e.isPermission {
             needsPermission = true
             status = "Screen Recording permission is required"

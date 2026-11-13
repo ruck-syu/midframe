@@ -19,6 +19,7 @@ Midframe runs in the menu bar (no Dock icon). The settings window lets you:
   - **Games:** full per-pixel motion interpolation with the lowest-latency pacing. Always native resolution.
   - **Movies & Shows:** full motion interpolation that tolerates film grain and compression, with a steady delay so the audio offset stays fixed.
 - pick the frame rate: Off (1×), 2×, 3× or Auto (default; 24 → 120, 40 → 120 …). Changing the content or frame rate while running restarts the session.
+- pick the **engine**: Neural (default) or Classic, see [Engines](#engines)
 - turn on half resolution (less GPU; not available for games)
 - for Anime and Movies & Shows, read the audio delay to set in your video player (IINA, mpv, VLC …) while running
 - toggle the stats overlay and the motion-tint debug view
@@ -48,11 +49,14 @@ swift build -c release                                # or use build/Midframe.ap
 .build/release/Midframe window 12345 --mode auto      # fill every refresh (e.g. 40 → 120 fps)
 .build/release/Midframe display 0 --mode 3
 .build/release/Midframe selftest                      # offscreen accuracy + GPU timing test
+.build/release/Midframe eval ml/runs/heldout          # score both engines on real frame triplets
+ml/scripts/compare_clip.sh clip.mp4 game              # …on any video, with side-by-side sheets
 ```
 
 | option | meaning |
 |---|---|
 | `--content anime\|games\|video` | content type (default games), see above |
+| `--engine neural\|classic` | motion engine (default neural), see [Engines](#engines) |
 | `--mode 1` | passthrough, no added delay |
 | `--mode 2` / `--mode 3` | at most 2 or 3 distinct output images per source frame |
 | `--mode auto` (default) | a fresh frame on every display refresh |
@@ -73,6 +77,7 @@ Quit with Ctrl-C or with the **FG** menu bar item.
 | hold | vsyncs that had to repeat a frame because the next source frame wasn't ready (should be ~0) |
 | glass | time from the content's moment to it being on screen. This is the added latency. |
 | flow | GPU time for pyramid + motion estimation per source frame |
+| model | Neural Engine time per source frame, and the share of frames that got the model (the rest use the classic fields) |
 | delay | how far output runs behind real time so that there is always a "next" frame to interpolate towards |
 
 ## How it works
@@ -99,6 +104,29 @@ CADisplayLink ─► Pacer: content time r = vsync − delay ─► pick frames 
 - **Spaces:** in window mode the overlay belongs to the target's Space and slides with it. It isn't shown until the target window is on the current desktop, so you can start Midframe before switching to a fullscreen game. History is cleared on every Space switch.
 - **Content modes:** anime restricts interpolation to the dominant (camera/layer) motions. Pixels where a drawing changed show the temporally nearer real frame, shifted along the camera motion, so drawn frames are never morphed. Movies & Shows scales the colour-match thresholds for grain and compression.
 - **Pacing:** the delay is about one source interval plus capture/flow latency plus the time to the next vsync, with a jitter margin. Games adapt it quickly to keep latency low. Anime and Movies & Shows keep it steady, using a robust base frame period, so the A/V offset stays fixed and duplicate frames (static shots, drawings on twos) don't stretch it.
+
+## Engines
+
+**Neural** (default) adds MidNet, a small learned motion model (2.4 M parameters, distilled from RIFE 4.25 on open films; training code in [`ml/`](ml/README.md)), running on the Neural Engine:
+
+- Each source frame is shrunk on the GPU to 960×544 and the model predicts, for the midpoint, where every pixel's content is in each frame plus a blend mask, at 1/4 of that size. The warp runs at full resolution, so output sharpness doesn't depend on the model's input size. Other phases (3×, auto) follow each motion trajectory back to the midpoint, so one inference serves every phase.
+- The model is pipelined with capture: it gets a whole source interval, and a frame that arrives while the previous inference is still running uses the classic fields instead of waiting.
+- **Hybrid warp:** the classic analysis still runs. Static pixels (HUD, UI, subtitles) are decided exactly as in the classic warp. A clean classic match (exact block match, or a good match on a dominant motion such as a pan or scroll) wins, because the model's soft 1/4-res fields blur rigid edges and miss periodic motion like scrolling text. Everywhere classic has no clean answer (deforming, blurred, noisy real content) the model decides.
+- **Anime** keeps the classic anime warp until a model fine-tuned on anime exists (`Models/MidNet-anime.mlpackage`, see `ml/kaggle/finetune.sh`). Each content mode uses `Models/MidNet-<anime|game|video>` when present.
+
+**Classic** is the GPU-only pipeline described below.
+
+Real footage (`midframe eval`, PSNR against the real middle frame, 300 held-out film triplets):
+
+| | classic | neural | crossfade | neural better |
+|---|---|---|---|---|
+| Big Buck Bunny (60 fps, end of film) | 25.2 | 25.7 | 20.8 | 98% |
+| Sintel (end, mostly credits) | 19.2 | 22.2 | 16.9 | 100% |
+| Tears of Steel (end, mostly credits) | 25.6 | 29.2 | 22.4 | 98% |
+
+On the synthetic self-test scenes, which are classic's home ground, neural is within 0.6 dB of classic or better everywhere.
+
+Model cost per source frame at 3456×2168: shrink ~1 ms (GPU) + inference 6–14 ms (Neural Engine; the Neural Engine is slower when idle between frames). The neural warp costs ~3.5 ms per output frame for a whole-screen pan (classic: 2.7 ms). A 768×432 model is ~1.5× faster for −0.5 dB (`python -m midframe_ml.export --width 768 --height 432`, then point `MIDFRAME_MODEL` at it).
 
 ## Measured (M1 Pro, 3456×2168)
 
@@ -138,4 +166,5 @@ About 20 points of that is the capture-plus-overlay floor (passthrough mode cost
 - **Layer order:** static content is assumed to be in front of dominant motion (HUD over a panning world), and local moving objects in front of static content. Content that breaks this (a static object in front of a moving local object) can show artifacts at its edges.
 - **Coarse motion field:** motion is estimated at 1/8 resolution, so thin fast-moving details (text scrolling over a moving background, particles) can smear. Transparent and UI overlays are not separated from the scene.
 - **Window mode:** the overlay floats above other apps even when the target is behind them.
+- **Neural engine:** trained on three open films so far. Fine-tuning on your own anime and gameplay (`ml/kaggle/finetune.sh`) is what will make it shine on that content.
 - **Permission loop:** if macOS keeps asking for permission after you allow it, the stored grant belongs to a build with a different signature. Run `tccutil reset ScreenCapture dev.midframe.Midframe`, build with the local identity and grant once.

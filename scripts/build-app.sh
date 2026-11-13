@@ -53,6 +53,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Midframe"
 cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+echo "==> Compiling the motion model (Models/MidNet.mlpackage)"
+xcrun coremlcompiler compile Models/MidNet.mlpackage "$APP/Contents/Resources/" >/dev/null
 sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD/" Packaging/Info.plist > "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 

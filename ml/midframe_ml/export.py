@@ -27,7 +27,9 @@ class _Wrapped(torch.nn.Module):
         return torch.cat((flow, mask), 1)
 
 
-def export(net: MidNet, width: int, height: int, out: Path):
+def export(net: MidNet, width: int, height: int, out: Path, images: bool = True):
+    """images=True: img0/img1 are 32BGRA pixel buffers (what Midframe feeds it; Core ML converts
+    on the way in). images=False: float tensors in [0,1] (for testing from Python)."""
     import coremltools as ct
 
     net = net.eval().float()
@@ -35,9 +37,10 @@ def export(net: MidNet, width: int, height: int, out: Path):
     traced = torch.jit.trace(_Wrapped(net).eval(), ex)
     model = ct.convert(
         traced,
-        inputs=[ct.TensorType(name="img0", shape=ex[0].shape), ct.TensorType(name="img1", shape=ex[1].shape),
+        inputs=[*(ct.ImageType(name=n, shape=ex[0].shape, scale=1 / 255.0, color_layout=ct.colorlayout.RGB)
+                  if images else ct.TensorType(name=n, shape=ex[0].shape) for n in ("img0", "img1")),
                 ct.TensorType(name="t", shape=ex[2].shape)],
-        outputs=[ct.TensorType(name="flow_mask")],
+        outputs=[ct.TensorType(name="flow_mask", dtype=np.float16)],
         minimum_deployment_target=ct.target.macOS14,
         compute_precision=ct.precision.FLOAT16,
         convert_to="mlprogram",
@@ -50,10 +53,10 @@ def export(net: MidNet, width: int, height: int, out: Path):
 
 def bench(path: Path, width: int, height: int, runs: int = 30):
     import coremltools as ct
+    from PIL import Image
 
-    feeds = {"img0": np.random.rand(1, 3, height, width).astype(np.float32),
-             "img1": np.random.rand(1, 3, height, width).astype(np.float32),
-             "t": np.full((1, 1, 1, 1), 0.5, np.float32)}
+    rnd = lambda: Image.fromarray((np.random.rand(height, width, 3) * 255).astype(np.uint8))
+    feeds = {"img0": rnd(), "img1": rnd(), "t": np.full((1, 1, 1, 1), 0.5, np.float32)}
     for name, cu in [("Neural Engine (+CPU)", ct.ComputeUnit.CPU_AND_NE), ("GPU (+CPU)", ct.ComputeUnit.CPU_AND_GPU),
                      ("all", ct.ComputeUnit.ALL)]:
         m = ct.models.MLModel(str(path), compute_units=cu)
@@ -73,6 +76,7 @@ def main():
     ap.add_argument("--height", type=int, default=544)
     ap.add_argument("--out", type=Path, default=Path("exports/midnet.mlpackage"))
     ap.add_argument("--bench", action="store_true")
+    ap.add_argument("--tensor-inputs", action="store_true", help="float tensor inputs instead of images")
     a = ap.parse_args()
     net = MidNet()
     if a.checkpoint:
@@ -82,9 +86,9 @@ def main():
     elif not a.random:
         ap.error("--checkpoint or --random required")
     print(f"MidNet: {count_params(net) / 1e6:.2f} M parameters, input {a.width}x{a.height}")
-    export(net, a.width, a.height, a.out)
+    export(net, a.width, a.height, a.out, images=not a.tensor_inputs)
     print(f"exported {a.out}")
-    if a.bench:
+    if a.bench and not a.tensor_inputs:
         bench(a.out, a.width, a.height)
 
 
