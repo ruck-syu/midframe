@@ -1,6 +1,6 @@
 #!/bin/bash
 # Babysits the synthetic training run on Colab (session "synth"): checks it every 10 min (which also
-# keeps the session active) and pulls the checkpoints every 30 min to ml/runs/colab_synth/.
+# keeps the session active) and pulls the checkpoints each time to ml/runs/colab_synth/.
 # Writes runs/colab_synth/STATUS = done | lost when it ends, then stops the session.
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -29,7 +29,7 @@ while true; do
         if [[ $fails -ge 3 ]]; then echo lost > "$OUT/STATUS"; log "session lost"; exit 0; fi
     else
         fails=0; log "$out"
-        n=$((n + 1)); [[ $((n % 3)) -eq 0 ]] && pull
+        pull
         if [[ $out == *finished* ]]; then
             pull; colab download -s synth /content/mf/train.log "$OUT/train.log" >/dev/null 2>&1
             colab stop -s synth >/dev/null 2>&1
