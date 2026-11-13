@@ -3,13 +3,17 @@
 # version of its private checkpoint dataset (the hand-off point between sessions).
 #   ./publish_checkpoint.sh base   → midframe-train   → dedruck/midframe-ckpt
 #   ./publish_checkpoint.sh m      → midframe-train-m → dedruck/midframe-ckpt-m
+#   ./publish_checkpoint.sh synth  → midframe-train-synth → dedruck/midframe-ckpt-synth
+#   ./publish_checkpoint.sh ft-anime → midframe-ft-anime → dedruck/midframe-ft-anime-ckpt
 set -euo pipefail
 cd "$(dirname "$0")"
 VARIANT=${1:-base}
 case "$VARIANT" in
   base) KERNEL=midframe-train;   DS=midframe-ckpt ;;
   m)    KERNEL=midframe-train-m; DS=midframe-ckpt-m ;;
-  *) echo "variant must be base or m" >&2; exit 2 ;;
+  synth) KERNEL=midframe-train-synth; DS=midframe-ckpt-synth ;;
+  ft-*) KERNEL=midframe-${VARIANT}; DS=midframe-${VARIANT}-ckpt ;;
+  *) echo "variant must be base, m, synth or ft-<content>" >&2; exit 2 ;;
 esac
 D=ckpt_ds_$VARIANT; mkdir -p "$D"; rm -f "$D"/*.pt "$D"/log.jsonl
 uvx --from kaggle kaggle kernels output dedruck/$KERNEL -p "$D/_out" --force >/dev/null

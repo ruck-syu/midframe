@@ -70,6 +70,7 @@ def decode(batch, device, crop: int | None):
     from torchvision.io import decode_jpeg
 
     times = [t for _, t in batch]
+    fulls = []
     batch = [trip for trip, _ in batch]
     flat = [x for trip in batch for x in trip]
     if device.type == "cuda":
@@ -80,6 +81,7 @@ def decode(batch, device, crop: int | None):
     for k in range(len(batch)):
         a, b, c = imgs[3 * k: 3 * k + 3]
         _, h, w = a.shape
+        fulls.append(a)
         if crop:
             y, x = random.randint(0, h - crop), random.randint(0, w - crop)
             a, b, c = (t[:, y:y + crop, x:x + crop] for t in (a, b, c))
@@ -94,7 +96,7 @@ def decode(batch, device, crop: int | None):
             a, b, c = (t[:, : h - h % 32, : w - w % 32] for t in (a, b, c))
         for j, t in enumerate((a, b, c)):
             out[j].append(t)
-    return [torch.stack(o).float() / 255 for o in out] + [torch.tensor(times, device=device)]
+    return [torch.stack(o).float() / 255 for o in out] + [torch.tensor(times, device=device), fulls]
 
 
 # ----------------------------------------------------------------------------- losses
@@ -138,7 +140,7 @@ def evaluate(student, teacher, loader, device, max_batches=40):
     for i, raw in enumerate(loader):
         if i >= max_batches:
             break
-        a, b, c, tm = decode(raw, device, None)
+        a, b, c, tm, _ = decode(raw, device, None)
         t = tm.view(-1, 1, 1, 1)
         flow, mask = student(a, c, t)
         out, _, _ = synthesize(a, c, flow, mask)
@@ -169,6 +171,8 @@ def main():
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--hours", type=float, default=0, help="stop and checkpoint after this long (0 = no limit)")
+    ap.add_argument("--synth", type=float, default=0.0,
+                    help="fraction of each batch made of synthetic large-motion / text / HUD samples (see synthetic.py)")
     a = ap.parse_args()
     started = time.time()
 
@@ -223,6 +227,25 @@ def main():
           f"{len(train_ds)} train / {len(val_ds)} val triplets", flush=True)
 
     print(f"mixed precision: {amp_dtype if amp else 'off'}", flush=True)
+    synth = synth_val = None
+    if a.synth > 0:
+        from .synthetic import Synth
+        synth = Synth(device, crop=a.crop, seed=step)
+        # A fixed synthetic validation set, made from validation frames.
+        vs = Synth(device, crop=a.crop, seed=12345)
+        vfull = [decode(raw, device, None)[4][0].float() / 255 for raw, _ in zip(val_loader, range(16))]
+        synth_val = [vs.batch(vfull, 8) for _ in range(8)]
+        print(f"synthetic samples: {a.synth:.0%} of each batch", flush=True)
+
+    @torch.no_grad()
+    def eval_synth():
+        student.eval()
+        tot = 0.0
+        for sa, sb, sc in synth_val:
+            f, m = student(sa, sc, torch.full((sa.shape[0], 1, 1, 1), 0.5, device=device))
+            tot += psnr(synthesize(sa, sc, f, m)[0], sb)
+        student.train()
+        return tot / len(synth_val)
     t0 = time.time()
     out_of_time = False
     bad_steps = 0
@@ -237,12 +260,19 @@ def main():
                       flush=True)
                 out_of_time = True
                 break
-            x0, xm, x1, tm = decode(raw, device, a.crop)
+            x0, xm, x1, tm, fulls = decode(raw, device, a.crop)
             bsz = x0.shape[0]
+            is_syn = torch.zeros(bsz, dtype=torch.bool, device=device)
+            if synth is not None:
+                k = max(1, round(bsz * a.synth))
+                sa, sb, sc = synth.batch([f.float() / 255 for f in fulls], k)
+                x0, xm, x1 = (torch.cat((x[:bsz - k], y)) for x, y in ((x0, sa), (xm, sb), (x1, sc)))
+                tm = torch.cat((tm[:bsz - k], torch.full((k,), 0.5, device=device)))
+                is_syn[bsz - k:] = True
             # Half the batch against the real middle frame (at its time, usually 0.5), half at random
             # t against RIFE.
             t = torch.rand(bsz, device=device) * 0.9 + 0.05
-            real = torch.rand(bsz, device=device) < 0.5
+            real = (torch.rand(bsz, device=device) < 0.5) | is_syn    # synthetic samples: exact ground truth
             t = torch.where(real, tm, t).view(bsz, 1, 1, 1)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
                 t_flow, t_mask, t_img = teacher(x0, x1, t)
@@ -258,8 +288,10 @@ def main():
 
             distill = max(0.1, 1.0 - step / (0.5 * a.steps))   # fade teacher matching to 10%
             loss_img = charbonnier(out, target) + 0.5 * laplacian_loss(out, target)
-            loss_flow = (flow_up - t_flow).abs().mean() * 0.01 * distill
-            loss_mask = (mask_up - t_mask).abs().mean() * 0.01 * distill
+            # Teacher matching only on real footage (RIFE is weak on the synthetic content).
+            keep = (~is_syn).float()
+            loss_flow = ((flow_up - t_flow).abs().mean((1, 2, 3)) * keep).sum() / keep.sum().clamp(min=1) * 0.01 * distill
+            loss_mask = ((mask_up - t_mask).abs().mean((1, 2, 3)) * keep).sum() / keep.sum().clamp(min=1) * 0.01 * distill
             loss = loss_img + loss_flow + loss_mask
 
             opt.zero_grad(set_to_none=True)
@@ -295,10 +327,14 @@ def main():
             if step % a.eval_every == 0 or step == a.steps:
                 s, te, cf = evaluate(student, teacher, val_loader, device)
                 rec = {"step": step, "val_psnr": s, "teacher_psnr": te, "crossfade_psnr": cf}
+                score = s
+                if synth_val is not None:
+                    rec["synth_psnr"] = eval_synth()
+                    score = 0.5 * (s + rec["synth_psnr"])   # best = good on both real and synthetic
                 print(json.dumps(rec), flush=True)
                 log.write(json.dumps(rec) + "\n"); log.flush()
-                if s > best:
-                    best = s
+                if score > best:
+                    best = score
                     torch.save({"student": student.state_dict(), "widths": widths, "step": step, "val_psnr": s},
                                a.run / "best.pt")
                 save(a.run / "last.pt")

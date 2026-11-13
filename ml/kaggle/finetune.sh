@@ -51,6 +51,9 @@ echo "==> Refreshing the code dataset"
 $KG datasets version -p kaggle/code_ds -m "code $(date +%F_%H%M)" -q
 
 echo "==> Starting the fine-tune notebook"
+# Start from the synthetic-trained general model when it exists.
+SYNTH_DS=""
+$KG datasets status dedruck/midframe-ckpt-synth >/dev/null 2>&1 && SYNTH_DS=', "dedruck/midframe-ckpt-synth"'
 K=kaggle/ft_kernel_$CONTENT
 rm -rf "$K"; mkdir -p "$K"
 sed "s/__CONTENT__/$CONTENT/" kaggle/finetune/midframe_finetune.py > "$K/midframe_ft_$CONTENT.py"
@@ -59,7 +62,7 @@ cat > "$K/kernel-metadata.json" <<META
   "id": "dedruck/midframe-ft-$CONTENT", "title": "midframe-ft-$CONTENT", "code_file": "midframe_ft_$CONTENT.py",
   "language": "python", "kernel_type": "script", "is_private": "true", "enable_gpu": "true",
   "enable_tpu": "false", "enable_internet": "false", "machine_shape": "NvidiaTeslaT4",
-  "dataset_sources": ["dedruck/midframe-ml-code", "dedruck/midframe-ckpt", "dedruck/midframe-ft-$CONTENT"],
+  "dataset_sources": ["dedruck/midframe-ml-code", "dedruck/midframe-ckpt", "dedruck/midframe-ft-$CONTENT"$SYNTH_DS],
   "competition_sources": [], "kernel_sources": ["dedruck/midframe-prep"], "model_sources": []
 }
 META

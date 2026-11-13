@@ -1,0 +1,16 @@
+{
+  "id": "dedruck/midframe-train-synth",
+  "title": "midframe-train-synth",
+  "code_file": "midframe_train_synth.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_tpu": "false",
+  "enable_internet": "false",
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": ["dedruck/midframe-ml-code", "dedruck/midframe-ckpt"],
+  "competition_sources": [],
+  "kernel_sources": ["dedruck/midframe-prep"],
+  "model_sources": []
+}
