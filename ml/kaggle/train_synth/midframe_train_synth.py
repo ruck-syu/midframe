@@ -9,7 +9,7 @@ if COMMON is None:
 sys.path.insert(0, str(COMMON.parent))
 from common import WORK, run, setup_code, setup_data
 
-STEPS = 40_000
+STEPS = 32_000   # same schedule as the Colab run it may resume
 HOURS = 5.5
 LR = 2e-4
 SYNTH = 0.3

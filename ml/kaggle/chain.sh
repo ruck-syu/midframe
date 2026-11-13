@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs the remaining training unattended, one Kaggle session after another:
 #   1. wait for midframe-train (base, to 150k)      → publish midframe-ckpt
-#   2. midframe-train-synth (synthetic large motion / text / HUD, ~5.5 h) → publish midframe-ckpt-synth
+#   2. synthetic run on Colab (watch_synth.sh), or Kaggle midframe-train-synth if Colab dropped it → publish midframe-ckpt-synth
 #      → export, score on held-out film frames + self-test; install as Models/MidNet if not worse
 #   3. anime fine-tune on data/youtube_anime (~4 h) → fetch_finetuned.sh anime (installs if better)
 # Log: ml/runs/chain.log. Start with:  caffeinate -is nohup ml/kaggle/chain.sh >> ml/runs/chain.log 2>&1 &
@@ -45,10 +45,26 @@ log "chain start"
 wait_kernel midframe-train || exit 1
 ./kaggle/publish_checkpoint.sh base && sleep 180
 
-# 2
-push kaggle/train_synth || { log "could not start midframe-train-synth"; exit 1; }
-wait_kernel midframe-train-synth || exit 1
-./kaggle/publish_checkpoint.sh synth && sleep 180
+# 2: the synthetic run trains on Colab (ml/colab/watch_synth.sh pulls its checkpoints); publish it.
+#    If Colab dropped the session early, Kaggle resumes the same run from the last pulled checkpoint.
+publish_dir() {   # $1 = dir with last.pt/best.pt/log.jsonl, $2 = dataset slug
+    echo "{\"title\": \"$2\", \"id\": \"dedruck/$2\", \"licenses\": [{\"name\": \"other\"}]}" > "$1/dataset-metadata.json"
+    if $KG datasets status "dedruck/$2" >/dev/null 2>&1; then $KG datasets version -p "$1" -m "checkpoint $(date +%F_%H%M)" -q
+    else $KG datasets create -p "$1" -q; fi
+}
+while [[ ! -f runs/colab_synth/STATUS ]]; do sleep 300; done
+log "colab synthetic run: $(cat runs/colab_synth/STATUS)"
+D=kaggle/ckpt_ds_synth; rm -rf "$D"; mkdir -p "$D"
+cp runs/colab_synth/last.pt runs/colab_synth/best.pt runs/colab_synth/log.jsonl "$D/" 2>/dev/null
+if [[ $(cat runs/colab_synth/STATUS) == lost ]] && ! grep -q '"step": 32000' runs/colab_synth/log.jsonl 2>/dev/null; then
+    [[ -f $D/last.pt ]] && publish_dir "$D" midframe-ckpt-synth && sleep 180
+    sed -i '' 's#"dedruck/midframe-ckpt"\]#"dedruck/midframe-ckpt", "dedruck/midframe-ckpt-synth"]#' kaggle/train_synth/kernel-metadata.json
+    push kaggle/train_synth || { log "could not start midframe-train-synth"; exit 1; }
+    wait_kernel midframe-train-synth || exit 1
+    ./kaggle/publish_checkpoint.sh synth && sleep 180
+else
+    publish_dir "$D" midframe-ckpt-synth && sleep 180
+fi
 grep -E '"val_psnr"' kaggle/ckpt_ds_synth/log.jsonl | tail -3
 uv run python -m midframe_ml.export --checkpoint kaggle/ckpt_ds_synth/best.pt --out exports/MidNet-synth.mlpackage 2>&1 | grep exported
 old=$(score_heldout "$ROOT/Models/MidNet.mlpackage"); new=$(score_heldout "$PWD/exports/MidNet-synth.mlpackage")
