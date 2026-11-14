@@ -27,7 +27,13 @@ uv run python -m midframe_ml.export --checkpoint kaggle/ckpt_ds_base/best.pt --o
 ## Training so far
 
 Three open films (Big Buck Bunny 60 fps, Sintel, Tears of Steel), 17 k triplets, on Kaggle T4s.
-Held-out PSNR at 92 k steps: 31.9 dB (RIFE teacher 28.2, cross-fade 19.5).
+Held-out PSNR: 31.9 dB at 92 k steps, 32.2 dB at 150 k (RIFE teacher 28.2, cross-fade 19.5). The shipped
+general model continues from 92 k for 32 k steps with 30% synthetic samples (`--synth 0.3`), and the anime
+model is fine-tuned from it on 40 YouTube anime clips (`scripts/fetch_youtube_anime.py`, ≤30 fps only).
+
+Compute: Kaggle gives this account 6 GPU hours a week (check before pushing; oversize runs sit queued
+forever). Free Colab sessions started from the Colab CLI are reclaimed after 20–45 min, so
+`colab/watch_synth.sh` pulls a checkpoint every 10 minutes and runs can resume on Kaggle.
 
 ## Fine-tuning on your content
 
