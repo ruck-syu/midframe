@@ -51,12 +51,18 @@ def setup_data(inputs: Path = Path("/kaggle/input")) -> Path:
     out.mkdir(parents=True, exist_ok=True)
     manifests = sorted(inputs.rglob("manifest.jsonl")) if inputs.exists() else []
     tars = sorted(inputs.rglob("triplets_*.tar")) if inputs.exists() else []
-    if not manifests or not tars:
+    if not manifests:
         sys.exit("triplet data not found (attach the midframe-prep output or a clip dataset)")
     for t in tars:
         print("unpacking", t.name, flush=True)
         with tarfile.open(t) as tf:
             tf.extractall(out, filter="data")
+    # Kaggle may have auto-extracted an uploaded archive: link the image folders next to a manifest.
+    for m in manifests:
+        for d in m.parent.iterdir():
+            if d.is_dir() and not (out / d.name).exists() and any(d.glob("*.jpg")):
+                (out / d.name).symlink_to(d)
+                print("linked", d.name, flush=True)
     with open(out / "manifest.jsonl", "w") as dst:
         for m in manifests:
             text = m.read_text()
