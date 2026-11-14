@@ -21,13 +21,13 @@ echo "==> Preparing triplets from $SRC"
 n=0
 while IFS= read -r -d '' f; do
     name="ft_$(basename "${f%.*}" | sed 's/[^A-Za-z0-9_-]/_/g' | cut -c1-40)"
-    fps=$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 "$f" | awk -F/ '{printf "%d", $1/($2?$2:1)}')
+    fps=$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 "$f" < /dev/null | awk -F/ '{printf "%d", $1/($2?$2:1)}')
     args=(--video "$f" --name "$name" --content "$CONTENT" --out "$DATA" --val-fraction 0.1)
     if [[ $CONTENT == anime ]]; then args+=(--held --stride 2)
     elif [[ $fps -ge 50 ]]; then args+=(--gaps 1,2 --stride 4)
     else args+=(--gaps 1 --stride 3); fi
     echo "  $name (${fps} fps)"
-    uv run python -m midframe_ml.prepare "${args[@]}" | sed 's/^/    /'
+    uv run python -m midframe_ml.prepare "${args[@]}" < /dev/null | sed 's/^/    /'
     n=$((n + 1))
 done < <(find "$SRC" -maxdepth 2 -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.mov' -o -iname '*.webm' -o -iname '*.m4v' -o -iname '*.avi' \) -print0)
 [[ $n -gt 0 ]] || { echo "no videos found in $SRC" >&2; exit 1; }
