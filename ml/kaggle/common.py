@@ -59,8 +59,8 @@ def setup_data(inputs: Path = Path("/kaggle/input")) -> Path:
             tf.extractall(out, filter="data")
     # Kaggle may have auto-extracted an uploaded archive: link the image folders next to a manifest.
     for m in manifests:
-        for d in m.parent.iterdir():
-            if d.is_dir() and not (out / d.name).exists() and any(d.glob("*.jpg")):
+        for d in sorted(m.parent.rglob("*")):
+            if d.is_dir() and not (out / d.name).exists() and next(d.glob("*.jpg"), None):
                 (out / d.name).symlink_to(d)
                 print("linked", d.name, flush=True)
     with open(out / "manifest.jsonl", "w") as dst:
