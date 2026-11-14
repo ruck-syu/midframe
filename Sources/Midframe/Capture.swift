@@ -63,7 +63,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         super.init()
     }
 
+    /// Part of the display to capture (points), for a display filter standing in for a window.
+    var crop: CGRect?
+
     func start() async throws {
+        config.sourceRect = crop ?? .null
         let s = SCStream(filter: filter, configuration: config, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await s.startCapture()

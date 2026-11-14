@@ -91,12 +91,13 @@ final class Session: NSObject {
         }
 
         let filter: SCContentFilter
+        var crop: CGRect?
         let frame: NSRect
         switch target {
         case .window(let w):
             // Captures the window's own contents regardless of what covers it, so the overlay on
             // top of it never feeds back into the capture.
-            filter = Self.windowFilter(w, content: try await Targeting.content(onScreenOnly: false))
+            (filter, crop) = Self.windowFilter(w, content: try await Targeting.content(onScreenOnly: false))
             frame = Targeting.cocoaRect(fromCG: w.frame)
         case .display(let d, let screen):
             // Exclude only the overlay window (not our whole app), so Midframe's own settings
@@ -130,6 +131,7 @@ final class Session: NSObject {
         // which adds timing jitter and drops frames from sources near the cap.
         let capture = try Capture(device: device, filter: filter, pixelSize: pixelSize, maxFPS: maxFPS,
                                   store: store, stats: stats, flow: flow, neural: neural)
+        capture.crop = crop
         capture.onError = { [weak self] error in
             Task { @MainActor in
                 guard let self else { return }
@@ -207,11 +209,12 @@ final class Session: NSObject {
         do {
             let content = try await Targeting.content(onScreenOnly: false)
             guard let w = content.windows.first(where: { $0.windowID == old.windowID }) else { return }
-            let filter = Self.windowFilter(w, content: content)
+            let (filter, crop) = Self.windowFilter(w, content: content)
             store.clear()
             lastJob = ""
             let frame = Targeting.liveBounds(of: w.windowID).map { Targeting.cocoaRect(fromCG: $0.rect) } ?? window.frame
             capture.resize(to: CGSize(width: frame.width * pointPixelScale, height: frame.height * pointPixelScale))
+            capture.crop = crop
             try await capture.restart(filter: filter)
         } catch {
             fputs("warning: could not restart capture: \(error.localizedDescription)\n", stderr)
@@ -222,12 +225,19 @@ final class Session: NSObject {
     /// A window's own stream delivers nothing while the window is fullscreen (the window server
     /// presents it directly), so a fullscreen window is captured through its display instead,
     /// limited to that one window (which also keeps the overlay out of the capture).
-    static func windowFilter(_ w: SCWindow, content: SCShareableContent) -> SCContentFilter {
+    /// A fullscreen window may not cover its whole display: on a notched MacBook it sits below the
+    /// notch (1728x1084 on a 1728x1117 screen), so the capture is cropped to the window (`crop`,
+    /// in display points).
+    static func windowFilter(_ w: SCWindow, content: SCShareableContent) -> (filter: SCContentFilter, crop: CGRect?) {
         let live = Targeting.liveBounds(of: w.windowID)?.rect ?? w.frame
-        if let d = content.displays.first(where: { $0.frame == live }) {
-            return SCContentFilter(display: d, including: [w])
+        if let d = content.displays.first(where: { d in
+            let f = d.frame
+            return f.insetBy(dx: -1, dy: -1).contains(live) && live.width >= f.width - 1 && live.height >= f.height * 0.9
+        }) {
+            let crop = live.offsetBy(dx: -d.frame.minX, dy: -d.frame.minY)
+            return (SCContentFilter(display: d, including: [w]), crop)
         }
-        return SCContentFilter(desktopIndependentWindow: w)
+        return (SCContentFilter(desktopIndependentWindow: w), nil)
     }
 
     var targetDescription: String {
