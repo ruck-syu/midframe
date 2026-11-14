@@ -57,6 +57,7 @@ struct Options {
     var content: ContentType = .games
     var engine: Engine = .neural
     var debugFlow = false
+    var debugView: Int32 = 0
     /// 1 = native resolution, 0.5 = half (¼ of the pixels; much less GPU, softer image).
     var renderScale = 1.0
     var modeName: String { multiplier == 0 ? "auto" : "\(multiplier)x" }
@@ -84,6 +85,7 @@ OPTIONS:
                                     auto = generate a frame for every display refresh (default)
   --engine <neural|classic>         neural: learned motion model on the Neural Engine (default)
                                     classic: GPU block matching
+  --debug-view <branch|kind|flow>    Show hybrid branch, classic candidate kind, or flow
   --show-flow                       Tint generated frames by motion direction/magnitude
   --half-res                        Process at half resolution (~4x less GPU, softer image;
                                     not available for games)
@@ -123,6 +125,12 @@ func parseArgs() -> Options {
             opts.engine = e
         case "--show-flow":
             opts.debugFlow = true
+        case "--debug-view":
+            guard let a = args.first, let mode = ["flow": Int32(1), "branch": 2, "kind": 3][a] else {
+                fail("--debug-view expects branch, kind or flow")
+            }
+            args.removeFirst()
+            opts.debugView = mode
         case "--half-res":
             opts.renderScale = 0.5
         case "--content":

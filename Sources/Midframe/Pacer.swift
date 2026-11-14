@@ -4,7 +4,7 @@ import Foundation
 ///
 /// Interpolating between real frames A and B requires B to exist, so output runs `delay` behind:
 /// at vsync T we show the scene as of r = T − delay, which must lie between two frames we hold.
-/// delay ≈ one source interval + capture/flow latency + the time until T.
+/// Games on the refresh grid reserve only the generated portion of a source interval.
 struct Pacer {
     /// Output frames per source frame: 2 or 3 quantise the phase to k/N; 0 = auto (continuous phase).
     let multiplier: Int
@@ -15,6 +15,64 @@ struct Pacer {
     /// Extra safety margin for source-timing jitter; grows on every starved vsync, decays slowly.
     private(set) var jitterMargin: Double = 0.0015
     private var starving = false
+    private var lastUpdate: Double?
+    private var lastStarved = -Double.infinity
+    private(set) var lockedRefresh: Double = 0
+    private(set) var lockedSteps: Int = 0
+    private var lowerStepSince: Double?
+    private var requirements: [(time: Double, ready: Double, lead: Double)] = []
+    private var lastTarget: Double?
+    private var cadenceStart: Double?
+    private var cadenceAnchor: Double?
+    private var cadenceLast: Double?
+    private var cadenceMultiple = 0
+    private var cadenceRefresh: Double = 0
+
+    /// Qualify distinct source frames, not display callbacks. Grid alignment alone is
+    /// insufficient: irregular games also deliver every frame on the display grid.
+    private mutating func qualifyCadence(refresh: Double, times: [Double]) -> Bool {
+        guard refresh > 0, times.count >= 4 else { return false }
+        let n = Int(((times[1] - times[0]) / refresh).rounded())
+        let consistent = n >= 1 && n <= 12 && zip(times, times.dropFirst()).allSatisfy {
+            abs(($1 - $0) - Double(n) * refresh) < refresh * 0.06
+        }
+        guard consistent else {
+            cadenceStart = nil; cadenceAnchor = nil; cadenceLast = nil
+            return false
+        }
+        let newest = times.last!
+        if cadenceMultiple != n || abs(cadenceRefresh - refresh) > 1e-6
+            || newest < (cadenceLast ?? newest)
+            || newest - (cadenceLast ?? newest) > Double(n) * refresh * 1.5 {
+            cadenceStart = nil; cadenceAnchor = nil
+        }
+        cadenceMultiple = n
+        cadenceRefresh = refresh
+        if cadenceStart == nil { cadenceStart = times[0]; cadenceAnchor = times[0] }
+        let steps = (newest - cadenceAnchor!) / refresh
+        if abs(steps - steps.rounded()) >= 0.06 {
+            cadenceStart = newest; cadenceAnchor = newest
+        }
+        cadenceLast = newest
+        // Slow acquisition, immediate rejection of contradictory source evidence.
+        // Repeated callbacks with unchanged frames cannot qualify a short burst.
+        return newest - cadenceStart! >= 1 - 1e-6
+    }
+
+    /// A new capture timeline must not inherit delay, peak history, or starvation state.
+    mutating func reset() {
+        self = Pacer(multiplier: multiplier, steady: steady)
+    }
+
+    private mutating func resetLock() {
+        lockedRefresh = 0
+        lockedSteps = 0
+        lowerStepSince = nil
+        requirements.removeAll(keepingCapacity: true)
+    }
+    private(set) var intervalPart: Double = 0
+    private(set) var readyPart: Double = 0
+    private(set) var leadPart: Double = 0
 
     init(multiplier: Int, steady: Bool = false) {
         self.multiplier = multiplier
@@ -28,16 +86,71 @@ struct Pacer {
     }
 
     /// Update the smoothed delay. `now` and `target` are CACurrentMediaTime seconds.
-    mutating func updateDelay(interval: Double, readyLatency: Double, now: Double, target: Double) {
-        if !steady { jitterMargin = max(0.0015, jitterMargin - 0.000002) }   // ≈ −0.25 ms/s at 120 Hz
-        let wanted = interval + max(readyLatency, 0) + max(target - now, 0) + jitterMargin
-        if delay == 0 { delay = wanted; return }
-        if steady {
-            // Converge slowly in both directions: the offset should be effectively constant.
+    mutating func updateDelay(interval: Double, readyLatency: Double, now: Double, target: Double,
+                              refresh: Double = 0, times: [Double] = []) {
+        if let previous = lastUpdate,
+           now < previous || now - previous > 0.25 || target < (lastTarget ?? target) {
+            reset()
+        }
+        let elapsed = max(0, now - (lastUpdate ?? now))
+        lastTarget = target
+        let previousRefresh = lockedRefresh
+        lastUpdate = now
+        if !steady { jitterMargin = max(0.0015, jitterMargin - elapsed * 0.001) }
+        lockedRefresh = 0
+        if !steady, multiplier == 0, qualifyCadence(refresh: refresh, times: times) {
+            lockedRefresh = refresh
+        }
+        if lockedRefresh == 0 || abs(lockedRefresh - previousRefresh) > 1e-6 {
+            let nextRefresh = lockedRefresh
+            resetLock()
+            lockedRefresh = nextRefresh
+        }
+        let n = multiplier >= 2 ? Double(multiplier)
+            : (lockedRefresh > 0 ? Double(cadenceMultiple) : 0)
+        intervalPart = lockedRefresh > 0 ? Double(cadenceMultiple - 1) * refresh
+            : (n > 0 ? interval * (n - 1) / n : interval)
+        readyPart = max(readyLatency, 0)
+        leadPart = max(target - now, 0)
+        if lockedRefresh > 0 {
+            // Time-window peaks reject callback jitter without hiding a new latency spike.
+            requirements.removeAll { now - $0.time > 0.5 }
+            requirements.append((now, readyPart, leadPart))
+            readyPart = requirements.map(\.ready).max() ?? readyPart
+            leadPart = requirements.map(\.lead).max() ?? leadPart
+        }
+        var wanted = intervalPart + readyPart + leadPart + jitterMargin
+        if !steady, lockedRefresh == 0 { wanted = min(wanted, 2 * interval) }
+        if lockedRefresh > 0, let anchor = times.last {
+            // Include the source grid phase: rounding the duration alone is insufficient when
+            // capture and display timestamps have a fixed phase offset.
+            // Canonical positive phase survives anchor advances and floating-point modulo
+            // wraparound at exact vsyncs; neither should change the persistent step count.
+            var phase = (target - anchor).truncatingRemainder(dividingBy: refresh)
+            if phase < 0 { phase += refresh }
+            if phase < refresh * 1e-6 || refresh - phase < refresh * 1e-6 { phase = 0 }
+            let requiredSteps = max(0, Int(ceil((wanted - phase) / refresh - 1e-6)))
+            if lockedSteps == 0 || requiredSteps > lockedSteps {
+                lockedSteps = requiredSteps
+                lowerStepSince = nil
+            } else if lockedSteps > 0,
+                      wanted <= Double(lockedSteps - 1) * refresh + phase - 0.002 {
+                if lowerStepSince == nil { lowerStepSince = now }
+                if now - lowerStepSince! >= 1 {
+                    lockedSteps -= 1
+                    lowerStepSince = nil
+                }
+            } else {
+                lowerStepSince = nil
+            }
+            delay = Double(lockedSteps) * refresh + phase
+        } else if delay == 0 {
+            delay = wanted
+        } else if steady {
             delay += (wanted > delay ? 0.02 : 0.003) * (wanted - delay)
         } else {
-            // Grow quickly (avoid starving), shrink slowly (avoid phase jitter).
-            delay += (wanted > delay ? 0.25 : 0.02) * (wanted - delay)
+            let rate = wanted > delay ? 0.25 : (now - lastStarved > 0.5 ? 0.1 : 0.02)
+            delay += (1 - pow(1 - rate, elapsed * 60)) * (wanted - delay)
         }
     }
 
@@ -46,7 +159,13 @@ struct Pacer {
     mutating func noteStarved() {
         // Steady mode: smaller steps and no decay (see updateDelay), so the A/V offset settles once
         // and then stays put.
-        if !starving { jitterMargin = min(jitterMargin + (steady ? 0.001 : 0.0015), steady ? 0.015 : 0.02) }
+        lastStarved = lastUpdate ?? lastStarved
+        if !starving { jitterMargin = min(jitterMargin + (steady ? 0.001 : 0.0015), steady ? 0.015 : 0.008) }
+        if !starving, lockedRefresh > 0 {
+            lockedSteps += 1
+            delay += lockedRefresh
+            lowerStepSince = nil
+        }
         starving = true
     }
 
@@ -57,6 +176,9 @@ struct Pacer {
     /// `times` are the display times of the held frames, oldest first.
     func decide(times: [Double], contentTime r: Double) -> Decision? {
         guard let last = times.indices.last else { return nil }
+        if lockedRefresh > 0, abs(r - times[last]) < lockedRefresh * 0.06 {
+            return .single(index: last, kind: .source)
+        }
         if r >= times[last] { return .single(index: last, kind: .held) }
         if r <= times[0] { return .single(index: 0, kind: .source) }
         var i = last - 1
@@ -64,7 +186,11 @@ struct Pacer {
         let span = times[i + 1] - times[i]
         guard span > 0 else { return .single(index: i + 1, kind: .source) }
         var t = (r - times[i]) / span
-        if multiplier >= 2 {
+        if lockedRefresh > 0 {
+            let n = max(1, (span / lockedRefresh).rounded())
+            t = (t * n).rounded() / n
+            if t >= 1 { return .single(index: i + 1, kind: .source) }
+        } else if multiplier >= 2 {
             t = (t * Double(multiplier) + 1e-6).rounded(.down) / Double(multiplier)
         }
         if t <= 1e-4 { return .single(index: i, kind: .source) }

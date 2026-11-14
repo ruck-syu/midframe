@@ -36,6 +36,7 @@ final class FrameStore {
     private var interval: Double = 1.0 / 60.0
     private var readyLatency: Double = 0.005
     private var recentIntervals: [Double] = []
+    private var generation: UInt64 = 0
 
     init(capacity: Int = 5) {
         self.capacity = capacity
@@ -46,6 +47,7 @@ final class FrameStore {
         lock.lock(); defer { lock.unlock() }
         if let prev = frames.last {
             let dt = frame.displayTime - prev.displayTime
+            if dt <= 0 || dt >= 0.25 { clearLocked() }
             if dt > 0.002 && dt < 0.25 {
                 interval += 0.1 * (dt - interval)
                 recentIntervals.append(dt)
@@ -69,8 +71,14 @@ final class FrameStore {
         return frames
     }
 
+    /// Pair the frame timeline with its reset generation under the same lock.
+    func snapshot() -> (frames: [CapturedFrame], generation: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        return (frames, generation)
+    }
+
     /// Smoothed time between distinct source frames, and from display time to ready-to-render.
-    func cadence() -> (interval: Double, readyLatency: Double, baseInterval: Double) {
+    func cadence() -> (interval: Double, readyLatency: Double, baseInterval: Double, gameInterval: Double) {
         lock.lock(); defer { lock.unlock() }
         // The source's real frame period: a low percentile of recent gaps. Gaps where the whole
         // frame stayed identical (dropped as duplicates, e.g. a still anime shot) are multiples of
@@ -80,11 +88,21 @@ final class FrameStore {
             let sorted = recentIntervals.sorted()
             base = sorted[sorted.count / 4]
         }
-        return (interval, readyLatency, base)
+        let recent = recentIntervals.suffix(8).sorted()
+        let game = recent.isEmpty ? interval : recent[recent.count / 2]
+        return (interval, readyLatency, base, game)
     }
 
     func clear() {
         lock.lock(); defer { lock.unlock() }
+        clearLocked()
+    }
+
+    private func clearLocked() {
+        generation &+= 1
         frames.removeAll()
+        recentIntervals.removeAll()
+        interval = 1.0 / 60.0
+        readyLatency = 0.005
     }
 }

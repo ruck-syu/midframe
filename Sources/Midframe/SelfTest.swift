@@ -541,6 +541,217 @@ enum SelfTest {
         check("auto continuous", pa.decide(times: times, contentTime: i * 0.25), .interpolate(a: 0, b: 1, t: 0.25))
         check("starved", p2.decide(times: times, contentTime: 0.2), .single(index: 2, kind: .held))
         check("too old", p2.decide(times: times, contentTime: -0.1), .single(index: 0, kind: .source))
+        func expect(_ name: String, _ condition: Bool) {
+            if !condition { print("  ✗ pacer \(name)"); ok = false }
+        }
+        for hz in [60.0, 120.0] {
+            let refresh = 1 / hz
+            var locked = Pacer(multiplier: 0)
+            let history = (0..<5).map { Double($0) * i }
+            let target = history.last! + 4 * refresh
+            // Feed a second of distinct, consistent source evidence before locking.
+            for tick in 0...Int(hz) {
+                let t = target - 1 + Double(tick) * refresh
+                let advance = floor((Double(tick) / hz - 1) / i + 1e-6) * i
+                let h = history.map { $0 + advance }
+                locked.updateDelay(interval: i, readyLatency: 0.014, now: t - refresh,
+                                   target: t, refresh: refresh, times: h)
+            }
+            locked.updateDelay(interval: i, readyLatency: 0.014, now: target - refresh,
+                               target: target, refresh: refresh, times: history)
+            expect("\(hz) Hz lock", locked.lockedRefresh == refresh)
+            // At 120 Hz, filling all four phases reserves 3I/4, rather than I/2 for 2x.
+            expect("\(hz) Hz delay", abs(locked.delay - 0.05) < 1e-6)
+            let n = Int((i / refresh).rounded())
+            for k in 0..<n {
+                let r = i + Double(k) * refresh
+                let expected: Pacer.Decision = k == 0 ? .single(index: 1, kind: .source)
+                    : .interpolate(a: 1, b: 2, t: Double(k) / Double(n))
+                check("\(hz) Hz phase \(k)", locked.decide(times: history, contentTime: r), expected)
+            }
+            check("latest is real", locked.decide(times: history, contentTime: history.last!),
+                  .single(index: 4, kind: .source))
+            // A constant source/display phase offset still lands exactly on the source grid.
+            locked.updateDelay(interval: i, readyLatency: 0.014, now: target - refresh + 0.002,
+                               target: target + 0.002, refresh: refresh, times: history)
+            let steps = (target + 0.002 - locked.delay - history[0]) / refresh
+            expect("phase offset", abs(steps - steps.rounded()) < 1e-6)
+            let offGrid = (0..<5).map { Double($0) / 24 }
+            locked.updateDelay(interval: 1 / 24, readyLatency: 0.014, now: target,
+                               target: target + refresh, refresh: refresh, times: offGrid)
+            // 24 fps is on-grid at 120 Hz, but not at 60 Hz.
+            expect("off-grid fallback", hz == 120 || locked.lockedRefresh == 0)
+            let irregular = [0.0, i, 2 * i + 0.004, 3 * i, 4 * i]
+            locked.updateDelay(interval: i, readyLatency: 0, now: target + refresh,
+                               target: target + 2 * refresh, refresh: refresh, times: irregular)
+            expect("irregular fallback", locked.lockedRefresh == 0)
+        }
+        // Advance a real 30 fps capture timeline, admitting frames only after inference
+        // completes. Start at the peak so the entire jitter run (including acquisition)
+        // must retain the same grid step, rather than merely settling eventually.
+        for hz in [60, 120] {
+            let refresh = 1 / Double(hz)
+            var p = Pacer(multiplier: 0)
+            var initialSteps = 0
+            var starved = 0, offPhase = 0, flips = 0, gridErrors = 0
+            var phases = Set<Int>()
+            var lastNewest = Int.min
+            func history(_ now: Double, _ ready: Double) -> [Double] {
+                // A slower inference cannot remove frames already delivered to the store.
+                let newest = max(lastNewest, Int(floor((now - ready - 0.001) / i)))
+                lastNewest = newest
+                return ((newest - 4)...newest).map { Double($0) * i + 0.001 }
+            }
+            // Warm up qualification with the same worst-case ready/lead budget.
+            for tick in (-hz)...(-1) {
+                let target = 2 + Double(tick) * refresh
+                let lead = refresh + 0.004
+                let now = target - lead
+                p.updateDelay(interval: i, readyLatency: 0.016, now: now, target: target,
+                              refresh: refresh, times: history(now, 0.016))
+            }
+            for tick in 0..<(hz * 4) {
+                let target = 2 + Double(tick) * refresh
+                let lead = refresh + (tick % 2 == 0 ? 0.004 : -0.004)
+                let ready = tick % 3 == 0 ? 0.016 : 0.012
+                let now = target - lead
+                let frames = history(now, ready)
+                p.updateDelay(interval: i, readyLatency: ready, now: now, target: target,
+                              refresh: refresh, times: frames)
+                if tick == 0 { initialSteps = p.lockedSteps }
+                if p.lockedSteps != initialSteps { flips += 1 }
+                let r = target - p.delay
+                let grid = (r - frames[0]) / refresh
+                if abs(grid - grid.rounded()) > 1e-6 { gridErrors += 1 }
+                switch p.decide(times: frames, contentTime: r) {
+                case .single(_, let kind):
+                    if kind == .held { starved += 1; p.noteStarved() }
+                    else { phases.insert(0); p.noteFed() }
+                case .interpolate(_, _, let t):
+                    let phase = t * Double(hz / 30)
+                    if abs(phase - phase.rounded()) > 1e-6 { offPhase += 1 }
+                    phases.insert(Int(phase.rounded()))
+                    p.noteFed()
+                case nil: starved += 1
+                }
+            }
+            expect("\(hz) Hz jitter constant steps", flips == 0)
+            expect("\(hz) Hz jitter no starvation", starved == 0)
+            expect("\(hz) Hz jitter source grid", gridErrors == 0)
+            expect("\(hz) Hz jitter phases", offPhase == 0 && phases == Set(0..<(hz / 30)))
+
+            // One refresh of extra inference must raise the budget on the very first tick.
+            let highReady = 0.016 + refresh
+            let target = 6.0
+            let lead = refresh + 0.004
+            let now = target - lead
+            p.updateDelay(interval: i, readyLatency: highReady, now: now, target: target,
+                          refresh: refresh, times: history(now, highReady))
+            let raised = p.lockedSteps
+            expect("\(hz) Hz immediate rise", raised == initialSteps + 1)
+            // Sustain the higher requirement before dropping it again.
+            for tick in 1...hz {
+                let t = target + Double(tick) * refresh
+                p.updateDelay(interval: i, readyLatency: highReady, now: t - lead, target: t,
+                              refresh: refresh, times: history(t - lead, highReady))
+                expect("\(hz) Hz sustained rise", p.lockedSteps == raised)
+            }
+            var firstDrop: Double?
+            for tick in 1...(hz * 2) {
+                let t = 7 + Double(tick) * refresh
+                p.updateDelay(interval: i, readyLatency: 0.016, now: t - lead, target: t,
+                              refresh: refresh, times: history(t - lead, 0.016))
+                if p.lockedSteps < raised, firstDrop == nil { firstDrop = Double(tick) * refresh }
+            }
+            // Peak expires after 0.5 s, then a continuous 1 s lower-step qualification.
+            expect("\(hz) Hz delayed fall", firstDrop.map { $0 >= 1.5 - 1e-6 && $0 <= 1.5 + 2 * refresh } ?? false)
+            expect("\(hz) Hz fall one step", p.lockedSteps == initialSteps)
+            let beforeStarved = p.lockedSteps
+            let beforeDelay = p.delay
+            p.noteStarved()
+            expect("\(hz) Hz starvation raises immediately", p.lockedSteps == beforeStarved + 1
+                   && abs(p.delay - beforeDelay - refresh) < 1e-9)
+            p.noteStarved()
+            expect("\(hz) Hz starvation once per episode", p.lockedSteps == beforeStarved + 1)
+            p.updateDelay(interval: i, readyLatency: 0, now: 9.01 - lead, target: 9.01,
+                          refresh: refresh, times: [0, i, 2 * i + 0.004, 3 * i])
+            expect("\(hz) Hz lock state cleared", p.lockedRefresh == 0 && p.lockedSteps == 0)
+            p.reset()
+            expect("\(hz) Hz timeline reset", p.delay == 0 && p.lockedSteps == 0 && p.jitterMargin == 0.0015)
+            print(String(format: "  pacing %d Hz: 4 s jitter, steps %d, flips %d, grid errors %d, starvation %d, phases %@; rise +1 in 1 tick, fall at %.3f s (0.5 s peak + 1 s safety)",
+                         hz, initialSteps, flips, gridErrors, starved,
+                         phases.sorted().map { String(format: "%.2f", Double($0) / Double(hz / 30)) }.joined(separator: ","),
+                         firstDrop ?? -1))
+        }
+        // Alternating on-grid gaps must never lock, even though every timestamp is
+        // grid aligned and the median happens to be an integer refresh multiple.
+        var irregularPacer = Pacer(multiplier: 0)
+        let refresh = 1.0 / 60
+        var sourceTimes = [0.0]
+        for frame in 1...180 {
+            sourceTimes.append(sourceTimes.last! + Double(frame % 2 == 0 ? 2 : 3) * refresh)
+            let target = sourceTimes.last! + 2 * refresh
+            irregularPacer.updateDelay(interval: 2 * refresh, readyLatency: 0.014,
+                                       now: target - refresh, target: target, refresh: refresh,
+                                       times: Array(sourceTimes.suffix(5)))
+            expect("variable on-grid cadence stays continuous", irregularPacer.lockedRefresh == 0
+                   && irregularPacer.lockedSteps == 0)
+        }
+        var burst = Pacer(multiplier: 0)
+        let shortHistory = (0..<5).map { Double($0) / 30 }
+        for tick in 0...120 {
+            let target = 1 + Double(tick) * refresh
+            burst.updateDelay(interval: i, readyLatency: 0.014, now: target - refresh,
+                              target: target, refresh: refresh, times: shortHistory)
+        }
+        expect("unchanged frames cannot acquire lock", burst.lockedRefresh == 0)
+        var transition = Pacer(multiplier: 0)
+        var evidence = [0.0]
+        for frame in 1...40 {
+            evidence.append(Double(frame) * i)
+            let t = evidence.last! + 2 * refresh
+            transition.updateDelay(interval: i, readyLatency: 0.014, now: t - refresh,
+                                   target: t, refresh: refresh, times: Array(evidence.suffix(5)))
+            if frame < 30 { expect("short stable burst stays continuous", transition.lockedRefresh == 0) }
+        }
+        expect("one second acquires lock", transition.lockedRefresh > 0)
+        evidence.append(evidence.last! + 3 * refresh)
+        var t = evidence.last! + 2 * refresh
+        transition.updateDelay(interval: i, readyLatency: 0.014, now: t - refresh,
+                               target: t, refresh: refresh, times: Array(evidence.suffix(5)))
+        expect("changed multiple clears lock and steps", transition.lockedRefresh == 0 && transition.lockedSteps == 0)
+        for _ in 0..<20 {
+            evidence.append(evidence.last! + i)
+            t = evidence.last! + 2 * refresh
+            transition.updateDelay(interval: i, readyLatency: 0.014, now: t - refresh,
+                                   target: t, refresh: refresh, times: Array(evidence.suffix(5)))
+            expect("reacquisition needs fresh second", transition.lockedRefresh == 0)
+        }
+        for n in [2, 3] {
+            var fixed = Pacer(multiplier: n)
+            fixed.updateDelay(interval: i, readyLatency: 0.014, now: 1, target: 1)
+            expect("fixed interval \(n)", abs(fixed.intervalPart - i * Double(n - 1) / Double(n)) < 1e-9)
+        }
+        var margins: [Double] = []
+        for hz in [60, 120] {
+            var p = Pacer(multiplier: 2)
+            p.updateDelay(interval: i, readyLatency: 0, now: 0, target: 0)
+            p.noteStarved()
+            for tick in 1...hz {
+                p.updateDelay(interval: i, readyLatency: 0, now: Double(tick) / Double(hz),
+                              target: Double(tick) / Double(hz))
+            }
+            margins.append(p.jitterMargin)
+            expect("time decay", abs(p.jitterMargin - 0.002) < 1e-9)
+        }
+        expect("refresh-independent margin", abs(margins[0] - margins[1]) < 1e-9)
+        var recovery = Pacer(multiplier: 0)
+        recovery.updateDelay(interval: 0.125, readyLatency: 0.014, now: 0, target: 1 / 60.0)
+        for tick in 1...60 {
+            let now = Double(tick) / 60
+            recovery.updateDelay(interval: i, readyLatency: 0.014, now: now, target: now + 1 / 60.0)
+        }
+        expect("hitch recovery within 1 s", abs(recovery.delay - (i + 0.014 + 1 / 60.0 + 0.0015)) < 0.005)
         print(ok ? "pacer: ok\n" : "pacer: FAILED\n")
         return ok
     }

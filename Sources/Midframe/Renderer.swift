@@ -56,6 +56,10 @@ final class Renderer {
 
     inline float cdiff(float3 x, float3 y) { float3 d = abs(x - y); return max(d.x, max(d.y, d.z)); }
 
+    inline bool inFrame(float2 uv, float2 px) {
+        return all(uv >= 0.5 * px) && all(uv <= 1.0 - 0.5 * px);
+    }
+
     // Gather-warp with occlusion reasoning from forward/backward consistency.
     //
     // FA: motion A→B defined on A's grid; FB: motion A→B defined on B's grid (full-res px after
@@ -75,10 +79,20 @@ final class Renderer {
         float2 xa = uv - t * v * px;
         float2 xb = uv + (1.0 - t) * v * px;
         float vtol = 6.0 + 0.1 * length(v);
-        bool okA = length(FA.sample(s, xa).xy * fscale - v) < vtol;
-        bool okB = length(FB.sample(s, xb).xy * fscale - v) < vtol;
+        bool validA = inFrame(xa, px), validB = inFrame(xb, px);
+        bool okA = validA && length(FA.sample(s, xa).xy * fscale - v) < vtol;
+        bool okB = validB && length(FB.sample(s, xb).xy * fscale - v) < vtol;
         float3 a = A.sample(s, xa).rgb;
         float3 b = B.sample(s, xb).rgb;
+        // Missing image data must not turn a clamped edge column into a moving band.
+        if (!validA || !validB) {
+            Cand edge;
+            edge.v = v;
+            edge.kind = validA ? 1 : (validB ? 2 : 0);
+            edge.score = (validA || validB) ? 1.0 + 0.001 * length(v) : 3.0;
+            edge.c = validA ? a : (validB ? b : (t < 0.5 ? A.sample(s, uv).rgb : B.sample(s, uv).rgb));
+            return edge;
+        }
         // Static content (HUD text, UI) can't be the source of moving content: if one side's sample
         // lands on something that is identical in both frames, that side is occluded by it.
         // Only relevant when the two sides disagree; a clean match needs no occlusion reasoning.
@@ -158,9 +172,9 @@ final class Renderer {
         bool centreSame = cdiff(a0, b0) < 0.01;
         bool isStatic = false;
         if (centreSame) {
-            float e = 0.0;
-            for (int i = 0; i < 4 && e < 0.01; i++)
-                e = max(e, cdiff(A.sample(s, in.uv + o[i] * px).rgb, B.sample(s, in.uv + o[i] * px).rgb));
+            int support = 0;
+            for (int i = 0; i < 4; i++)
+                support += cdiff(A.sample(s, in.uv + o[i] * px).rgb, B.sample(s, in.uv + o[i] * px).rgb) < 0.01 ? 1 : 0;
             bool explained = false, anyGlobal = false;
             for (int g = 0; g < gc && !explained; g++) {
                 if (length(globals[g]) < 0.5) continue;
@@ -175,9 +189,9 @@ final class Renderer {
                 }
                 explained = m < 0.08;
             }
-            // Unchanged over the patch, or (with a known dominant motion) unchanged at the centre and
-            // not explained by it, e.g. the anti-aliased edge of a HUD glyph.
-            isStatic = !explained && (e < 0.01 || anyGlobal);
+            // Games need neighbourhood support even under a pan: one coincidental colour
+            // match must not freeze a moving texel. Two neighbours preserve HUD glyph edges.
+            isStatic = !explained && (support == 4 || (anyGlobal && (P.content != 0 || support >= 2)));
         }
 
         // Anime: only rigid camera/layer motion (the dominant motions, or none) is interpolated.
@@ -286,9 +300,9 @@ final class Renderer {
             const float2 o[4] = { float2(-1, -1), float2(1, -1), float2(-1, 1), float2(1, 1) };
             float3 a0 = A.sample(s, in.uv).rgb, b0 = B.sample(s, in.uv).rgb;
             if (cdiff(a0, b0) < 0.01) {
-                float e = 0.0;
-                for (int i = 0; i < 4 && e < 0.01; i++)
-                    e = max(e, cdiff(A.sample(s, in.uv + o[i] * px).rgb, B.sample(s, in.uv + o[i] * px).rgb));
+                int support = 0;
+                for (int i = 0; i < 4; i++)
+                    support += cdiff(A.sample(s, in.uv + o[i] * px).rgb, B.sample(s, in.uv + o[i] * px).rgb) < 0.01 ? 1 : 0;
                 bool explained = false, anyGlobal = false;
                 for (int g = 0; g < gc && !explained; g++) {
                     if (length(globals[g]) < 0.5) continue;
@@ -302,7 +316,7 @@ final class Renderer {
                     }
                     explained = mm < 0.08;
                 }
-                if (!explained && (e < 0.01 || anyGlobal)) {
+                if (!explained && (support == 4 || (anyGlobal && (P.content != 0 || support >= 2)))) {
                     float2 fsize = float2(FA.get_width(), FA.get_height());
                     for (int i = 0; i < 2; i++) {
                         float2 cv = candidate(i, in.uv, fsize, P.fscale, gc, globals, FA, FB, s);
@@ -335,8 +349,15 @@ final class Renderer {
         float2 fa = n.xy * P.scale, fb = n.zw * P.scale;
         float2 v = fb - fa;                         // A→B motion of the content at this pixel
         float m = K.sample(s, q).r;
-        float3 a = A.sample(s, q + fa * px).rgb;
-        float3 b = B.sample(s, q + fb * px).rgb;
+        float2 xa = q + fa * px, xb = q + fb * px;
+        bool validA = inFrame(xa, px), validB = inFrame(xb, px);
+        float3 a = A.sample(s, xa).rgb;
+        float3 b = B.sample(s, xb).rgb;
+        if (!validA || !validB) {
+            float3 edge = validA ? a : (validB ? b : (t < 0.5 ? A.sample(s, in.uv).rgb : B.sample(s, in.uv).rgb));
+            if (P.debugFlow == 2) return float4(1.0, 0.0, 1.0, 1.0);
+            return float4(edge, 1.0);
+        }
         float wa = m * (1.0 - t), wb = (1.0 - m) * t;
         float3 c = (a * wa + b * wb) / max(wa + wb, 1e-4);
         float agree = cdiff(a, b);   // how well the two warped samples match
@@ -380,9 +401,12 @@ final class Renderer {
             // Clean, or a good match on a dominant motion (measured over large areas, so reliable even
             // where sub-pixel resampling of sharp edges keeps the colour match from being exact).
             bool clean = best.kind == 3 && (best.score < 0.03 * P.tol || (onDominant && best.score < 0.1 * P.tol));
+            // A one-sided classic repair must agree with the model on that same side.
+            bool sideConsistent = (best.kind == 1 && (m > 0.75 || cdiff(best.c, a) < 0.05 * P.tol))
+                || (best.kind == 2 && (m < 0.25 || cdiff(best.c, b) < 0.05 * P.tol));
             bool better = (best.kind == 3 && agree >= 0.04 * P.tol && best.score < 0.5 * agree)
                 // a consistent one-sided (occlusion) explanation where the model's samples conflict
-                || ((best.kind == 1 || best.kind == 2) && agree >= 0.1 * P.tol);
+                || (sideConsistent && agree >= 0.1 * P.tol);
             if (P.debugFlow == 3) {
                 const float3 k[5] = { float3(0.5, 0.5, 0.5), float3(1, 0, 0), float3(1, 0, 1), float3(0.2, 0.4, 1), float3(0, 0.6, 0) };
                 return float4(k[best.kind + 1] * (best.kind == 3 && best.score >= 0.03 * P.tol ? 0.5 : 1.0), 1.0);
@@ -454,7 +478,8 @@ final class Renderer {
 
     /// Present one job to the layer. Returns false if no drawable was available this vsync.
     @discardableResult
-    func draw(_ job: Job, to layer: CAMetalLayer, debugFlow: Bool = false) -> Bool {
+    func draw(_ job: Job, to layer: CAMetalLayer, debugFlow: Bool = false, debugMode: Int32? = nil,
+              targetTime: Double? = nil, stats: Stats? = nil) -> Bool {
         let tex: MTLTexture
         switch job {
         case .single(let f): tex = f.texture
@@ -463,9 +488,17 @@ final class Renderer {
         let size = CGSize(width: tex.width, height: tex.height)
         if layer.drawableSize != size { layer.drawableSize = size }   // render 1:1 with the capture
 
-        guard let drawable = layer.nextDrawable(),
+        let waitStart = CACurrentMediaTime()
+        let next = layer.nextDrawable()
+        stats?.recordDrawable(wait: CACurrentMediaTime() - waitStart, available: next != nil)
+        guard let drawable = next,
               let cmd = queue.makeCommandBuffer() else { return false }
-        encode(job, into: drawable.texture, cmd: cmd, debugFlow: debugFlow)
+        encode(job, into: drawable.texture, cmd: cmd, debugFlow: debugFlow, debugMode: debugMode)
+        if let targetTime, let stats {
+            drawable.addPresentedHandler { d in
+                if d.presentedTime > 0 { stats.recordPresented(offset: d.presentedTime - targetTime) }
+            }
+        }
         cmd.present(drawable)
         cmd.commit()
         return true

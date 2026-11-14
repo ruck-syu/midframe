@@ -14,6 +14,9 @@ final class Stats {
         var captureLatencyMs: Double = 0 // window-server display → our process
         var glassLatencyMs: Double = 0   // content time → the vsync that shows it
         var flowMs: Double = 0           // GPU time for pyramid + flow per source frame
+        var presentOffsetMs: Double = 0 // actual presentation minus display-link target
+        var drawableWaitMs: Double = 0
+        var drawableMisses = 0
         var delayMs: Double = 0          // how far output runs behind (≈ audio offset to set)
         var neuralMs: Double = 0         // shrink + model inference per source frame (wall)
         var neuralFailures = 0           // inferences that failed this window
@@ -36,7 +39,25 @@ final class Stats {
     private var neuralSum = 0.0
     private var neuralFailures = 0
     private var neuralSkips = 0
+    private var presentedCount = 0
+    private var presentedSum = 0.0
+    private var drawableWait = 0.0
+    private var drawableRequests = 0
+    private var drawableMisses = 0
     private var last = Snapshot()
+
+    func recordDrawable(wait: Double, available: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        drawableRequests += 1
+        drawableWait += wait
+        if !available { drawableMisses += 1 }
+    }
+
+    func recordPresented(offset: Double) {
+        lock.lock(); defer { lock.unlock() }
+        presentedCount += 1
+        presentedSum += offset
+    }
 
     func recordDelivery() {
         lock.lock(); defer { lock.unlock() }
@@ -98,6 +119,11 @@ final class Stats {
         s.glassLatencyMs = latencySamples > 0 ? glassLatencySum / Double(latencySamples) * 1000 : last.glassLatencyMs
         s.flowMs = flows > 0 ? flowSum / Double(flows) * 1000 : last.flowMs
         s.neuralMs = neurals > 0 ? neuralSum / Double(neurals) * 1000 : last.neuralMs
+        s.presentOffsetMs = presentedCount > 0 ? presentedSum / Double(presentedCount) * 1000 : last.presentOffsetMs
+        s.drawableWaitMs = drawableRequests > 0 ? drawableWait / Double(drawableRequests) * 1000 : 0
+        s.drawableMisses = drawableMisses
+        drawableRequests = 0; drawableWait = 0; drawableMisses = 0
+        presentedCount = 0; presentedSum = 0
         s.neuralFailures = neuralFailures
         let attempts = neurals + neuralSkips + neuralFailures
         s.neuralCoverage = attempts > 0 ? Double(neurals) / Double(attempts) : last.neuralCoverage

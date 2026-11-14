@@ -31,6 +31,8 @@ final class Session: NSObject {
     private var hudTimer: Timer?
     private var hudVisible: Bool
     private var debugFlow: Bool
+    private var phase: Double = 0
+    private var pacerGeneration: UInt64 = 0
     private var pacer: Pacer
     private var lastShownIndex: UInt64 = 0
     private var lastJob = ""
@@ -79,6 +81,8 @@ final class Session: NSObject {
         content.hud.isHidden = !options.showHUD
         window.contentView = content
         content.metalView.metalLayer.device = device
+        // Two drawables can block nextDrawable on the display-link thread under game load.
+        content.metalView.metalLayer.maximumDrawableCount = 3
 
         super.init()
     }
@@ -295,24 +299,31 @@ final class Session: NSObject {
             guard let f = store.latest() else { return }
             let isNew = f.index != lastShownIndex
             if isNew {
-                guard renderer.draw(.single(f), to: layer) else { return }
+                guard renderer.draw(.single(f), to: layer, targetTime: target, stats: stats) else { return }
                 lastShownIndex = f.index
             }
             stats.recordPresent(isNew ? .source : .held, glassLatency: isNew ? target - f.displayTime : nil)
             return
         }
 
-        let frames = store.all()
+        let snapshot = store.snapshot()
+        if snapshot.generation != pacerGeneration {
+            pacer.reset()
+            pacerGeneration = snapshot.generation
+        }
+        let frames = snapshot.frames
         guard !frames.isEmpty else { return }
         let cadence = store.cadence()
-        pacer.updateDelay(interval: options.content.steadyPacing ? cadence.baseInterval : cadence.interval,
-                          readyLatency: cadence.readyLatency, now: CACurrentMediaTime(), target: target)
+        pacer.updateDelay(interval: options.content.steadyPacing ? cadence.baseInterval : cadence.gameInterval,
+                          readyLatency: cadence.readyLatency, now: CACurrentMediaTime(), target: target,
+                          refresh: link.targetTimestamp - link.timestamp, times: frames.map(\.displayTime))
         let r = target - pacer.delay
         guard let decision = pacer.decide(times: frames.map(\.displayTime), contentTime: r) else { return }
 
         let job: Renderer.Job
         let kind: Stats.PresentKind
         var contentTime: Double? = r
+        phase = 0
         switch decision {
         case .single(let i, let k):
             job = .single(frames[i]); kind = k
@@ -321,7 +332,7 @@ final class Session: NSObject {
                 // and has no meaningful latency.
                 // A real late frame is overdue by less than ~1.5 frame periods; longer gaps are
                 // duplicates (static shots, drawings on twos/threes) where holding is correct.
-                let period = options.content.steadyPacing ? cadence.baseInterval : cadence.interval
+                let period = options.content.steadyPacing ? cadence.baseInterval : cadence.gameInterval
                 let limit = options.content.steadyPacing ? 1.5 : 2.0
                 if CACurrentMediaTime() - frames[i].arrivalTime < limit * period { pacer.noteStarved() }
                 contentTime = nil
@@ -330,6 +341,8 @@ final class Session: NSObject {
                 contentTime = frames[i].displayTime
             }
         case .interpolate(let a, let b, let t):
+            phase = t
+            contentTime = frames[a].displayTime + t * (frames[b].displayTime - frames[a].displayTime)
             pacer.noteFed()
             if let flow = frames[b].aux?.flowFromPrev, frames[b].aux?.isCut != true {
                 job = .interpolate(frames[a], frames[b], flow: flow, t: Float(t)); kind = .generated
@@ -337,13 +350,15 @@ final class Session: NSObject {
                 // No motion field (first frame / resize) or a scene cut: show the nearer frame.
                 let i = t < 0.5 ? a : b
                 job = .single(frames[i]); kind = .source
+                contentTime = frames[i].displayTime
             }
         }
         // Same frames at the same phase as last vsync (source slower than the output steps, or static):
         // the layer still shows that image, so skip the GPU work entirely.
-        let identity = job.identity + (debugFlow ? "f" : "")
+        let debugMode = options.debugView != 0 ? options.debugView : (debugFlow ? 1 : 0)
+        let identity = job.identity + "d\(debugMode)"
         if identity != lastJob {
-            guard renderer.draw(job, to: layer, debugFlow: debugFlow) else { return }
+            guard renderer.draw(job, to: layer, debugMode: debugMode, targetTime: target, stats: stats) else { return }
             lastJob = identity
         }
         stats.recordPresent(kind, glassLatency: contentTime.map { target - $0 })
@@ -435,12 +450,16 @@ final class Session: NSObject {
         var s = stats.roll()
         s.delayMs = options.multiplier == 1 ? 0 : pacer.delay * 1000
         var line = String(
-            format: " src %5.1f fps (raw %5.1f) │ out %5.1f │ gen %5.1f │ hold %4.1f │ glass %5.1f ms │ capture %4.1f ms",
+            format: " src %5.1f fps (raw %5.1f) │ out %5.1f │ gen %5.1f │ hold %4.1f │ glass %5.1f ms │ arrive %4.1f ms",
             s.sourceFPS, s.deliveredFPS, s.presentFPS, s.generatedFPS, s.heldFPS, s.glassLatencyMs, s.captureLatencyMs)
         if options.multiplier != 1 {
             line += String(format: " │ flow %4.2f ms", s.flowMs)
             if engine == .neural { line += String(format: " │ model %4.1f ms %3.0f%%", s.neuralMs, s.neuralCoverage * 100) }
-            line += String(format: " │ delay %4.1f ms", pacer.delay * 1000)
+            line += String(format: " │ delay %.1f [src%.1f ready%.1f lead%.1f m%.1f Δ%+.1f] ms t%.2f",
+                           pacer.delay * 1000, pacer.intervalPart * 1000, pacer.readyPart * 1000,
+                           pacer.leadPart * 1000, pacer.jitterMargin * 1000,
+                           (pacer.delay - pacer.intervalPart - pacer.readyPart - pacer.leadPart - pacer.jitterMargin) * 1000, phase)
+            line += String(format: " present%+.1f ms wait%.1f miss%d", s.presentOffsetMs, s.drawableWaitMs, s.drawableMisses)
         }
         line += " │ \(options.content.label) · \(options.modeName) · \(engine.label)\(engineNote) "
         if options.logStats { print(line); fflush(stdout) }
