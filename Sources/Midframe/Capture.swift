@@ -94,6 +94,13 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         queue.async { self.last = nil }
     }
 
+    func setMaxFPS(_ fps: Int) {
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(fps, 30)))
+        stream?.updateConfiguration(config) { error in
+            if let error { fputs("warning: stream rate change failed: \(error.localizedDescription)\n", stderr) }
+        }
+    }
+
     func resize(to pixelSize: CGSize) {
         let w = max(Int(pixelSize.width), 2), h = max(Int(pixelSize.height), 2)
         guard w != config.width || h != config.height else { return }

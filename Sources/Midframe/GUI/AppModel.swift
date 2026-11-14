@@ -115,6 +115,11 @@ final class AppModel: ObservableObject {
         showHUD = defaults.object(forKey: "showHUD") as? Bool ?? true
         halfResolution = defaults.bool(forKey: "halfResolution")
         showFlow = defaults.bool(forKey: "showFlow")
+        // Refresh rates and arrangement shown in the display list change with System Settings.
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { Task { await self?.refreshTargets() } }
+        }
     }
 
     var canStart: Bool {

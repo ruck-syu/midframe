@@ -15,7 +15,7 @@ final class Session: NSObject {
     private var capture: Capture?
     private let window: OverlayWindow
     private let content: OverlayContentView
-    private let maxFPS: Int
+    private var maxFPS: Int
 
     private var pointPixelScale: CGFloat = 2
     private var displayLink: CADisplayLink?
@@ -25,6 +25,9 @@ final class Session: NSObject {
     /// Pending stream rebuild after a fullscreen / Space / size change of the target window.
     private var refreshWork: DispatchWorkItem?
     private var refreshing = false
+    /// The target window is sliding without a mouse drag (Space switch animation); the overlay
+    /// hides until it has stopped moving.
+    private var lastAnimatedMove: CFTimeInterval?
     private var hudTimer: Timer?
     private var hudVisible: Bool
     private var debugFlow: Bool
@@ -169,7 +172,10 @@ final class Session: NSObject {
             }
         }
         hudTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateHUD() }
+            MainActor.assumeIsolated {
+                self?.updateRefreshRate()
+                self?.updateHUD()
+            }
         }
         // A Space switch is a discontinuity: drop history so we never interpolate across it.
         spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -185,7 +191,7 @@ final class Session: NSObject {
         if case .window(let w) = target {
             scheduleRefresh()
             // Overlay follows the target window to whichever Space shows it now.
-            if let live = Targeting.liveBounds(of: w.windowID), live.onScreen {
+            if lastAnimatedMove == nil, let live = Targeting.liveBounds(of: w.windowID), live.onScreen {
                 window.orderFrontRegardless()
             }
         }
@@ -368,9 +374,28 @@ final class Session: NSObject {
             if window.isVisible { window.orderOut(nil) }
             return
         }
+        let newFrame = Targeting.cocoaRect(fromCG: live.rect)
+
+        // During a Space switch the window server reports the target as on screen while it slides
+        // a whole screen width sideways (onto a neighbouring monitor). Following it would draw the
+        // overlay there, so hide while the window moves on its own (no mouse drag) and come back
+        // once it has been still for a moment.
+        let now = CACurrentMediaTime()
+        if newFrame.origin != window.frame.origin, newFrame.size == window.frame.size, NSEvent.pressedMouseButtons == 0 {
+            lastAnimatedMove = now
+            if window.isVisible { window.orderOut(nil) }
+            window.setFrame(newFrame, display: false)
+            return
+        }
+        if let t = lastAnimatedMove {
+            if now - t < 0.25 { return }
+            lastAnimatedMove = nil
+            store.clear()
+            capture?.reset()
+            lastJob = ""
+        }
         if !window.isVisible { window.orderFrontRegardless() }
 
-        let newFrame = Targeting.cocoaRect(fromCG: live.rect)
         if newFrame != window.frame {
             if newFrame.size != window.frame.size {
                 store.clear()
@@ -381,6 +406,21 @@ final class Session: NSObject {
             }
             window.setFrame(newFrame, display: false)
         }
+    }
+
+    /// Follow refresh-rate changes (System Settings → Displays, or the overlay moving to another
+    /// monitor): the display link's range and the capture rate are both set from it.
+    private func updateRefreshRate() {
+        let screen: NSScreen?
+        switch target {
+        case .window: screen = window.screen ?? NSScreen.screens.first { $0.frame.intersects(window.frame) }
+        case .display(_, let s): screen = NSScreen.screens.first { $0.frame == s.frame } ?? s
+        }
+        guard let hz = screen?.maximumFramesPerSecond, hz > 0, hz != maxFPS else { return }
+        maxFPS = hz
+        let f = Float(hz)
+        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, f), maximum: f, preferred: f)
+        capture?.setMaxFPS(hz)
     }
 
     // MARK: HUD
