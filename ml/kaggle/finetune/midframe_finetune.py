@@ -11,8 +11,8 @@ sys.path.insert(0, str(COMMON.parent))
 from common import WORK, run, setup_code, setup_data
 
 CONTENT = "__CONTENT__"
-STEPS = 20_000
-HOURS = 4.0
+STEPS = 14_000
+HOURS = 2.0   # Kaggle GPU quota is 6 h/week on this account
 LR = 1e-4
 SYNTH = 0.2      # keep the synthetic large-motion / text / HUD skills
 
