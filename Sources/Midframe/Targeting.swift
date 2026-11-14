@@ -171,14 +171,14 @@ enum Targeting {
     }
 
     /// Current bounds (global, top-left origin, points) and on-screen state of a window.
-    static func liveBounds(of id: CGWindowID) -> (rect: CGRect, onScreen: Bool)? {
+    static func liveBounds(of id: CGWindowID) -> (rect: CGRect, onScreen: Bool, layer: Int)? {
         guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]],
               let info = list.first,
               let dict = info[kCGWindowBounds as String] as? NSDictionary,
               let rect = CGRect(dictionaryRepresentation: dict as CFDictionary)
         else { return nil }
         let onScreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
-        return (rect, onScreen)
+        return (rect, onScreen, (info[kCGWindowLayer as String] as? Int) ?? 0)
     }
 
     /// Convert a global top-left-origin rect (CoreGraphics) to Cocoa's bottom-left-origin space.

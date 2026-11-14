@@ -377,6 +377,11 @@ final class Session: NSObject {
         }
         let newFrame = Targeting.cocoaRect(fromCG: live.rect)
 
+        // Stay above the target. Wine games raise their window (level 26) only while focused, so the
+        // level changes after the session starts (e.g. Start was clicked in Midframe's window).
+        let level = NSWindow.Level(rawValue: max(NSWindow.Level.floating.rawValue, live.layer + 1))
+        if window.level != level { window.level = level }
+
         // During a Space switch the window server reports the target as on screen while it slides
         // a whole screen width sideways (onto a neighbouring monitor). Following it would draw the
         // overlay there, so hide while the window moves on its own (no mouse drag) and come back
