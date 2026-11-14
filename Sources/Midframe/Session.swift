@@ -20,6 +20,11 @@ final class Session: NSObject {
     private var pointPixelScale: CGFloat = 2
     private var displayLink: CADisplayLink?
     private var trackTimer: Timer?
+    /// When the target window was last seen missing from the window list (nil = present).
+    private var missingSince: CFTimeInterval?
+    /// Pending stream rebuild after a fullscreen / Space / size change of the target window.
+    private var refreshWork: DispatchWorkItem?
+    private var refreshing = false
     private var hudTimer: Timer?
     private var hudVisible: Bool
     private var debugFlow: Bool
@@ -91,7 +96,7 @@ final class Session: NSObject {
         case .window(let w):
             // Captures the window's own contents regardless of what covers it, so the overlay on
             // top of it never feeds back into the capture.
-            filter = SCContentFilter(desktopIndependentWindow: w)
+            filter = Self.windowFilter(w, content: try await Targeting.content(onScreenOnly: false))
             frame = Targeting.cocoaRect(fromCG: w.frame)
         case .display(let d, let screen):
             // Exclude only the overlay window (not our whole app), so Midframe's own settings
@@ -128,9 +133,14 @@ final class Session: NSObject {
         capture.onError = { [weak self] error in
             Task { @MainActor in
                 guard let self else { return }
-                if case .window = self.target {
-                    // The usual cause: the target window closed or its app quit.
-                    await self.end("\(self.targetDescription)'s window is gone")
+                if case .window(let w) = self.target {
+                    // The usual cause: the target window closed or its app quit. If it still
+                    // exists (the stream died in a fullscreen transition), start a new stream.
+                    if Targeting.liveBounds(of: w.windowID) != nil {
+                        self.scheduleRefresh(after: 0.5)
+                    } else {
+                        await self.end("\(self.targetDescription)'s window is gone")
+                    }
                 } else {
                     await self.end("Capture stopped: \(error.localizedDescription)")
                 }
@@ -171,11 +181,53 @@ final class Session: NSObject {
         capture?.reset()
         lastJob = ""
         if case .window(let w) = target {
+            scheduleRefresh()
             // Overlay follows the target window to whichever Space shows it now.
             if let live = Targeting.liveBounds(of: w.windowID), live.onScreen {
                 window.orderFrontRegardless()
             }
         }
+    }
+
+    /// Rebuild the window stream once the target settles (fullscreen animations take ~0.7 s).
+    private func scheduleRefresh(after delay: TimeInterval = 1.0) {
+        guard case .window = target, !ended else { return }
+        refreshWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { Task { await self?.refreshCapture() } }
+        }
+        refreshWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func refreshCapture() async {
+        guard case .window(let old) = target, !ended, !refreshing, let capture else { return }
+        refreshing = true
+        defer { refreshing = false }
+        do {
+            let content = try await Targeting.content(onScreenOnly: false)
+            guard let w = content.windows.first(where: { $0.windowID == old.windowID }) else { return }
+            let filter = Self.windowFilter(w, content: content)
+            store.clear()
+            lastJob = ""
+            let frame = Targeting.liveBounds(of: w.windowID).map { Targeting.cocoaRect(fromCG: $0.rect) } ?? window.frame
+            capture.resize(to: CGSize(width: frame.width * pointPixelScale, height: frame.height * pointPixelScale))
+            try await capture.restart(filter: filter)
+        } catch {
+            fputs("warning: could not restart capture: \(error.localizedDescription)\n", stderr)
+            scheduleRefresh(after: 2)
+        }
+    }
+
+    /// A window's own stream delivers nothing while the window is fullscreen (the window server
+    /// presents it directly), so a fullscreen window is captured through its display instead,
+    /// limited to that one window (which also keeps the overlay out of the capture).
+    static func windowFilter(_ w: SCWindow, content: SCShareableContent) -> SCContentFilter {
+        let live = Targeting.liveBounds(of: w.windowID)?.rect ?? w.frame
+        if let d = content.displays.first(where: { $0.frame == live }) {
+            return SCContentFilter(display: d, including: [w])
+        }
+        return SCContentFilter(desktopIndependentWindow: w)
     }
 
     var targetDescription: String {
@@ -192,6 +244,7 @@ final class Session: NSObject {
         ended = true
         displayLink?.invalidate()
         trackTimer?.invalidate()
+        refreshWork?.cancel()
         hudTimer?.invalidate()
         if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
         await capture?.stop()
@@ -282,9 +335,24 @@ final class Session: NSObject {
     // MARK: Window tracking
 
     private func trackWindow(_ id: CGWindowID) {
+        // The window server briefly stops listing a window while it animates into or out of
+        // fullscreen (e.g. Firefox), so only treat it as closed once it stays gone for a while.
         guard let live = Targeting.liveBounds(of: id) else {
-            Task { await end("\(targetDescription) closed its window") }
+            let now = CACurrentMediaTime()
+            if missingSince == nil {
+                missingSince = now
+                if window.isVisible { window.orderOut(nil) }
+            } else if now - missingSince! > 3 {
+                Task { await end("\(targetDescription) closed its window") }
+            }
             return
+        }
+        if missingSince != nil {
+            missingSince = nil
+            store.clear()
+            capture?.reset()
+            lastJob = ""
+            scheduleRefresh()
         }
         if !live.onScreen {
             if window.isVisible { window.orderOut(nil) }
@@ -299,6 +367,7 @@ final class Session: NSObject {
                 capture?.reset()
                 capture?.resize(to: CGSize(width: newFrame.width * pointPixelScale,
                                            height: newFrame.height * pointPixelScale))
+                scheduleRefresh()
             }
             window.setFrame(newFrame, display: false)
         }

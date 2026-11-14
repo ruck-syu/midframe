@@ -7,7 +7,7 @@ import simd
 
 /// Wraps an SCStream and turns each new frame into a CapturedFrame in the FrameStore.
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
-    private let filter: SCContentFilter
+    private var filter: SCContentFilter
     private let config: SCStreamConfiguration
     private let store: FrameStore
     private let stats: Stats
@@ -71,8 +71,18 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stop() async {
-        try? await stream?.stopCapture()
+        let s = stream
         stream = nil
+        try? await s?.stopCapture()
+    }
+
+    /// Replace the stream with a new one on `filter`. A window's stream stops delivering frames
+    /// after the window moves into or out of a fullscreen Space, and only a new stream recovers it.
+    func restart(filter: SCContentFilter) async throws {
+        await stop()
+        self.filter = filter
+        reset()
+        try await start()
     }
 
     /// Forget the previous frame (discontinuity: Space switch, resize).
@@ -184,6 +194,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     // MARK: SCStreamDelegate
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        guard stream === self.stream else { return }   // an old stream replaced by restart()
         onError?(error)
     }
 }
