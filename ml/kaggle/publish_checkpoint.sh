@@ -12,7 +12,7 @@ case "$VARIANT" in
   base) KERNEL=midframe-train;   DS=midframe-ckpt ;;
   m)    KERNEL=midframe-train-m; DS=midframe-ckpt-m ;;
   synth) KERNEL=midframe-train-synth; DS=midframe-ckpt-synth ;;
-  ft-*) KERNEL=midframe-${VARIANT}; DS=midframe-${VARIANT}-ckpt ;;
+  ft-*) KERNEL=midframe-${VARIANT#ft-}-tune; DS=midframe-${VARIANT}-ckpt ;;
   *) echo "variant must be base, m, synth or ft-<content>" >&2; exit 2 ;;
 esac
 D=ckpt_ds_$VARIANT; mkdir -p "$D"; rm -f "$D"/*.pt "$D"/log.jsonl

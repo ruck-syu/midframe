@@ -59,7 +59,7 @@ rm -rf "$K"; mkdir -p "$K"
 sed "s/__CONTENT__/$CONTENT/" kaggle/finetune/midframe_finetune.py > "$K/midframe_ft_$CONTENT.py"
 cat > "$K/kernel-metadata.json" <<META
 {
-  "id": "dedruck/midframe-ft-$CONTENT", "title": "midframe-ft-$CONTENT", "code_file": "midframe_ft_$CONTENT.py",
+  "id": "dedruck/midframe-$CONTENT-tune", "title": "midframe-$CONTENT-tune", "code_file": "midframe_ft_$CONTENT.py",
   "language": "python", "kernel_type": "script", "is_private": "true", "enable_gpu": "true",
   "enable_tpu": "false", "enable_internet": "false", "machine_shape": "NvidiaTeslaT4",
   "dataset_sources": ["dedruck/midframe-ml-code", "dedruck/midframe-ckpt", "dedruck/midframe-ft-$CONTENT"$SYNTH_DS],
@@ -68,5 +68,5 @@ cat > "$K/kernel-metadata.json" <<META
 META
 echo "    (waiting a minute for the datasets to finish processing)"; sleep 60
 $KG kernels push -p "$K"
-echo "==> Running: https://www.kaggle.com/code/dedruck/midframe-ft-$CONTENT"
+echo "==> Running: https://www.kaggle.com/code/dedruck/midframe-$CONTENT-tune"
 echo "    When it finishes (~4 h): ml/kaggle/fetch_finetuned.sh $CONTENT"
