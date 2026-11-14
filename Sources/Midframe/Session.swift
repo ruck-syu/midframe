@@ -62,7 +62,8 @@ final class Session: NSObject {
         switch target {
         case .window(let w):
             frame = Targeting.cocoaRect(fromCG: w.frame)
-            level = .floating
+            // Above the target, which may itself be raised (a Wine game in exclusive fullscreen).
+            level = NSWindow.Level(rawValue: max(NSWindow.Level.floating.rawValue, w.windowLayer + 1))
             let screen = NSScreen.screens.first { $0.frame.intersects(frame) } ?? NSScreen.main
             maxFPS = screen?.maximumFramesPerSecond ?? 60
         case .display(_, let screen):

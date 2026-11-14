@@ -38,7 +38,10 @@ enum Targeting {
     static func candidateWindows(_ content: SCShareableContent) -> [SCWindow] {
         content.windows.filter { w in
             guard let owner = w.owningApplication, owner.processID != getpid() else { return false }
-            guard w.frame.width >= 100, w.frame.height >= 100, (0...3).contains(w.windowLayer) else { return false }
+            guard w.frame.width >= 100, w.frame.height >= 100, w.windowLayer >= 0 else { return false }
+            // Above the floating levels only fullscreen windows: games in exclusive fullscreen under
+            // Wine/CrossOver sit at a raised level (e.g. 26) to cover the menu bar.
+            if w.windowLayer > 3 && !(w.windowLayer < 1000 && coversDisplay(w.frame)) { return false }
             // Regular apps, plus processes without a bundle (mpv from a terminal, Wine/CrossOver games).
             let policy = NSRunningApplication(processIdentifier: owner.processID)?.activationPolicy
             guard policy == .regular || owner.bundleIdentifier.isEmpty else { return false }
@@ -54,10 +57,40 @@ enum Targeting {
         a.bundleIdentifier.isEmpty ? "name:" + appName(a) : a.bundleIdentifier
     }
 
+    static func coversDisplay(_ r: CGRect) -> Bool {
+        NSScreen.screens.contains { s in
+            let f = s.frame
+            return abs(r.width - f.width) <= 1 && r.height >= f.height * 0.9
+        }
+    }
+
     static func appName(_ a: SCRunningApplication) -> String {
+        if let exe = windowsProgram(a.processID) { return exe }
         if !a.applicationName.isEmpty { return a.applicationName }
         let ra = NSRunningApplication(processIdentifier: a.processID)
         return ra?.localizedName ?? ra?.executableURL?.lastPathComponent ?? "pid \(a.processID)"
+    }
+
+    /// For a Wine process (every game shows up as "wine"), the Windows program it runs, from its
+    /// argv[0] (e.g. `C:\\...\\P3R.exe` → "P3R").
+    static func windowsProgram(_ pid: pid_t) -> String? {
+        var mib = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return nil }
+        var buf = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0 else { return nil }
+        // Layout: argc (Int32), executable path, NUL padding, argv[0], ...
+        var i = 4
+        while i < size, buf[i] != 0 { i += 1 }
+        let exePath = String(decoding: buf[4..<i], as: UTF8.self)
+        guard (exePath as NSString).lastPathComponent.hasPrefix("wine") else { return nil }
+        while i < size, buf[i] == 0 { i += 1 }
+        var j = i
+        while j < size, buf[j] != 0 { j += 1 }
+        let argv0 = String(decoding: buf[i..<j], as: UTF8.self)
+        guard argv0.lowercased().hasSuffix(".exe") else { return nil }
+        let base = argv0.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last.map(String.init) ?? argv0
+        return String(base.dropLast(4))
     }
 
     /// The window to use for an app: on the current desktop first, normal level over floating,
