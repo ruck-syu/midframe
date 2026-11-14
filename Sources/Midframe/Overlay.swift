@@ -16,7 +16,9 @@ final class OverlayWindow: NSWindow {
         hasShadow = false
         ignoresMouseEvents = true
         isReleasedWhenClosed = false
-        sharingType = .none
+        // MIDFRAME_SHAREABLE=1 lets screen recordings see the overlay (debugging only: in display
+        // mode the overlay is excluded from Midframe's own capture either way).
+        sharingType = ProcessInfo.processInfo.environment["MIDFRAME_SHAREABLE"] == nil ? .none : .readOnly
         animationBehavior = .none
         collectionBehavior = allSpaces
             ? [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
