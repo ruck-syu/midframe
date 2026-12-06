@@ -377,16 +377,35 @@ final class FlowEstimator {
 
     // Patch difference over a 3x3 grid of bilinear taps at ±1.5 px (each tap averages 2x2), i.e. a
     // ~4x4 footprint for 9 taps instead of 25.
-    inline float sad9(texture2d<half> a, texture2d<half> b, float2 p, float2 v, float alpha) {
-        float2 pa = p - alpha * v;
-        float2 pb = p + (1.0 - alpha) * v;
+    // Return the running sum so pruned and complete patches use the same cost arithmetic.
+    inline float sad9Sum(texture2d<half> moving, thread const half* ref, float2 p,
+                         float2 v, float weight, float maxAccum) {
         float acc = 0.0;
-        for (int y = -1; y <= 1; y++)
+        int k = 0;
+        #pragma unroll
+        for (int y = -1; y <= 1; y++) {
+            #pragma unroll
             for (int x = -1; x <= 1; x++) {
                 float2 o = float2(x, y) * 1.5;
-                acc += float(abs(a.sample(pxs, pa + o).r - b.sample(pxs, pb + o).r));
+                // Match Metal's original fused tap address for fractional vectors.
+                float2 q = fma(v, float2(weight), p + o);
+                acc += float(abs(ref[k++] - moving.sample(pxs, q).r));
             }
-        return acc * (1.0 / 9.0);
+            if (y < 1 && acc > maxAccum) break;
+        }
+        return acc;
+    }
+
+    inline float penalizedCost9(texture2d<half> moving, thread const half* ref, float2 p,
+                                float2 v, float2 pred, float weight,
+                                constant SearchParams& P, float threshold) {
+        float zero = P.lambdaZero * length(v);
+        float smooth = P.lambdaSmooth * length(v - pred);
+        float penalty = zero + smooth;
+        if (penalty >= threshold) return INFINITY;
+        // Round the cutoff outward to keep pruning away from the comparison boundary.
+        float acc = sad9Sum(moving, ref, p, v, weight, (threshold - penalty) * 9.0 * (1.0 + 1e-6) + 1e-5);
+        return (acc * (1.0 / 9.0) + zero) + smooth;
     }
 
     kernel void fg_flow_search(texture2d<half> la [[texture(0)]],
@@ -403,21 +422,36 @@ final class FlowEstimator {
             return;
         }
         float2 p = float2(gid) + 0.5;
+        // encodeFlow dispatches only alpha 0 (previous grid) and 1 (current grid).
+        bool forward = P.alpha == 0.0;
+        float weight = forward ? 1.0 - P.alpha : -P.alpha;
+        texture2d<half> reference = forward ? la : lb;
+        texture2d<half> moving = forward ? lb : la;
+        half ref[9];
+        int k = 0;
+        #pragma unroll
+        for (int y = -1; y <= 1; y++) {
+            #pragma unroll
+            for (int x = -1; x <= 1; x++) {
+                float2 o = float2(x, y) * 1.5;
+                ref[k++] = reference.sample(pxs, p + o).r;
+            }
+        }
 
         float2 pred = 0.0;
         if (P.hasCoarse != 0) pred = coarse.sample(pxs, p * 0.5).xy * 2.0;
 
-        #define COST(v) (sad9(la, lb, p, (v), P.alpha) + P.lambdaZero * length(v) + P.lambdaSmooth * length((v) - pred))
+        #define COST(v, threshold) penalizedCost9(moving, ref, p, (v), pred, weight, P, (threshold))
 
         float2 best = 0.0;
-        float bestCost = COST(float2(0.0));
+        float bestCost = COST(float2(0.0), INFINITY);
 
         // Dominant motions are measured precisely over large areas; offer them without penalties.
         bool bestIsGlobal = false;
         for (int i = 0; i < P.globalCount; i++) {
             float2 g = globals[i] / P.levelScale;
             if (length(globals[i]) < 0.5) continue;   // zero motion is already a regular candidate
-            float cc = sad9(la, lb, p, g, P.alpha);
+            float cc = sad9Sum(moving, ref, p, g, weight, bestCost * 9.0 * (1.0 + 1e-6) + 1e-5) * (1.0 / 9.0);
             if (cc <= bestCost) { bestCost = cc; best = g; bestIsGlobal = true; }
         }
 
@@ -426,7 +460,7 @@ final class FlowEstimator {
             // Reuse the center sample. Exact duplicates have the same penalized cost,
             // so only the first occurrence can win the strict comparison.
             if (any(pred != 0.0)) {
-                float cc = COST(pred);
+                float cc = COST(pred, bestCost);
                 if (cc < bestCost) { bestCost = cc; best = pred; bestIsGlobal = false; }
             }
             const float2 offs[4] = { float2(-1.5, 0), float2(1.5, 0), float2(0, -1.5), float2(0, 1.5) };
@@ -439,7 +473,7 @@ final class FlowEstimator {
                 for (int j = 0; j < i; j++) duplicate |= all(c == seen[j]);
                 seen[i] = c;
                 if (duplicate) continue;
-                float cc = COST(c);
+                float cc = COST(c, bestCost);
                 if (cc < bestCost) { bestCost = cc; best = c; bestIsGlobal = false; }
             }
         }
@@ -453,8 +487,9 @@ final class FlowEstimator {
                 for (int dx = -P.radius; dx <= P.radius; dx++) {
                     if (dx == 0 && dy == 0) continue;
                     float2 v = center + float2(dx, dy);
-                    float cc = COST(v);
-                    if (cc < bestCost - (bestIsGlobal ? globalLead : 0.0)) {
+                    float threshold = bestCost - (bestIsGlobal ? globalLead : 0.0);
+                    float cc = COST(v, threshold);
+                    if (cc < threshold) {
                         bestCost = cc;
                         best = v;
                         bestIsGlobal = false;
@@ -468,7 +503,7 @@ final class FlowEstimator {
                 for (int dx = -1; dx <= 1; dx++) {
                     if (dx == 0 && dy == 0) continue;
                     float2 v = center + float2(dx, dy) * 0.5;
-                    float cc = COST(v);
+                    float cc = COST(v, bestCost);
                     if (cc < bestCost) { bestCost = cc; best = v; }
                 }
         }
@@ -800,6 +835,7 @@ final class FlowEstimator {
         let globalsBuf = globals.isEmpty ? [SIMD2<Float>(0, 0)] : globals
         let hasMask: Int32 = masks.isEmpty ? 0 : 1
         for alpha: Float in [0, 1] {
+            precondition(alpha == 0 || alpha == 1)
             var coarse: MTLTexture = zeroFlow
             for l in stride(from: Self.levels - 1, through: 0, by: -1) {
                 let (w, h) = sizes[l]

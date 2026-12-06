@@ -123,10 +123,18 @@ final class Renderer {
         float vtol = 6.0 + 0.1 * mag;
         bool okA = length(float2(FA.sample(s, xa).xy) * fscale - v) < vtol;
         bool okB = length(float2(FB.sample(s, xb).xy) * fscale - v) < vtol;
+        // Let the fast path issue the color reads before branching on the flow checks.
+        half3 a, b;
+        if (cleanOnly) {
+            a = A.sample(s, xa).rgb;
+            b = B.sample(s, xb).rgb;
+        }
         if ((requireBoth && !(okA && okB)) || (!okA && !okB && scoreLimit < 2.0f))
             return { scoreLimit, half3(0.0h), -1, v };
-        half3 a = A.sample(s, xa).rgb;
-        half3 b = B.sample(s, xb).rgb;
+        if (!cleanOnly) {
+            a = A.sample(s, xa).rgb;
+            b = B.sample(s, xb).rgb;
+        }
         half d = cdiff(a, b);
         if (cleanOnly) {
             // Keep a threshold tie distinct from a candidate that failed validation.
@@ -226,11 +234,11 @@ final class Renderer {
         constexpr sampler ns(coord::normalized, filter::nearest, address::clamp_to_edge);
         if (hasMask != 0 && M.sample(ns, uv).r == 0.0h) return half4(A.sample(s, uv).rgb, 1.0h);
         half3 a0 = A.sample(s, uv).rgb, b0 = B.sample(s, uv).rgb;
+        float2 va = float2(FA.sample(s, uv).xy) * fscale;
         half center = cdiff(a0, b0);
 
         // Resolve static overlays before checking the neural edge or trying moving matches.
         if (center < 0.01h && staticPixel(uv, px, a0, b0, content, gc, globals, A, B, s)) {
-            float2 va = float2(FA.sample(s, uv).xy) * fscale;
             float2 vb = float2(FB.sample(s, uv).xy) * fscale;
             for (int i = 0; i < 2; i++) {
                 float2 v = i == 0 ? va : vb;
@@ -247,10 +255,17 @@ final class Renderer {
             return half4(a0, 1.0h);
         }
 
+        // Fetch the model coordinates independently of the first classic match.
+        float2 xa, xb;
+        if (neural) {
+            float2 q;
+            half4 n = midpointFlow(uv, t, px, scale, N, s, q);
+            xa = q + float2(n.xy) * scale * px;
+            xb = q + float2(n.zw) * scale * px;
+        }
 
         half cleanScore = 0.03h * tol;
         half exactScore = 0.01h * tol;
-        float2 va = float2(FA.sample(s, uv).xy) * fscale;
         float2 vb = va;
         bool stationary = all(va == float2(0.0));
         half3 color = half3(0.0h);
@@ -268,15 +283,16 @@ final class Renderer {
         if (!neural && best < exactScore) return half4(color, 1.0h);
 
         // The neural shader checks its sample bounds before considering any moving match.
-        // Its shorter search must still try FB and all distinct global motions.
         bool longSearch = !neural;
         half earlyScore = 0.0h;
         if (neural) {
-            float2 q;
-            half4 n = midpointFlow(uv, t, px, scale, N, s, q);
-            float2 xa = q + float2(n.xy) * scale * px, xb = q + float2(n.zw) * scale * px;
             if (!inFrame(xa, px) || !inFrame(xb, px)) discard_fragment();
             if (best == 0.0h) return half4(color, 1.0h);
+            // With no globals and identical local vectors, agreement cannot change the winner.
+            if (gc == 0 && all(va == float2(FB.sample(s, uv).xy) * fscale)) {
+                if (best >= cleanScore) discard_fragment();
+                return half4(color, 1.0h);
+            }
             half agree = cdiff(A.sample(s, xa).rgb, B.sample(s, xb).rgb);
             longSearch = agree >= 0.04h * tol;
             if (longSearch) earlyScore = max(exactScore, min(cleanScore, 0.25h * agree));
@@ -293,9 +309,7 @@ final class Renderer {
             if (best == 0.0h || (longSearch && best < max(earlyScore, exactScore))) break;
             float2 cv = globals[g];
             if (all(cv == va) || (triedB && all(cv == vb))) continue;
-            bool duplicate = false;
-            for (int j = 0; j < g; j++) duplicate |= all(cv == globals[j]);
-            if (duplicate) continue;
+            // An earlier global with the same vector cannot improve the now lower or equal score.
             half score = fastMatch(cv, uv, t, px, fscale, tol, A, B, FA, FB, s, best, color);
             best = min(score, best);
         }

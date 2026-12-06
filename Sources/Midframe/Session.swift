@@ -19,6 +19,8 @@ final class Session: NSObject {
     private var maxFPS: Int
     private var effectiveCaptureFPS: Int
     private var steadyCaptureWindows = 0
+    private var effectiveDisplayFPS: Int
+    private var steadyDisplayWindows = 0
 
     private var pointPixelScale: CGFloat = 2
     private var displayLink: CADisplayLink?
@@ -92,6 +94,7 @@ final class Session: NSObject {
             maxFPS = screen.maximumFramesPerSecond
         }
         effectiveCaptureFPS = maxFPS
+        effectiveDisplayFPS = maxFPS
 
         let allSpaces: Bool
         if case .display = target { allSpaces = true } else { allSpaces = false }
@@ -167,6 +170,13 @@ final class Session: NSObject {
         let pixelSize = CGSize(width: frame.width * pointPixelScale, height: frame.height * pointPixelScale)
         let flow = options.multiplier == 1 ? nil : try FlowEstimator(device: device)
         var neural: NeuralFlow?
+        if engine == .neural, options.content == .anime,
+           NeuralFlow.locateModel(content: .anime)?.deletingPathExtension().lastPathComponent != "MidNet-anime" {
+            // Anime rendering only uses neural fields from the anime model.
+            renderer.neuralForAnime = false
+            engine = .classic
+            engineNote = " (no anime model)"
+        }
         if engine == .neural {
             do {
                 let n = try NeuralFlow(device: device, content: options.content)
@@ -605,8 +615,9 @@ final class Session: NSObject {
     }
 
     private func updateDisplayLinkRate() {
-        let hz = Float(maxFPS)
-        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, hz), maximum: hz, preferred: hz)
+        let targetHz = Float(min(effectiveDisplayFPS, maxFPS))
+        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, targetHz), maximum: targetHz,
+                                                               preferred: targetHz)
     }
 
     // MARK: Window tracking
@@ -708,7 +719,6 @@ final class Session: NSObject {
         }
         guard let hz = screen?.maximumFramesPerSecond, hz > 0, hz != maxFPS else { return }
         maxFPS = hz
-        updateDisplayLinkRate()
         resetCaptureFPS()
     }
 
@@ -721,15 +731,16 @@ final class Session: NSObject {
     private func resetCaptureFPS() {
         steadyCaptureWindows = 0
         setCaptureFPS(maxFPS)
+        steadyDisplayWindows = 0
+        setDisplayFPS(maxFPS)
     }
 
-    private func updateCaptureFPS(sourceFPS: Double) {
-        guard options.content.steadyPacing, maxFPS > 60, !pipelinePaused else { return }
-        let baseInterval = store.cadence().baseInterval
+    private func updateCaptureFPS(sourceFPS: Double, baseInterval: Double) {
         let ratio = 60.0 * baseInterval
         let nearInteger = ratio >= 1.85 && abs(ratio - ratio.rounded()) < 0.06
         if !nearInteger || sourceFPS > 34.0 {
-            resetCaptureFPS()
+            steadyCaptureWindows = 0
+            setCaptureFPS(maxFPS)
         } else if effectiveCaptureFPS == maxFPS {
             if baseInterval >= 1.0 / 32.0, sourceFPS > 1.0, sourceFPS <= 32.5 {
                 steadyCaptureWindows += 1
@@ -740,12 +751,68 @@ final class Session: NSObject {
         }
     }
 
+    private func setDisplayFPS(_ fps: Int) {
+        guard effectiveDisplayFPS != fps else { return }
+        effectiveDisplayFPS = fps
+        pacer.reset()
+        updateDisplayLinkRate()
+    }
+
+    private func updateDisplayFPS(sourceFPS: Double, baseInterval: Double) {
+        let ratio = 60.0 * baseInterval
+        let ticksPerSourceFrame = ratio.rounded()
+        let nearInteger60 = ratio >= 0.94 && abs(ratio - ticksPerSourceFrame) < 0.06
+        switch options.multiplier {
+        case 1:
+            var steady = nearInteger60
+            if steady, !options.content.steadyPacing {
+                // A game can vary its frame rate while all frame timestamps stay on the display grid.
+                let times = store.all().map(\.displayTime)
+                steady = times.count >= 4 && zip(times, times.dropFirst()).allSatisfy {
+                    abs(60.0 * ($1 - $0) - ticksPerSourceFrame) < 0.06
+                }
+            }
+            if !steady || sourceFPS > 62.0 {
+                steadyDisplayWindows = 0
+                setDisplayFPS(maxFPS)
+            } else if effectiveDisplayFPS == maxFPS {
+                if sourceFPS > 1.0, sourceFPS <= 60.5 {
+                    steadyDisplayWindows += 1
+                    if steadyDisplayWindows >= 3 { setDisplayFPS(60) }
+                } else {
+                    steadyDisplayWindows = 0
+                }
+            }
+        case 2 where options.content.steadyPacing:
+            // Each source interval needs an even number of 60 Hz ticks for equally spaced 2× phases.
+            // Check every recent gap so 3:2 pulldown (2/3 ticks) or odd duplicate skips stay at maxFPS.
+            let times = store.all().map(\.displayTime)
+            let evenCadence = nearInteger60 && ticksPerSourceFrame.truncatingRemainder(dividingBy: 2) == 0
+                && times.count >= 4 && zip(times, times.dropFirst()).allSatisfy {
+                    let ticks = 60.0 * ($1 - $0)
+                    let rounded = ticks.rounded()
+                    return rounded >= 2 && abs(ticks - rounded) < 0.06 && Int(rounded) % 2 == 0
+                }
+            setDisplayFPS(effectiveCaptureFPS == 60 && sourceFPS <= 32.5 && evenCadence ? 60 : maxFPS)
+        default:
+            setDisplayFPS(maxFPS)
+        }
+    }
+
     // MARK: HUD
 
     private func updateHUD() {
         var s = stats.roll()
         hasSeenFrame = hasSeenFrame || s.sourceFPS > 0
-        updateCaptureFPS(sourceFPS: s.sourceFPS)
+        if maxFPS > 60, !pipelinePaused {
+            let baseInterval = store.cadence().baseInterval
+            if options.content.steadyPacing {
+                updateCaptureFPS(sourceFPS: s.sourceFPS, baseInterval: baseInterval)
+            }
+            if maxFPS % 60 == 0 {
+                updateDisplayFPS(sourceFPS: s.sourceFPS, baseInterval: baseInterval)
+            }
+        }
         s.delayMs = options.multiplier == 1 ? 0 : pacer.delay * 1000
         onStats?(s)
 
