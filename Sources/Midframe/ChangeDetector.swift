@@ -23,7 +23,7 @@ final class ChangeDetector {
     // One thread per 8x8 block: 16 samples (every 2nd pixel), flag if any differs.
     kernel void fg_diff(texture2d<float, access::read> a [[texture(0)]],
                         texture2d<float, access::read> b [[texture(1)]],
-                        texture2d<float, access::write> mask [[texture(2)]],
+                        texture2d<half, access::write> mask [[texture(2)]],
                         device atomic_uint* changed [[buffer(0)]],
                         uint2 gid [[thread_position_in_grid]]) {
         uint c = 0;
@@ -36,7 +36,7 @@ final class ChangeDetector {
                     float3 d = abs(a.read(p).rgb - b.read(p).rgb);
                     if (max3(d.x, d.y, d.z) > (2.0 / 255.0)) { c = 1; break; }
                 }
-            mask.write(float4(float(c)), gid);
+            mask.write(half4(half(c)), gid);
         }
         uint s = simd_sum(c);
         if (simd_is_first() && s > 0) {
@@ -45,10 +45,10 @@ final class ChangeDetector {
     }
     """
 
-    init(device: MTLDevice, pool: TexturePool) throws {
+    init(device: MTLDevice, pool: TexturePool, queue: MTLCommandQueue? = nil) throws {
         self.pool = pool
-        guard let q = device.makeCommandQueue() else { throw FGError("no Metal command queue") }
-        queue = q
+        guard let q = queue ?? device.makeCommandQueue() else { throw FGError("no Metal command queue") }
+        self.queue = q
         let lib = try device.makeLibrary(source: Self.shaderSource, options: nil)
         guard let fn = lib.makeFunction(name: "fg_diff") else { throw FGError("fg_diff missing") }
         pipeline = try device.makeComputePipelineState(function: fn)

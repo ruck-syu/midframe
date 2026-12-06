@@ -5,7 +5,7 @@ import SwiftUI
 
 /// Menu bar app with a settings window. Used when Midframe is launched without arguments.
 @MainActor
-final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private let model = AppModel()
     private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
@@ -99,6 +99,7 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if settingsWindow == nil {
             let host = NSHostingController(rootView: SettingsView(model: model))
             let window = NSWindow(contentViewController: host)
+            window.delegate = self
             window.title = "Midframe"
             window.styleMask = [.titled, .closable, .miniaturizable]
             window.isReleasedWhenClosed = false
@@ -108,6 +109,32 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
-        Task { await model.refreshTargets() }
+        updateSettingsVisibility()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        updateSettingsVisibility()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        updateSettingsVisibility()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        updateSettingsVisibility()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        updateSettingsVisibility()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        model.settingsVisible = false
+    }
+
+    private func updateSettingsVisibility() {
+        guard let window = settingsWindow else { return }
+        let visible = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+        if model.settingsVisible != visible { model.settingsVisible = visible }
     }
 }

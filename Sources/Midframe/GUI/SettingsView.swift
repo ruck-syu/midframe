@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var model: AppModel
+    private var shouldPollTargets: Bool { model.settingsVisible && !model.running }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -21,11 +22,12 @@ struct SettingsView: View {
             footer
         }
         .frame(width: 480)
-        .task {
-            // Keep the app list current while the window is open (apps launch, windows open).
-            while !Task.isCancelled {
-                await model.refreshTargets()
+        .task(id: shouldPollTargets) {
+            // Visibility and stop events refresh immediately. This task handles recurring refreshes.
+            while !Task.isCancelled && shouldPollTargets {
                 try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled, shouldPollTargets else { return }
+                await model.refreshTargets()
             }
         }
     }

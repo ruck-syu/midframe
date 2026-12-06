@@ -36,7 +36,7 @@ enum SelfTest {
                                   prevAux: a.aux, flow: flow)
             let (bAux, _) = (b.aux!, 0)
             guard let field = bAux.flowFromPrev else { print("  no flow produced"); return false }
-            let measured = sampleFlow(device, field, renderer: renderer)
+            let measured = sampleFlow(field.a, renderer: renderer)
             print("  global motion: \(bAux.globalMotion.map { String(format: "(%.2f, %.2f)", $0.x, $0.y) })")
 
             for t in [1.0 / 3.0, 0.5] {
@@ -76,7 +76,15 @@ enum SelfTest {
         ok = try testText(device, cache, flow, renderer) && ok
         ok = try testContentModes(device, cache, flow, renderer) && ok
         renderer.content = .games
-        ok = try testNeural(device, cache, flow, renderer) && ok
+        let neural: NeuralFlow?
+        do { neural = try NeuralFlow(device: device) } catch {
+            print("\npipelined flow and neural engine: skipped (\(error))")
+            neural = nil
+        }
+        if let neural {
+            ok = try testPipelinedFlow(device, cache, flow, neural) && ok
+            ok = try testNeural(device, cache, flow, renderer, neural: neural) && ok
+        }
         renderer.content = .games
         renderer.engine = .classic
 
@@ -147,6 +155,70 @@ enum SelfTest {
         return ok
     }
 
+    private static func testPipelinedFlow(_ device: MTLDevice, _ cache: CVMetalTextureCache,
+                                          _ flow: FlowEstimator, _ neural: NeuralFlow) throws -> Bool {
+        let frames = try [(0.0, 0.0), (24.0, -12.0), (96.0, 48.0)].enumerated().map { index, shift in
+            try makeFrame(device, cache, objDX: shift.0, objDY: shift.1, index: UInt64(index))
+        }
+        let workers = 4
+        let pairsPerWorker = 6
+        let detectors = try (0..<workers).map { _ in
+            try ChangeDetector(device: device, pool: flow.pool, queue: flow.queue)
+        }
+        let textures = frames.map(\.texture)
+        let reference = try textures.indices.map { i -> [[UInt16]] in
+            let a = textures[(i + textures.count - 1) % textures.count], b = textures[i]
+            let prev = flow.process(frame: a, prev: nil).0
+            let mask = detectors[0].compare(a, b).mask
+            let result = flow.process(frame: b, prev: prev, changeMask: mask).0
+            guard let fields = result.flowFromPrev,
+                  let forward = readFlow(fields.a, on: flow.queue.makeCommandBuffer()!),
+                  let backward = readFlow(fields.b, on: flow.queue.makeCommandBuffer()!) else {
+                throw FGError("pipelined flow test could not read synchronous reference")
+            }
+            return [forward, backward]
+        }
+
+        let lock = NSLock()
+        var failures: [Int] = []
+        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            func matchesReference() -> Bool {
+                var previous: FrameAux?
+                for step in 0...pairsPerWorker {
+                    let i = (worker + step) % textures.count
+                    let a = textures[(i + textures.count - 1) % textures.count], b = textures[i]
+                    let mask = previous == nil ? nil : detectors[worker].compare(a, b).mask
+                    var completed = false
+                    let (aux, pending) = flow.processPipelined(frame: b, prev: previous, changeMask: mask,
+                                                               neural: neural, onFlowComplete: { _ in completed = true })
+                    // The completion handler must keep these inputs alive while other workers reuse the pool.
+                    previous?.releaseAnalysisInputs()
+                    pending?.wait()
+                    guard completed, aux.small != nil else { return false }
+                    if step == 0 {
+                        guard pending == nil, aux.flowFromPrev == nil else { return false }
+                    } else {
+                        guard pending != nil, let fields = aux.flowFromPrev, aux.changeMask != nil,
+                              readFlow(fields.a, on: flow.queue.makeCommandBuffer()!) == reference[i][0],
+                              readFlow(fields.b, on: flow.queue.makeCommandBuffer()!) == reference[i][1]
+                        else { return false }
+                    }
+                    previous = aux
+                }
+                return true
+            }
+            if !matchesReference() { lock.withLock { failures.append(worker) } }
+        }
+        // Keep the source CVPixelBuffers and texture wrappers alive across all GPU reads.
+        withExtendedLifetime(frames) {}
+        if failures.isEmpty {
+            print("\npipelined flow: \(workers * pairsPerWorker) frame pairs match synchronous flow bit for bit across \(workers) concurrent workers")
+        } else {
+            print("\npipelined flow: failed in workers \(failures.sorted())")
+        }
+        return failures.isEmpty
+    }
+
     // MARK: Neural engine
 
     /// Gives a frame pair the neural model's motion, as Capture does.
@@ -162,14 +234,10 @@ enum SelfTest {
     /// classic by more than `slack` dB anywhere (the scenes are classic's home ground: exact
     /// colours, rigid motion, text), and static content must stay (near) lossless.
     static func testNeural(_ device: MTLDevice, _ cache: CVMetalTextureCache, _ flow: FlowEstimator,
-                           _ renderer: Renderer) throws -> Bool {
-        let neural: NeuralFlow
-        do { neural = try NeuralFlow(device: device) } catch {
-            print("\nneural engine: skipped (\(error))")
-            return true
-        }
+                           _ renderer: Renderer, neural: NeuralFlow) throws -> Bool {
         print("\nneural engine vs classic (PSNR dB; model \(neural.modelURL.lastPathComponent))")
-        print("  scene                                         t     neural   classic  crossfade")
+        print("  scene                                         t     neural   classic  crossfade  neural without subpixel")
+        let detector = try ChangeDetector(device: device, pool: flow.pool, queue: flow.queue)
         typealias ROI = (x0: Int, y0: Int, x1: Int, y1: Int)
         struct Scene { let name: String; let content: ContentType; let a: [UInt8]; let b: [UInt8]
                        let want: (Double) -> [UInt8]; let roi: ROI; let slack: Double }
@@ -200,6 +268,15 @@ enum SelfTest {
             let b = try makeFrame(device, cache, pixels: sc.b, index: 2, prevAux: a.aux, flow: flow)
             try attachNeural(neural, a, b)
             guard let field = b.aux?.flowFromPrev else { print("  no flow"); return false }
+            let mask = detector.compare(a.texture, b.texture).mask
+            let (unrefinedAux, pending) = flow.processPipelined(frame: b.texture, prev: a.aux, changeMask: mask,
+                                                               neural: neural, subpixel: false) { _ in }
+            pending?.wait()
+            guard let unrefinedField = unrefinedAux.flowFromPrev else { print("  no flow without subpixel"); return false }
+            // Use the same inference to isolate the effect of the classic flow on the neural warp.
+            unrefinedAux.neural = b.aux?.neural
+            let unrefinedB = CapturedFrame(index: b.index, texture: b.texture, displayTime: b.displayTime,
+                                           arrivalTime: b.arrivalTime, aux: unrefinedAux)
             if ProcessInfo.processInfo.environment["FG_NEURAL_DEBUG"] != nil, let nf = b.aux?.neural {
                 let w = nf.flow.width, h = nf.flow.height
                 var raw = [Float16](repeating: 0, count: w * h * 4)
@@ -213,11 +290,16 @@ enum SelfTest {
                 let want = sc.want(t)
                 renderer.engine = .neural
                 let gn = readback(device, renderer, .interpolate(a, b, flow: field, t: Float(t)))
+                let unrefined = withExtendedLifetime(b) {
+                    readback(device, renderer, .interpolate(a, unrefinedB, flow: unrefinedField, t: Float(t)))
+                }
                 renderer.engine = .classic
                 let gc = readback(device, renderer, .interpolate(a, b, flow: field, t: Float(t)))
                 let pn = psnr(gn, want, sc.roi), pc = psnr(gc, want, sc.roi)
                 let pf = psnr(crossfade(a: sc.a, b: sc.b, t: t), want, sc.roi)
-                print(String(format: "  %-44@ %.2f  %7.2f  %7.2f  %7.2f", sc.name as NSString, t, pn, pc, pf))
+                let unrefinedPSNR = psnr(unrefined, want, sc.roi)
+                print(String(format: "  %-44@ %.2f  %7.2f  %7.2f  %7.2f  %7.4f (%+.4f)",
+                             sc.name as NSString, t, pn, pc, pf, unrefinedPSNR, unrefinedPSNR - pn))
                 if let dir = ProcessInfo.processInfo.environment["FG_SELFTEST_DUMP"], t == 0.5 {
                     let tag = "neural_\(sc.name.prefix(10).replacingOccurrences(of: " ", with: "_"))"
                     let full = (x0: 0, y0: 0, x1: width, y1: height)
@@ -240,6 +322,7 @@ enum SelfTest {
                 }
                 let pass = sc.name == "static" ? pn >= 45 : pn >= pc - sc.slack
                 if !pass { print("    ✗ neural below classic"); ok = false }
+                if unrefinedPSNR < pn - 0.10 { print("    ✗ neural without subpixel lost more than 0.10 dB"); ok = false }
             }
         }
 
@@ -862,20 +945,24 @@ enum SelfTest {
         return out
     }
 
-    /// Median motion vector (full-res px) over the object's interior.
-    static func sampleFlow(_ device: MTLDevice, _ fields: (a: MTLTexture, b: MTLTexture), renderer: Renderer) -> (x: Double, y: Double) {
-        let field = fields.a
-        // Copy the private flow texture to a shared one for readback.
+    /// Read the bits of a private rgba16Float flow texture through a shared copy.
+    private static func readFlow(_ field: MTLTexture, on cmd: MTLCommandBuffer) -> [UInt16]? {
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: field.width, height: field.height, mipmapped: false)
         d.storageMode = .shared
-        let shared = device.makeTexture(descriptor: d)!
-        let cmd = renderer.makeCommandBuffer()!
+        let shared = field.device.makeTexture(descriptor: d)!
         let blit = cmd.makeBlitCommandEncoder()!
         blit.copy(from: field, to: shared)
         blit.endEncoding()
         cmd.commit(); cmd.waitUntilCompleted()
-        var raw = [Float16](repeating: 0, count: field.width * field.height * 4)
+        guard cmd.status == .completed else { return nil }
+        var raw = [UInt16](repeating: 0, count: field.width * field.height * 4)
         shared.getBytes(&raw, bytesPerRow: field.width * 8, from: MTLRegionMake2D(0, 0, field.width, field.height), mipmapLevel: 0)
+        return raw
+    }
+
+    /// Median motion vector (full-res px) over the object's interior.
+    static func sampleFlow(_ field: MTLTexture, renderer: Renderer) -> (x: Double, y: Double) {
+        let raw = readFlow(field, on: renderer.makeCommandBuffer()!)!
         let sx = Double(width) / Double(field.width), sy = Double(height) / Double(field.height)
         // Interior of the object's position in A (field a lives on A's grid), inset to avoid edges.
         var xs: [Double] = [], ys: [Double] = []
@@ -883,7 +970,8 @@ enum SelfTest {
         let y0 = Int(Double(objOrigin.y + 100) / sy), y1 = Int(Double(objOrigin.y + objSize.h - 100) / sy)
         for y in y0..<y1 { for x in x0..<x1 {
             let i = (y * field.width + x) * 4
-            xs.append(Double(raw[i]) * sx); ys.append(Double(raw[i + 1]) * sy)
+            xs.append(Double(Float16(bitPattern: raw[i])) * sx)
+            ys.append(Double(Float16(bitPattern: raw[i + 1])) * sy)
         } }
         xs.sort(); ys.sort()
         return (xs[xs.count / 2], ys[ys.count / 2])

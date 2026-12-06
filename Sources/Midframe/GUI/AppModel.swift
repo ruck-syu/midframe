@@ -97,7 +97,21 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var apps: [TargetApp] = []
     @Published private(set) var displays: [TargetDisplay] = []
-    @Published private(set) var running = false
+    @Published private(set) var running = false {
+        didSet {
+            if oldValue && !running && settingsVisible {
+                Task {
+                    guard settingsVisible else { return }
+                    await refreshTargets()
+                }
+            }
+        }
+    }
+    @Published var settingsVisible = false {
+        didSet {
+            if !oldValue && settingsVisible { Task { await refreshTargets() } }
+        }
+    }
     @Published private(set) var busy = false
     @Published private(set) var status = "Idle"
     @Published private(set) var stats: Stats.Snapshot?

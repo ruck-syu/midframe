@@ -7,8 +7,8 @@ final class CapturedFrame {
     let index: UInt64
     let texture: MTLTexture
     /// Keeps the IOSurface-backed buffer alive while the texture is in use.
-    let pixelBuffer: CVPixelBuffer
-    let cvTexture: CVMetalTexture
+    let pixelBuffer: CVPixelBuffer?
+    let cvTexture: CVMetalTexture?
     /// When the window server displayed this content (CACurrentMediaTime base, seconds).
     let displayTime: Double
     /// When the frame reached our process (CACurrentMediaTime base, seconds).
@@ -16,7 +16,7 @@ final class CapturedFrame {
     /// Pyramid + motion from the previous stored frame (nil in passthrough mode).
     let aux: FrameAux?
 
-    init(index: UInt64, pixelBuffer: CVPixelBuffer, cvTexture: CVMetalTexture, texture: MTLTexture,
+    init(index: UInt64, pixelBuffer: CVPixelBuffer? = nil, cvTexture: CVMetalTexture? = nil, texture: MTLTexture,
          displayTime: Double, arrivalTime: Double, aux: FrameAux?) {
         self.index = index
         self.pixelBuffer = pixelBuffer
