@@ -307,12 +307,22 @@ final class FlowEstimator {
         float2 best = 0.0;
         float bestCost = COST(float2(0.0));
 
-        if (P.hasCoarse != 0) {
+        // Dominant motions are measured precisely over large areas; offer them without penalties.
+        bool bestIsGlobal = false;
+        for (int i = 0; i < P.globalCount; i++) {
+            float2 g = globals[i] / P.levelScale;
+            if (length(globals[i]) < 0.5) continue;   // zero motion is already a regular candidate
+            float cc = sad9(la, lb, p, g, P.alpha);
+            if (cc <= bestCost) { bestCost = cc; best = g; bestIsGlobal = true; }
+        }
+
+        // Globals win ties, and the nonnegative coarse costs cannot beat zero.
+        if (P.hasCoarse != 0 && bestCost > 0.0) {
             // Reuse the center sample. Exact duplicates have the same penalized cost,
             // so only the first occurrence can win the strict comparison.
             if (any(pred != 0.0)) {
                 float cc = COST(pred);
-                if (cc < bestCost) { bestCost = cc; best = pred; }
+                if (cc < bestCost) { bestCost = cc; best = pred; bestIsGlobal = false; }
             }
             const float2 offs[4] = { float2(-1.5, 0), float2(1.5, 0), float2(0, -1.5), float2(0, 1.5) };
             float2 seen[4];
@@ -325,17 +335,8 @@ final class FlowEstimator {
                 seen[i] = c;
                 if (duplicate) continue;
                 float cc = COST(c);
-                if (cc < bestCost) { bestCost = cc; best = c; }
+                if (cc < bestCost) { bestCost = cc; best = c; bestIsGlobal = false; }
             }
-        }
-
-        // Dominant motions are measured precisely over large areas; offer them without penalties.
-        bool bestIsGlobal = false;
-        for (int i = 0; i < P.globalCount; i++) {
-            float2 g = globals[i] / P.levelScale;
-            if (length(globals[i]) < 0.5) continue;   // zero motion is already a regular candidate
-            float cc = sad9(la, lb, p, g, P.alpha);
-            if (cc <= bestCost) { bestCost = cc; best = g; bestIsGlobal = true; }
         }
 
         // A local vector must beat a global one clearly, or the coarse grid's aliasing wins.
@@ -370,13 +371,47 @@ final class FlowEstimator {
         outFlow.write(float4(best, bestCost, 1.0), gid);
     }
 
-    inline half median9(thread half* v) {
-        for (int i = 1; i < 9; i++) {
-            half k = v[i]; int j = i - 1;
-            while (j >= 0 && v[j] > k) { v[j + 1] = v[j]; j--; }
-            v[j + 1] = k;
+    inline void compareExchange(thread uint& a, thread uint& b) {
+        uint lo = min(a, b);
+        b = max(a, b);
+        a = lo;
+    }
+
+    inline half median9(thread const half* v) {
+        uint keys[9];
+        #pragma unroll
+        for (uint i = 0; i < 9; i++) {
+            uint bits = as_type<ushort>(v[i]);
+            bool negative = bits >= 0x8000u;
+            uint rank = select(bits + 0x8000u, 0x10000u - bits, negative);
+            // Both zeros share a rank. Index and sign preserve the stable sort's exact half bits.
+            keys[i] = (rank << 5) | (i << 1) | uint(negative);
         }
-        return v[4];
+
+        // Median-of-nine network. Only slot 4 needs to end up in sorted position.
+        compareExchange(keys[1], keys[2]);
+        compareExchange(keys[4], keys[5]);
+        compareExchange(keys[7], keys[8]);
+        compareExchange(keys[0], keys[1]);
+        compareExchange(keys[3], keys[4]);
+        compareExchange(keys[6], keys[7]);
+        compareExchange(keys[1], keys[2]);
+        compareExchange(keys[4], keys[5]);
+        compareExchange(keys[7], keys[8]);
+        compareExchange(keys[0], keys[3]);
+        compareExchange(keys[5], keys[8]);
+        compareExchange(keys[4], keys[7]);
+        compareExchange(keys[3], keys[6]);
+        compareExchange(keys[1], keys[4]);
+        compareExchange(keys[2], keys[5]);
+        compareExchange(keys[4], keys[7]);
+        compareExchange(keys[4], keys[2]);
+        compareExchange(keys[6], keys[4]);
+        compareExchange(keys[4], keys[2]);
+
+        uint rank = keys[4] >> 5;
+        uint bits = select(rank - 0x8000u, 0x10000u - rank, (keys[4] & 1u) != 0);
+        return as_type<half>(ushort(bits));
     }
 
     kernel void fg_flow_median(texture2d<half, access::read> src [[texture(0)]],
@@ -391,14 +426,16 @@ final class FlowEstimator {
             return;
         }
         half xs[9], ys[9];
+        half cost = 0.0h;
         int n = 0;
         for (int dy = -1; dy <= 1; dy++)
             for (int dx = -1; dx <= 1; dx++) {
                 uint2 q = uint2(clamp(int(gid.x) + dx, 0, int(w) - 1), clamp(int(gid.y) + dy, 0, int(h) - 1));
                 half4 f = src.read(q);
-                xs[n] = f.x; ys[n] = f.y; n++;
+                xs[n] = f.x; ys[n] = f.y;
+                if (n == 4) cost = f.z;
+                n++;
             }
-        half cost = src.read(gid).z;
         dst.write(half4(median9(xs), median9(ys), cost, 1.0h), gid);
     }
     """
