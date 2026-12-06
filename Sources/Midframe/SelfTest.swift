@@ -36,7 +36,7 @@ enum SelfTest {
                                   prevAux: a.aux, flow: flow)
             let (bAux, _) = (b.aux!, 0)
             guard let field = bAux.flowFromPrev else { print("  no flow produced"); return false }
-            let measured = sampleFlow(device, field, renderer: renderer)
+            let measured = sampleFlow(field.a, renderer: renderer)
             print("  global motion: \(bAux.globalMotion.map { String(format: "(%.2f, %.2f)", $0.x, $0.y) })")
 
             for t in [1.0 / 3.0, 0.5] {
@@ -76,19 +76,38 @@ enum SelfTest {
         ok = try testText(device, cache, flow, renderer) && ok
         ok = try testContentModes(device, cache, flow, renderer) && ok
         renderer.content = .games
-        ok = try testNeural(device, cache, flow, renderer) && ok
+        let neural: NeuralFlow?
+        do { neural = try NeuralFlow(device: device) } catch {
+            print("\npipelined flow and neural engine: skipped (\(error))")
+            neural = nil
+        }
+        if let neural {
+            ok = try testPipelinedFlow(device, cache, flow, neural) && ok
+            ok = try testNeural(device, cache, flow, renderer, neural: neural) && ok
+        }
+        ok = try testNV12Pipeline(device, cache, flow, renderer, neural: neural) && ok
         renderer.content = .games
         renderer.engine = .classic
 
         // Timing.
-        let a = try makeFrame(device, cache, objDX: 0, objDY: 0, index: 1)
-        let b = try makeFrame(device, cache, objDX: 96, objDY: 48, index: 2)
+        let pixelsA = render(objDX: 0, objDY: 0), pixelsB = render(objDX: 96, objDY: 48)
+        let a = try makeFrame(device, cache, pixels: pixelsA, index: 1)
+        let b = try makeFrame(device, cache, pixels: pixelsB, index: 2)
+        let nvA = try makeNV12(cache, pixels: pixelsA), nvB = try makeNV12(cache, pixels: pixelsB)
+        let nvDuplicate = try makeNV12(cache, pixels: pixelsA)
+        let duplicate = try makeFrame(device, cache, pixels: pixelsA, index: 3)
+        ok = try testChangeDetector(device, cache, flow, a, b, duplicate, nvA, nvDuplicate) && ok
         var aux = flow.process(frame: a.texture, prev: nil).0
+        var nvAux = flow.process(frame: nvA.input, prev: nil).0
         var flowTimes: [Double] = []
+        var nvFlowTimes: [Double] = []
         for i in 0..<40 {
             let (next, gpu) = flow.process(frame: (i % 2 == 0 ? b : a).texture, prev: aux)
             aux = next
             if i >= 5 { flowTimes.append(gpu) }
+            let (nvNext, nvGPU) = flow.process(frame: (i % 2 == 0 ? nvB : nvA).input, prev: nvAux)
+            nvAux = nvNext
+            if i >= 5 { nvFlowTimes.append(nvGPU) }
         }
         // Warp timing through the same path as capture (change mask included).
         let ta = try makeFrame(device, cache, objDX: 0, objDY: 0, index: 1, flow: flow)
@@ -126,25 +145,493 @@ enum SelfTest {
             if i >= 5 { staticTimes.append(cmd.gpuEndTime - cmd.gpuStartTime) }
         }
         let detector = try ChangeDetector(device: device, pool: flow.pool)
-        var diffTimes: [Double] = []
-        for i in 0..<40 {
-            let t0 = CACurrentMediaTime()
-            if let m = detector.compare(a.texture, b.texture).mask { detector.recycle(m) }
-            if i >= 5 { diffTimes.append(CACurrentMediaTime() - t0) }
+        let scalar = try ChangeDetector(device: device, pool: flow.pool, queue: flow.queue, coalesced: false)
+        let quad = try ChangeDetector(device: device, pool: flow.pool, queue: flow.queue)
+        let prevBGRA = ta.aux!.copy!
+        let prevNV12Aux = flow.process(frame: nvA.input, prev: nil).0
+        guard let prevNV12 = prevNV12Aux.retainNV12() else { throw FGError("missing previous NV12 planes") }
+        let comparisons: [() -> MTLTexture?] = [
+            { detector.compare(a.texture, b.texture).mask },
+            { scalar.compare(prevBGRA, b.texture).mask },
+            { quad.compare(prevBGRA, b.texture).mask },
+            { scalar.compare(prevBGRA, duplicate.texture).mask },
+            { quad.compare(prevBGRA, duplicate.texture).mask },
+            { detector.compareNV12(yA: prevNV12.y, cbcrA: prevNV12.cbcr, yB: nvB.y, cbcrB: nvB.cbcr).mask },
+            { detector.compareNV12(yA: prevNV12.y, cbcrA: prevNV12.cbcr,
+                                   yB: nvDuplicate.y, cbcrB: nvDuplicate.cbcr).mask },
+        ]
+        var diffTimes = [[Double]](repeating: [], count: comparisons.count)
+        for i in 0..<125 {
+            // Rotate the order to avoid always timing one kernel first after a wait.
+            for j in comparisons.indices {
+                let k = (i + j) % comparisons.count
+                let start = CACurrentMediaTime()
+                if let mask = comparisons[k]() { detector.recycle(mask) }
+                if i >= 5 { diffTimes[k].append(CACurrentMediaTime() - start) }
+            }
         }
+        withExtendedLifetime((a, b, duplicate, nvA, nvB, nvDuplicate, ta, prevNV12.token)) {}
         func ms(_ v: [Double]) -> String {
             let s = v.sorted()
             return String(format: "median %.2f ms, p95 %.2f ms", s[s.count / 2] * 1000, s[Int(Double(s.count) * 0.95)] * 1000)
         }
         print("\nGPU timing at \(width)x\(height)")
         print("  pyramid + flow (once per source frame): \(ms(flowTimes))")
+        print("  pyramid + flow, NV12 (includes conversion): \(ms(nvFlowTimes))")
         print("  warp + blend, object moving 96 px     : \(ms(warpTimes))")
         print("  warp + blend, whole screen panning    : \(ms(panTimes))")
         print("  warp, static content                  : \(ms(staticTimes))")
-        print("  change detection (per raw delivery, wall): \(ms(diffTimes))")
+        print("  change detection (per raw delivery, wall): \(ms(diffTimes[0]))")
+        print("  change detection, BGRA changed (wall)   : scalar \(ms(diffTimes[1])); quad \(ms(diffTimes[2]))")
+        print("  change detection, BGRA duplicate (wall) : scalar \(ms(diffTimes[3])); quad \(ms(diffTimes[4]))")
+        print("  change detection, NV12 changed (wall)   : \(ms(diffTimes[5]))")
+        print("  change detection, NV12 duplicate (wall) : \(ms(diffTimes[6]))")
 
         print(ok ? "\nPASS" : "\nFAIL")
         return ok
+    }
+
+    // MARK: Capture formats
+
+    private struct NV12Fixture {
+        let backing: (CVPixelBuffer, [CVMetalTexture])?
+        let y: MTLTexture
+        let cbcr: MTLTexture
+        let matrix: YCbCrMatrix
+        let location: ChromaLocation
+
+        var input: FlowInput { .nv12(y: y, cbcr: cbcr, matrix: matrix, chromaLocation: location) }
+    }
+
+    /// Quantize to full-range 4:2:0 at the requested sample location.
+    private static func makeNV12(_ cache: CVMetalTextureCache, pixels: [UInt8],
+                                 matrix: YCbCrMatrix = .bt709Full, location: ChromaLocation = .center) throws -> NV12Fixture {
+        let kr = matrix == .bt709Full ? 0.2126 : 0.299
+        let kb = matrix == .bt709Full ? 0.0722 : 0.114
+        let kg = 1 - kr - kb
+        func quantize(_ v: Double) -> UInt8 { UInt8(clamping: Int(v.rounded())) }
+        let samples = location == .left ? 2.0 : 4.0
+        return try makeNV12(cache, width: width, height: height, matrix: matrix, location: location) { y, yStride, cbcr, cStride in
+            for cy in 0..<(height / 2) {
+                for cx in 0..<(width / 2) {
+                    var cb = 0.0, cr = 0.0
+                    for dy in 0..<2 {
+                        for dx in 0..<2 {
+                            let x = cx * 2 + dx, row = cy * 2 + dy
+                            let i = (row * width + x) * 4
+                            let r = Double(pixels[i + 2]), g = Double(pixels[i + 1]), b = Double(pixels[i])
+                            let luma = kr * r + kg * g + kb * b
+                            y[row * yStride + x] = quantize(luma)
+                            if dx == 0 || location == .center {
+                                cb += b - luma
+                                cr += r - luma
+                            }
+                        }
+                    }
+                    cbcr[cy * cStride + 2 * cx] = quantize(128 + cb / (2 * samples * (1 - kb)))
+                    cbcr[cy * cStride + 2 * cx + 1] = quantize(128 + cr / (2 * samples * (1 - kr)))
+                }
+            }
+        }
+    }
+
+    private static func makeNV12(_ cache: CVMetalTextureCache, width: Int, height: Int,
+                                 matrix: YCbCrMatrix = .bt709Full, location: ChromaLocation = .center,
+                                 fill: (UnsafeMutablePointer<UInt8>, Int, UnsafeMutablePointer<UInt8>, Int) -> Void)
+        throws -> NV12Fixture {
+        let attrs: [CFString: Any] = [kCVPixelBufferMetalCompatibilityKey: true,
+                                      kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
+        var buffer: CVPixelBuffer?
+        guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                  attrs as CFDictionary, &buffer) == kCVReturnSuccess,
+              let buffer, CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else {
+            throw FGError("NV12 fixture buffer")
+        }
+        let y = CVPixelBufferGetBaseAddressOfPlane(buffer, 0)!.assumingMemoryBound(to: UInt8.self)
+        let cbcr = CVPixelBufferGetBaseAddressOfPlane(buffer, 1)!.assumingMemoryBound(to: UInt8.self)
+        fill(y, CVPixelBufferGetBytesPerRowOfPlane(buffer, 0), cbcr, CVPixelBufferGetBytesPerRowOfPlane(buffer, 1))
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        func wrap(_ format: MTLPixelFormat, plane: Int) throws -> (CVMetalTexture, MTLTexture) {
+            var wrapper: CVMetalTexture?
+            let w = CVPixelBufferGetWidthOfPlane(buffer, plane), h = CVPixelBufferGetHeightOfPlane(buffer, plane)
+            guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, format, w, h, plane, &wrapper)
+                    == kCVReturnSuccess, let wrapper, let texture = CVMetalTextureGetTexture(wrapper) else {
+                throw FGError("NV12 fixture texture")
+            }
+            return (wrapper, texture)
+        }
+        let (yWrapper, yTexture) = try wrap(.r8Unorm, plane: 0)
+        let (cbcrWrapper, cbcrTexture) = try wrap(.rg8Unorm, plane: 1)
+        return NV12Fixture(backing: (buffer, [yWrapper, cbcrWrapper]), y: yTexture, cbcr: cbcrTexture,
+                           matrix: matrix, location: location)
+    }
+
+    private static func makeOddNV12(_ device: MTLDevice, chromaSize: (Int, Int) = (38, 10),
+                                    lumaEdge: UInt8 = 128, chromaEdge: UInt8 = 128,
+                                    location: ChromaLocation = .center) throws -> NV12Fixture {
+        // Make explicit Metal planes to exercise both chroma layouts.
+        let w = 75, h = 19
+        let (cw, ch) = chromaSize
+        let yDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: w, height: h, mipmapped: false)
+        let cbcrDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg8Unorm, width: cw, height: ch, mipmapped: false)
+        yDesc.storageMode = .shared
+        cbcrDesc.storageMode = .shared
+        guard let y = device.makeTexture(descriptor: yDesc), let cbcr = device.makeTexture(descriptor: cbcrDesc) else {
+            throw FGError("odd NV12 fixture textures")
+        }
+        var luma = [UInt8](repeating: 128, count: w * h)
+        var chroma = [UInt8](repeating: 128, count: cw * ch * 2)
+        luma[luma.count - 1] = lumaEdge
+        chroma[chroma.count - 2] = chromaEdge
+        y.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: luma, bytesPerRow: w)
+        cbcr.replace(region: MTLRegionMake2D(0, 0, cw, ch), mipmapLevel: 0, withBytes: chroma, bytesPerRow: cw * 2)
+        return NV12Fixture(backing: nil, y: y, cbcr: cbcr, matrix: .bt709Full, location: location)
+    }
+
+    private static func readBytes(_ texture: MTLTexture, bytesPerPixel: Int, queue: MTLCommandQueue) throws -> [UInt8] {
+        let w = texture.width, h = texture.height
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: texture.pixelFormat, width: w, height: h, mipmapped: false)
+        d.storageMode = .shared
+        guard let shared = texture.device.makeTexture(descriptor: d), let cmd = queue.makeCommandBuffer(),
+              let blit = cmd.makeBlitCommandEncoder() else { throw FGError("texture readback setup") }
+        blit.copy(from: texture, to: shared)
+        blit.endEncoding()
+        cmd.commit(); cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { throw FGError("texture readback failed") }
+        var bytes = [UInt8](repeating: 0, count: w * h * bytesPerPixel)
+        shared.getBytes(&bytes, bytesPerRow: w * bytesPerPixel, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        return bytes
+    }
+
+    private static func testChangeDetector(_ device: MTLDevice, _ cache: CVMetalTextureCache, _ flow: FlowEstimator,
+                                           _ a: CapturedFrame, _ b: CapturedFrame, _ duplicate: CapturedFrame,
+                                           _ nvA: NV12Fixture, _ nvDuplicate: NV12Fixture) throws -> Bool {
+        let scalar = try ChangeDetector(device: device, pool: flow.pool, queue: flow.queue, coalesced: false)
+        let quad = try ChangeDetector(device: device, pool: flow.pool, queue: flow.queue)
+        print("\nchange detector (8x8 block counts and mask bytes)")
+        var ok = true
+        func read(_ result: (changedBlocks: Int, mask: MTLTexture?)) throws -> (Int, [UInt8]) {
+            guard let mask = result.mask else { throw FGError("missing change mask") }
+            defer { scalar.recycle(mask) }
+            return (result.changedBlocks, try readBytes(mask, bytesPerPixel: 1, queue: flow.queue))
+        }
+        func check(_ label: String, _ pass: Bool, count: Int) {
+            print("  \(label): \(count) blocks\(pass ? "" : " (FAILED)")")
+            ok = ok && pass
+        }
+        func compareBGRA(_ label: String, _ a: MTLTexture, _ b: MTLTexture, expected: Int? = nil,
+                         expectedBlock: Int? = nil) throws {
+            let original = try read(scalar.compare(a, b)), coalesced = try read(quad.compare(a, b))
+            let changed = coalesced.1.indices.filter { coalesced.1[$0] == 255 }
+            check("BGRA \(label), scalar/quad", original == coalesced && coalesced.0 == changed.count
+                  && (expected.map { $0 == coalesced.0 } ?? true)
+                  && (expectedBlock.map { [$0] == changed } ?? true), count: coalesced.0)
+        }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 75, height: 19, mipmapped: false)
+        d.storageMode = .shared
+        let smallA = device.makeTexture(descriptor: d)!, smallB = device.makeTexture(descriptor: d)!
+        let blank = [UInt8](repeating: 0, count: d.width * d.height * 4)
+        let whole = MTLRegionMake2D(0, 0, d.width, d.height)
+        smallA.replace(region: whole, mipmapLevel: 0, withBytes: blank, bytesPerRow: d.width * 4)
+        smallB.replace(region: whole, mipmapLevel: 0, withBytes: blank, bytesPerRow: d.width * 4)
+        smallB.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: [UInt8(2), 2, 2, 255], bytesPerRow: 4)
+        smallB.replace(region: MTLRegionMake2D(1, 0, 1, 1), mipmapLevel: 0, withBytes: [UInt8(255), 255, 255, 255], bytesPerRow: 4)
+        try compareBGRA("threshold and skipped pixel", smallA, smallB, expected: 0)
+        // The clamped right edge of the last block is in a partial SIMD group.
+        let changedPixels = [UInt8](repeating: 255, count: 16)
+        smallB.replace(region: MTLRegionMake2D(73, 17, 2, 2), mipmapLevel: 0, withBytes: changedPixels, bytesPerRow: 8)
+        try compareBGRA("duplicate", a.texture, duplicate.texture, expected: 0)
+        try compareBGRA("2x2 change at partial edge", smallA, smallB, expected: 1, expectedBlock: 29)
+        try compareBGRA("object 96,48", a.texture, b.texture, expected: 6282)
+
+        func compareNV12(_ label: String, _ a: NV12Fixture, _ b: NV12Fixture, expected: Int,
+                         expectedBlock: Int? = nil) throws {
+            let original = try read(scalar.compareNV12(yA: a.y, cbcrA: a.cbcr, yB: b.y, cbcrB: b.cbcr))
+            let result = try read(quad.compareNV12(yA: a.y, cbcrA: a.cbcr, yB: b.y, cbcrB: b.cbcr))
+            let changed = result.1.indices.filter { result.1[$0] == 255 }
+            check("NV12 \(label), scalar/quad", original == result && result.0 == expected && changed.count == expected
+                  && (expectedBlock.map { [$0] == changed } ?? true), count: result.0)
+            withExtendedLifetime((a, b)) {}
+        }
+        func fixture(luma: Bool = false, chroma: Int? = nil, chromaValue: UInt8 = 200) throws -> NV12Fixture {
+            try makeNV12(cache, width: 24, height: 24) { y, yStride, cbcr, cStride in
+                memset(y, 128, yStride * 24)
+                memset(cbcr, 128, cStride * 12)
+                if luma { for row in 8..<10 { memset(y + row * yStride + 16, 200, 2) } }
+                if let chroma {
+                    for row in 4..<6 { for col in 8..<10 { cbcr[row * cStride + 2 * col + chroma] = chromaValue } }
+                }
+            }
+        }
+        let base = try fixture()
+        try compareNV12("duplicate", nvA, nvDuplicate, expected: 0)
+        try compareNV12("2x2 luma only", base, fixture(luma: true), expected: 1, expectedBlock: 5)
+        try compareNV12("2x2 Cb only", base, fixture(chroma: 0), expected: 1, expectedBlock: 5)
+        try compareNV12("2x2 Cr only", base, fixture(chroma: 1), expected: 1, expectedBlock: 5)
+        try compareNV12("Cb +2/255 only", base, fixture(chroma: 0, chromaValue: 130), expected: 1, expectedBlock: 5)
+        try compareNV12("Cr +2/255 only", base, fixture(chroma: 1, chromaValue: 130), expected: 1, expectedBlock: 5)
+        let odd = try makeOddNV12(device)
+        try compareNV12("75x19 luma +2/255 at partial edge", odd, makeOddNV12(device, lumaEdge: 130), expected: 0)
+        try compareNV12("75x19 luma change at partial edge", odd, makeOddNV12(device, lumaEdge: 200),
+                        expected: 1, expectedBlock: 29)
+        try compareNV12("75x19 chroma change at clamped edge", odd, makeOddNV12(device, chromaEdge: 130),
+                        expected: 1, expectedBlock: 29)
+        let yMismatch = scalar.compareNV12(yA: base.y, cbcrA: base.cbcr, yB: nvA.y, cbcrB: base.cbcr)
+        let chromaMismatch = scalar.compareNV12(yA: base.y, cbcrA: base.cbcr, yB: base.y, cbcrB: nvA.cbcr)
+        let rejectsMismatch = [yMismatch, chromaMismatch].allSatisfy { $0.changedBlocks == Int.max && $0.mask == nil }
+        print("  NV12 dimension mismatch: \(rejectsMismatch ? "rejected" : "FAILED")")
+        return rejectsMismatch && ok
+    }
+
+    private static func testNV12Pipeline(_ device: MTLDevice, _ cache: CVMetalTextureCache, _ flow: FlowEstimator,
+                                         _ renderer: Renderer, neural: NeuralFlow?) throws -> Bool {
+        typealias ROI = (x0: Int, y0: Int, x1: Int, y1: Int)
+        let full: ROI = (0, 0, width, height)
+        print("\nNV12 conversion and interpolation")
+        var ok = true
+        func check(_ pass: Bool, _ result: String) {
+            print("  \(result)\(pass ? "" : " (FAILED)")")
+            ok = ok && pass
+        }
+        func matchesBlue(_ actual: [UInt8], _ expected: [Int]) -> Bool {
+            actual.count == expected.count && zip(actual, expected).allSatisfy { abs(Int($0.0) - $0.1) <= 1 }
+        }
+
+        func image(_ color: (Int, Int) -> (UInt8, UInt8, UInt8)) -> [UInt8] {
+            var pixels = [UInt8](repeating: 255, count: width * height * 4)
+            for y in 0..<height { for x in 0..<width {
+                let (r, g, b) = color(x, y), i = (y * width + x) * 4
+                pixels[i] = b; pixels[i + 1] = g; pixels[i + 2] = r
+            } }
+            return pixels
+        }
+        func roundTrip(_ source: [UInt8], matrix: YCbCrMatrix = .bt709Full) throws -> [UInt8] {
+            let nv = try makeNV12(cache, pixels: source, matrix: matrix)
+            let aux = withExtendedLifetime(nv) { flow.process(frame: nv.input, prev: nil).0 }
+            guard let copy = aux.copy, copy.pixelFormat == .bgra8Unorm,
+                  copy.usage == [.shaderRead, .renderTarget] else { throw FGError("NV12 conversion target") }
+            return try withExtendedLifetime(aux) { try readBytes(copy, bytesPerPixel: 4, queue: flow.queue) }
+        }
+        let gray = image { x, _ in
+            let v = UInt8(x * 255 / (width - 1))
+            return (v, v, v)
+        }
+        let decodedGray = try roundTrip(gray)
+        var grayError = 0, grayTint = 0
+        for i in stride(from: 0, to: gray.count, by: 4) {
+            for c in 0..<3 { grayError = max(grayError, abs(Int(gray[i + c]) - Int(decodedGray[i + c]))) }
+            grayTint = max(grayTint, abs(Int(decodedGray[i]) - Int(decodedGray[i + 1])),
+                           abs(Int(decodedGray[i + 2]) - Int(decodedGray[i + 1])))
+        }
+        check(grayError <= 1 && grayTint == 0, "neutral gray ramp: max RGB error \(grayError)/255, tint \(grayTint)/255")
+
+        let smooth = image { x, y in
+            let u = Double(x) / Double(width - 1), v = Double(y) / Double(height - 1)
+            return (UInt8(255 * u), UInt8(255 * v), UInt8(255 * (1 - 0.6 * u - 0.4 * v)))
+        }
+        let smoothPSNR = psnr(try roundTrip(smooth), smooth, full)
+        check(smoothPSNR >= 45, String(format: "smooth color round-trip: %.2f dB (minimum 45 dB)", smoothPSNR))
+
+        let colors: [(UInt8, UInt8, UInt8)] = [(255, 0, 0), (0, 255, 0), (0, 0, 255),
+                                              (255, 255, 0), (0, 255, 255), (255, 0, 255)]
+        let barWidth = width / colors.count
+        let bars = image { x, _ in colors[x / barWidth] }
+        for (matrix, name) in [(YCbCrMatrix.bt709Full, "BT.709"), (.bt601Full, "BT.601")] {
+            let decoded = try roundTrip(bars, matrix: matrix)
+            var error = 0
+            // 4:2:0 deliberately blends the hard transitions. Check every bar's flat interior.
+            for y in 0..<height { for x in 0..<width where x % barWidth >= 2 && x % barWidth < barWidth - 2 {
+                let i = (y * width + x) * 4
+                for c in 0..<3 { error = max(error, abs(Int(bars[i + c]) - Int(decoded[i + c]))) }
+            } }
+            check(error <= 2, "saturated bars \(name): max interior RGB error \(error)/255")
+        }
+
+        let left = try makeNV12(cache, width: 8, height: 8, location: .left) { y, yStride, cbcr, cStride in
+            memset(y, 128, yStride * 8)
+            memset(cbcr, 128, cStride * 4)
+            for row in 0..<4 { cbcr[row * cStride + 2] = 160 }
+        }
+        let leftAux = withExtendedLifetime(left) { flow.process(frame: left.input, prev: nil).0 }
+        guard let leftCopy = leftAux.copy, let lease = leftAux.retainNV12() else { throw FGError("left-sited NV12") }
+        let leftBytes = try readBytes(leftCopy, bytesPerPixel: 4, queue: flow.queue)
+        let blue = [leftBytes[4], leftBytes[8], leftBytes[12]] // Cb peak at x = 2, halfway at x = 1 and 3
+        check(matchesBlue(blue, [158, 187, 158]), "left-sited chroma, blue at x=1–3: \(blue)")
+        leftAux.releaseAnalysisInputs()
+        let replacement = flow.pool.makePlaneCopy(of: left.y)
+        check(leftAux.retainNV12() == nil && replacement !== lease.y, "NV12 plane lease survives analysis release")
+        withExtendedLifetime(lease.token) { flow.pool.recycle(replacement) }
+
+        // A Cb impulse in the last chroma texel makes both interpolation axes observable.
+        for (chromaSize, location, name, expected) in [
+            ((38, 10), ChromaLocation.center, "center", [128, 150, 195, 150, 128]),
+            ((38, 10), .left, "left", [128, 173, 217, 158, 128]),
+            ((37, 9), .center, "center", [217, 247, 247, 247, 217]),
+        ] {
+            let odd = try makeOddNV12(device, chromaSize: chromaSize, chromaEdge: 192, location: location)
+            let aux = flow.process(frame: odd.input, prev: nil).0
+            guard let copy = aux.copy, copy.width == 75, copy.height == 19 else { throw FGError("odd NV12 conversion target") }
+            let bytes = try withExtendedLifetime(aux) { try readBytes(copy, bytesPerPixel: 4, queue: flow.queue) }
+            let blue = [(72, 18), (73, 18), (74, 18), (74, 17), (74, 16)].map { x, y in bytes[(y * copy.width + x) * 4] }
+            check(matchesBlue(blue, expected),
+                  "75x19 NV12 with \(chromaSize.0)x\(chromaSize.1) chroma, \(name)-sited edge blue: \(blue)")
+        }
+
+        let detector = try ChangeDetector(device: device, pool: flow.pool, queue: flow.queue)
+        func pair(_ first: FlowInput, _ second: FlowInput, using model: NeuralFlow?) throws
+            -> (CapturedFrame, CapturedFrame, (a: MTLTexture, b: MTLTexture)) {
+            func process(_ input: FlowInput, prev: FrameAux?, mask: MTLTexture?) -> FrameAux {
+                guard let model else { return flow.process(frame: input, prev: prev, changeMask: mask).0 }
+                let (aux, pending) = flow.processPipelined(frame: input, prev: prev, changeMask: mask,
+                                                          neural: model, subpixel: false) { _ in }
+                pending?.wait()
+                return aux
+            }
+            let a = process(first, prev: nil, mask: nil)
+            guard let copyA = a.copy else { throw FGError("first pipeline frame") }
+            let mask: MTLTexture?
+            switch second {
+            case .bgra(let b):
+                mask = detector.compare(copyA, b).mask
+            case .nv12(let y, let cbcr, _, _):
+                guard let planes = a.retainNV12() else { throw FGError("NV12 planes were not retained") }
+                mask = withExtendedLifetime(planes.token) {
+                    detector.compareNV12(yA: planes.y, cbcrA: planes.cbcr, yB: y, cbcrB: cbcr).mask
+                }
+            }
+            guard let mask else { throw FGError("pipeline pair change mask") }
+            let b = process(second, prev: a, mask: mask)
+            guard let copyB = b.copy, let fields = b.flowFromPrev else { throw FGError("second pipeline frame") }
+            if let model {
+                guard let sa = a.small, let sb = b.small else { throw FGError("pipeline model input") }
+                b.neural = try model.infer(sa, sb)
+                b.neuralOwner = model
+            }
+            a.releaseAnalysisInputs()
+            guard a.retainNV12() == nil else { throw FGError("NV12 planes outlived analysis inputs") }
+            return (CapturedFrame(index: 1, texture: copyA, displayTime: 0, arrivalTime: 0, aux: a),
+                    CapturedFrame(index: 2, texture: copyB, displayTime: 1 / 30, arrivalTime: 0, aux: b), fields)
+        }
+
+        struct Scene {
+            let name: String
+            let content: ContentType
+            let a: [UInt8], b: [UInt8]
+            let groundTruth: (Double) -> [UInt8]
+            let region: ROI
+            let phases: [Double]
+        }
+        let scenes = [
+            Scene(name: "film grain, object 96,48", content: .video,
+                  a: addGrain(render(objDX: 0, objDY: 0), seed: 101, amplitude: 0.03),
+                  b: addGrain(render(objDX: 96, objDY: 48), seed: 202, amplitude: 0.03),
+                  groundTruth: { render(objDX: 96 * $0, objDY: 48 * $0) },
+                  region: region(dx: 96, dy: 48), phases: [1.0 / 3.0, 0.5]),
+            Scene(name: "anime", content: .anime, a: animeScene(pan: 0, drawing: 0), b: animeScene(pan: 40, drawing: 1),
+                  groundTruth: { animeScene(pan: 40 * $0, drawing: $0 < 0.5 ? 0 : 1) },
+                  region: charRect, phases: [1.0 / 3.0, 0.6]),
+        ]
+        print("  PSNR against the scene at the target phase (dB)")
+        print("  BGRA 4:2:0 receives the decoded NV12 source pixels. BGRA 4:4:4 shows the original RGB reference.")
+        let previousNeuralForAnime = renderer.neuralForAnime
+        renderer.neuralForAnime = true
+        defer { renderer.neuralForAnime = previousNeuralForAnime }
+        var models: [NeuralFlow?] = [nil]
+        if let neural { models.append(neural) }
+        for scene in scenes {
+            let a = try makeFrame(device, cache, pixels: scene.a, index: 1)
+            let b = try makeFrame(device, cache, pixels: scene.b, index: 2)
+            let nvA = try makeNV12(cache, pixels: scene.a, location: .left)
+            let nvB = try makeNV12(cache, pixels: scene.b, location: .left)
+            renderer.content = scene.content
+            let truth = scene.phases.map(scene.groundTruth)
+            for model in models {
+                // The two engines use the same capture paths as their live counterparts.
+                renderer.engine = model == nil ? .classic : .neural
+                let bg = try pair(.bgra(a.texture), .bgra(b.texture), using: model)
+                let nv = try pair(nvA.input, nvB.input, using: model)
+                let decoded = try pair(.bgra(nv.0.texture), .bgra(nv.1.texture), using: model)
+                for (t, want) in zip(scene.phases, truth) {
+                    let bgra = readback(device, renderer, .interpolate(bg.0, bg.1, flow: bg.2, t: Float(t)))
+                    let bgra420 = readback(device, renderer, .interpolate(decoded.0, decoded.1, flow: decoded.2, t: Float(t)))
+                    let nv12 = readback(device, renderer, .interpolate(nv.0, nv.1, flow: nv.2, t: Float(t)))
+                    let reference = psnr(bgra420, want, scene.region), measured = psnr(nv12, want, scene.region)
+                    let original = psnr(bgra, want, scene.region)
+                    let delta = measured - reference
+                    check(delta >= -0.15, String(format: "    %@ / %@ t=%.2f: NV12 %.2f, BGRA 4:2:0 %.2f (%+.3f), BGRA 4:4:4 %.2f (%+.3f)",
+                                                 scene.name, model == nil ? "classic" : "neural", t, measured,
+                                                 reference, delta, original, measured - original))
+                }
+            }
+            renderer.engine = .classic
+            withExtendedLifetime((a, b, nvA, nvB)) {}
+        }
+        if neural == nil { print("  NV12 neural quality: skipped (model unavailable)") }
+        return ok
+    }
+
+    private static func testPipelinedFlow(_ device: MTLDevice, _ cache: CVMetalTextureCache,
+                                          _ flow: FlowEstimator, _ neural: NeuralFlow) throws -> Bool {
+        let frames = try [(0.0, 0.0), (24.0, -12.0), (96.0, 48.0)].enumerated().map { index, shift in
+            try makeFrame(device, cache, objDX: shift.0, objDY: shift.1, index: UInt64(index))
+        }
+        let workers = 4
+        let pairsPerWorker = 6
+        let detectors = try (0..<workers).map { _ in
+            try ChangeDetector(device: device, pool: flow.pool, queue: flow.queue)
+        }
+        let textures = frames.map(\.texture)
+        let reference = try textures.indices.map { i -> [[UInt16]] in
+            let a = textures[(i + textures.count - 1) % textures.count], b = textures[i]
+            let prev = flow.process(frame: a, prev: nil).0
+            let mask = detectors[0].compare(a, b).mask
+            let result = flow.process(frame: b, prev: prev, changeMask: mask).0
+            guard let fields = result.flowFromPrev,
+                  let forward = readFlow(fields.a, on: flow.queue.makeCommandBuffer()!),
+                  let backward = readFlow(fields.b, on: flow.queue.makeCommandBuffer()!) else {
+                throw FGError("pipelined flow test could not read synchronous reference")
+            }
+            return [forward, backward]
+        }
+
+        let lock = NSLock()
+        var failures: [Int] = []
+        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            func matchesReference() -> Bool {
+                var previous: FrameAux?
+                for step in 0...pairsPerWorker {
+                    let i = (worker + step) % textures.count
+                    let a = textures[(i + textures.count - 1) % textures.count], b = textures[i]
+                    let mask = previous == nil ? nil : detectors[worker].compare(a, b).mask
+                    var completed = false
+                    let (aux, pending) = flow.processPipelined(frame: b, prev: previous, changeMask: mask,
+                                                               neural: neural, onFlowComplete: { _ in completed = true })
+                    // The completion handler must keep these inputs alive while other workers reuse the pool.
+                    previous?.releaseAnalysisInputs()
+                    pending?.wait()
+                    guard completed, aux.small != nil else { return false }
+                    if step == 0 {
+                        guard pending == nil, aux.flowFromPrev == nil else { return false }
+                    } else {
+                        guard pending != nil, let fields = aux.flowFromPrev, aux.changeMask != nil,
+                              readFlow(fields.a, on: flow.queue.makeCommandBuffer()!) == reference[i][0],
+                              readFlow(fields.b, on: flow.queue.makeCommandBuffer()!) == reference[i][1]
+                        else { return false }
+                    }
+                    previous = aux
+                }
+                return true
+            }
+            if !matchesReference() { lock.withLock { failures.append(worker) } }
+        }
+        // Keep the source CVPixelBuffers and texture wrappers alive across all GPU reads.
+        withExtendedLifetime(frames) {}
+        if failures.isEmpty {
+            print("\npipelined flow: \(workers * pairsPerWorker) frame pairs match synchronous flow bit for bit across \(workers) concurrent workers")
+        } else {
+            print("\npipelined flow: failed in workers \(failures.sorted())")
+        }
+        return failures.isEmpty
     }
 
     // MARK: Neural engine
@@ -162,14 +649,10 @@ enum SelfTest {
     /// classic by more than `slack` dB anywhere (the scenes are classic's home ground: exact
     /// colours, rigid motion, text), and static content must stay (near) lossless.
     static func testNeural(_ device: MTLDevice, _ cache: CVMetalTextureCache, _ flow: FlowEstimator,
-                           _ renderer: Renderer) throws -> Bool {
-        let neural: NeuralFlow
-        do { neural = try NeuralFlow(device: device) } catch {
-            print("\nneural engine: skipped (\(error))")
-            return true
-        }
+                           _ renderer: Renderer, neural: NeuralFlow) throws -> Bool {
         print("\nneural engine vs classic (PSNR dB; model \(neural.modelURL.lastPathComponent))")
-        print("  scene                                         t     neural   classic  crossfade")
+        print("  scene                                         t     neural   classic  crossfade  neural without subpixel")
+        let detector = try ChangeDetector(device: device, pool: flow.pool, queue: flow.queue)
         typealias ROI = (x0: Int, y0: Int, x1: Int, y1: Int)
         struct Scene { let name: String; let content: ContentType; let a: [UInt8]; let b: [UInt8]
                        let want: (Double) -> [UInt8]; let roi: ROI; let slack: Double }
@@ -200,6 +683,15 @@ enum SelfTest {
             let b = try makeFrame(device, cache, pixels: sc.b, index: 2, prevAux: a.aux, flow: flow)
             try attachNeural(neural, a, b)
             guard let field = b.aux?.flowFromPrev else { print("  no flow"); return false }
+            let mask = detector.compare(a.texture, b.texture).mask
+            let (unrefinedAux, pending) = flow.processPipelined(frame: b.texture, prev: a.aux, changeMask: mask,
+                                                               neural: neural, subpixel: false) { _ in }
+            pending?.wait()
+            guard let unrefinedField = unrefinedAux.flowFromPrev else { print("  no flow without subpixel"); return false }
+            // Use the same inference to isolate the effect of the classic flow on the neural warp.
+            unrefinedAux.neural = b.aux?.neural
+            let unrefinedB = CapturedFrame(index: b.index, texture: b.texture, displayTime: b.displayTime,
+                                           arrivalTime: b.arrivalTime, aux: unrefinedAux)
             if ProcessInfo.processInfo.environment["FG_NEURAL_DEBUG"] != nil, let nf = b.aux?.neural {
                 let w = nf.flow.width, h = nf.flow.height
                 var raw = [Float16](repeating: 0, count: w * h * 4)
@@ -213,11 +705,16 @@ enum SelfTest {
                 let want = sc.want(t)
                 renderer.engine = .neural
                 let gn = readback(device, renderer, .interpolate(a, b, flow: field, t: Float(t)))
+                let unrefined = withExtendedLifetime(b) {
+                    readback(device, renderer, .interpolate(a, unrefinedB, flow: unrefinedField, t: Float(t)))
+                }
                 renderer.engine = .classic
                 let gc = readback(device, renderer, .interpolate(a, b, flow: field, t: Float(t)))
                 let pn = psnr(gn, want, sc.roi), pc = psnr(gc, want, sc.roi)
                 let pf = psnr(crossfade(a: sc.a, b: sc.b, t: t), want, sc.roi)
-                print(String(format: "  %-44@ %.2f  %7.2f  %7.2f  %7.2f", sc.name as NSString, t, pn, pc, pf))
+                let unrefinedPSNR = psnr(unrefined, want, sc.roi)
+                print(String(format: "  %-44@ %.2f  %7.2f  %7.2f  %7.2f  %7.4f (%+.4f)",
+                             sc.name as NSString, t, pn, pc, pf, unrefinedPSNR, unrefinedPSNR - pn))
                 if let dir = ProcessInfo.processInfo.environment["FG_SELFTEST_DUMP"], t == 0.5 {
                     let tag = "neural_\(sc.name.prefix(10).replacingOccurrences(of: " ", with: "_"))"
                     let full = (x0: 0, y0: 0, x1: width, y1: height)
@@ -240,6 +737,7 @@ enum SelfTest {
                 }
                 let pass = sc.name == "static" ? pn >= 45 : pn >= pc - sc.slack
                 if !pass { print("    ✗ neural below classic"); ok = false }
+                if unrefinedPSNR < pn - 0.10 { print("    ✗ neural without subpixel lost more than 0.10 dB"); ok = false }
             }
         }
 
@@ -862,20 +1360,24 @@ enum SelfTest {
         return out
     }
 
-    /// Median motion vector (full-res px) over the object's interior.
-    static func sampleFlow(_ device: MTLDevice, _ fields: (a: MTLTexture, b: MTLTexture), renderer: Renderer) -> (x: Double, y: Double) {
-        let field = fields.a
-        // Copy the private flow texture to a shared one for readback.
+    /// Read the bits of a private rgba16Float flow texture through a shared copy.
+    private static func readFlow(_ field: MTLTexture, on cmd: MTLCommandBuffer) -> [UInt16]? {
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: field.width, height: field.height, mipmapped: false)
         d.storageMode = .shared
-        let shared = device.makeTexture(descriptor: d)!
-        let cmd = renderer.makeCommandBuffer()!
+        let shared = field.device.makeTexture(descriptor: d)!
         let blit = cmd.makeBlitCommandEncoder()!
         blit.copy(from: field, to: shared)
         blit.endEncoding()
         cmd.commit(); cmd.waitUntilCompleted()
-        var raw = [Float16](repeating: 0, count: field.width * field.height * 4)
+        guard cmd.status == .completed else { return nil }
+        var raw = [UInt16](repeating: 0, count: field.width * field.height * 4)
         shared.getBytes(&raw, bytesPerRow: field.width * 8, from: MTLRegionMake2D(0, 0, field.width, field.height), mipmapLevel: 0)
+        return raw
+    }
+
+    /// Median motion vector (full-res px) over the object's interior.
+    static func sampleFlow(_ field: MTLTexture, renderer: Renderer) -> (x: Double, y: Double) {
+        let raw = readFlow(field, on: renderer.makeCommandBuffer()!)!
         let sx = Double(width) / Double(field.width), sy = Double(height) / Double(field.height)
         // Interior of the object's position in A (field a lives on A's grid), inset to avoid edges.
         var xs: [Double] = [], ys: [Double] = []
@@ -883,7 +1385,8 @@ enum SelfTest {
         let y0 = Int(Double(objOrigin.y + 100) / sy), y1 = Int(Double(objOrigin.y + objSize.h - 100) / sy)
         for y in y0..<y1 { for x in x0..<x1 {
             let i = (y * field.width + x) * 4
-            xs.append(Double(raw[i]) * sx); ys.append(Double(raw[i + 1]) * sy)
+            xs.append(Double(Float16(bitPattern: raw[i])) * sx)
+            ys.append(Double(Float16(bitPattern: raw[i + 1])) * sy)
         } }
         xs.sort(); ys.sort()
         return (xs[xs.count / 2], ys[ys.count / 2])

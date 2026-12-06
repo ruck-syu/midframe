@@ -8,8 +8,10 @@ final class Stats {
     struct Snapshot {
         var deliveredFPS: Double = 0    // raw frames delivered by ScreenCaptureKit (incl. repeats)
         var sourceFPS: Double = 0       // frames whose content actually changed
-        var presentFPS: Double = 0      // frames we drew (one per vsync)
-        var generatedFPS: Double = 0    // presents that were synthesized in-between frames
+        var presentFPS: Double = 0      // presentation ticks, including repeated frames
+        var generatedFPS: Double = 0    // presentation ticks showing synthesized frames
+        var outputFPS: Double = 0       // distinct frames drawn
+        var drawnGeneratedFPS: Double = 0 // distinct synthesized frames drawn
         var heldFPS: Double = 0         // presents that had to repeat a frame (source starved)
         var captureLatencyMs: Double = 0 // window-server display → our process
         var glassLatencyMs: Double = 0   // content time → the vsync that shows it
@@ -29,6 +31,8 @@ final class Stats {
     private var captures = 0
     private var presents = 0
     private var generated = 0
+    private var drawn = 0
+    private var drawnGenerated = 0
     private var held = 0
     private var flows = 0
     private var latencySamples = 0
@@ -93,13 +97,16 @@ final class Stats {
     }
 
     /// `glassLatency` is nil when the content is static (nothing new to be late for).
-    func recordPresent(_ kind: PresentKind, glassLatency: Double?) {
+    func recordPresent(_ kind: PresentKind, drew: Bool = true, glassLatency: Double?) {
         lock.lock(); defer { lock.unlock() }
         presents += 1
+        if drew { drawn += 1 }
         if let glassLatency { glassLatencySum += glassLatency; latencySamples += 1 }
         switch kind {
         case .source: break
-        case .generated: generated += 1
+        case .generated:
+            generated += 1
+            if drew { drawnGenerated += 1 }
         case .held: held += 1
         }
     }
@@ -114,6 +121,8 @@ final class Stats {
         s.sourceFPS = Double(captures) / dt
         s.presentFPS = Double(presents) / dt
         s.generatedFPS = Double(generated) / dt
+        s.outputFPS = Double(drawn) / dt
+        s.drawnGeneratedFPS = Double(drawnGenerated) / dt
         s.heldFPS = Double(held) / dt
         s.captureLatencyMs = captures > 0 ? captureLatencySum / Double(captures) * 1000 : last.captureLatencyMs
         s.glassLatencyMs = latencySamples > 0 ? glassLatencySum / Double(latencySamples) * 1000 : last.glassLatencyMs
@@ -130,6 +139,7 @@ final class Stats {
         neurals = 0; neuralSum = 0; neuralFailures = 0; neuralSkips = 0
         windowStart = now
         deliveries = 0; captures = 0; presents = 0; generated = 0; held = 0; flows = 0; latencySamples = 0
+        drawn = 0; drawnGenerated = 0
         captureLatencySum = 0; glassLatencySum = 0; flowSum = 0
         last = s
         return s

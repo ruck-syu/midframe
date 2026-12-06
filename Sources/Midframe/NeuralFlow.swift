@@ -28,6 +28,13 @@ final class NeuralFlow {
     private let textureCache: CVMetalTextureCache
     private let bufferPool: CVPixelBufferPool
     private let tInput: MLMultiArray
+    private let outputShape: [NSNumber]
+    private let outputBacking: (array: MLMultiArray, strides: [NSNumber])?
+    private var predictionOptions: MLPredictionOptions?
+    // Serialize use of the Core ML backing and CPU staging independently of texture recycling.
+    private let inferenceLock = NSLock()
+    private let flowStaging: UnsafeMutablePointer<SIMD4<Float16>>
+    private var maskStaging: UnsafeMutablePointer<Float16>?
     private let lock = NSLock()
     private var freeOutputs: [(flow: MTLTexture, mask: MTLTexture)] = []
 
@@ -37,8 +44,8 @@ final class NeuralFlow {
     constexpr sampler lin(coord::normalized, filter::linear, address::clamp_to_edge);
 
     // Area-style downscale: 4x4 bilinear taps spread over each output pixel's footprint.
-    kernel void fg_shrink(texture2d<float> src [[texture(0)]],
-                          texture2d<float, access::write> dst [[texture(1)]],
+    kernel void fg_shrink(texture2d<half> src [[texture(0)]],
+                          texture2d<half, access::write> dst [[texture(1)]],
                           uint2 gid [[thread_position_in_grid]]) {
         if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
         float2 dsz = float2(dst.get_width(), dst.get_height());
@@ -46,8 +53,8 @@ final class NeuralFlow {
         float3 acc = 0.0;
         for (int y = 0; y < 4; y++)
             for (int x = 0; x < 4; x++)
-                acc += src.sample(lin, (float2(gid) + (float2(x, y) + 0.5) / 4.0) * cell).rgb;
-        dst.write(float4(acc / 16.0, 1.0), gid);
+                acc += float3(src.sample(lin, (float2(gid) + (float2(x, y) + 0.5) / 4.0) * cell).rgb);
+        dst.write(half4(half3(acc / 16.0), 1.0h), gid);
     }
     """
 
@@ -142,64 +149,132 @@ final class NeuralFlow {
         bufferPool = pool
         tInput = try MLMultiArray(shape: [1, 1, 1, 1], dataType: .float32)
         tInput[0] = 0.5
+        let w = img.pixelsWide / 4, h = img.pixelsHigh / 4
+        let pixels = w * h
+        let shape: [NSNumber] = [1, 5, NSNumber(value: h), NSNumber(value: w)]
+        outputShape = shape
+        if let feature = model.modelDescription.outputDescriptionsByName["flow_mask"],
+           feature.multiArrayConstraint?.dataType == .float16,
+           let backing = try? MLMultiArray(shape: shape, dataType: .float16),
+           feature.isAllowedValue(MLFeatureValue(multiArray: backing)) {
+            let options = MLPredictionOptions()
+            options.outputBackings = ["flow_mask": backing]
+            predictionOptions = options
+            outputBacking = (backing, backing.strides)
+        } else {
+            outputBacking = nil
+        }
+        flowStaging = .allocate(capacity: pixels)
     }
 
-    /// Downscales a frame to the model's input (blocks until the GPU is done, ~0.1 ms).
-    func shrink(_ frame: MTLTexture) -> CVPixelBuffer? {
+    deinit {
+        flowStaging.deallocate()
+        maskStaging?.deallocate()
+    }
+
+    /// Encodes the model input downscale. Keep the returned retention object until GPU completion.
+    func encodeShrink(from src: MTLTexture, on encoder: MTLComputeCommandEncoder)
+        -> (buffer: CVPixelBuffer, retention: AnyObject)? {
         var pb: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, bufferPool, &pb) == kCVReturnSuccess, let pb else { return nil }
         var cvTex: CVMetalTexture?
         guard CVMetalTextureCacheCreateTextureFromImage(nil, textureCache, pb, nil, .bgra8Unorm,
                                                         inputWidth, inputHeight, 0, &cvTex) == kCVReturnSuccess,
-              let cvTex, let dst = CVMetalTextureGetTexture(cvTex),
-              let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else { return nil }
-        enc.setComputePipelineState(shrinkPipe)
-        enc.setTexture(frame, index: 0)
-        enc.setTexture(dst, index: 1)
+              let cvTex, let dst = CVMetalTextureGetTexture(cvTex) else { return nil }
+        encoder.setComputePipelineState(shrinkPipe)
+        encoder.setTexture(src, index: 0)
+        encoder.setTexture(dst, index: 1)
         let w = shrinkPipe.threadExecutionWidth
-        enc.dispatchThreads(MTLSize(width: inputWidth, height: inputHeight, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: w, height: max(1, min(8, shrinkPipe.maxTotalThreadsPerThreadgroup / w)), depth: 1))
+        encoder.dispatchThreads(MTLSize(width: inputWidth, height: inputHeight, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: w, height: max(1, min(8, shrinkPipe.maxTotalThreadsPerThreadgroup / w)), depth: 1))
+        return (pb, cvTex)
+    }
+
+    /// Downscales a frame to the model's input and waits for the GPU.
+    func shrink(_ frame: MTLTexture) -> CVPixelBuffer? {
+        guard let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else { return nil }
+        let shrink = encodeShrink(from: frame, on: enc)
         enc.endEncoding()
+        guard let shrink else { return nil }
         cmd.commit()
-        cmd.waitUntilCompleted()
-        _ = cvTex
-        return pb
+        withExtendedLifetime(shrink.retention) { cmd.waitUntilCompleted() }
+        return cmd.status == .completed ? shrink.buffer : nil
     }
 
     /// Runs the model on two shrunk frames (prev, next). Returns the flow (rgba16Float) and blend
     /// mask (r16Float) textures at 1/4 input resolution; give them back with `recycle`.
     func infer(_ a: CVPixelBuffer, _ b: CVPixelBuffer) throws -> (flow: MTLTexture, mask: MTLTexture) {
+        inferenceLock.lock()
+        defer { inferenceLock.unlock() }
         let input = try MLDictionaryFeatureProvider(dictionary: [
             "img0": MLFeatureValue(pixelBuffer: a),
             "img1": MLFeatureValue(pixelBuffer: b),
             "t": MLFeatureValue(multiArray: tInput),
         ])
-        let out = try model.prediction(from: input)
+        let out: MLFeatureProvider
+        if let predictionOptions {
+            do {
+                out = try model.prediction(from: input, options: predictionOptions)
+            } catch {
+                self.predictionOptions = nil
+                out = try model.prediction(from: input)
+            }
+        } else {
+            out = try model.prediction(from: input)
+        }
         guard let arr = out.featureValue(for: "flow_mask")?.multiArrayValue else { throw FGError("model gave no output") }
         let (w, h) = (outputWidth, outputHeight)
-        guard arr.shape.map(\.intValue) == [1, 5, h, w] else { throw FGError("unexpected model output shape \(arr.shape)") }
+        let dataType = arr.dataType
+        guard dataType == .float16 || dataType == .float32 else { throw FGError("unexpected model output type") }
+        let strides: [NSNumber]
+        if let outputBacking, arr === outputBacking.array {
+            strides = outputBacking.strides
+        } else {
+            guard arr.shape == outputShape else { throw FGError("unexpected model output shape \(arr.shape)") }
+            strides = arr.strides
+        }
+        let cs = strides[1].intValue, ys = strides[2].intValue, xs = strides[3].intValue
         let tex = makeOutputs()
-        let cs = arr.strides[1].intValue, ys = arr.strides[2].intValue, xs = arr.strides[3].intValue
-        var flow = [Float16](repeating: 0, count: w * h * 4)
-        var mask = [Float16](repeating: 0, count: w * h)
-        func fill<T>(_ p: UnsafeBufferPointer<T>, _ conv: (T) -> Float16) {
+        let region = MTLRegionMake2D(0, 0, w, h)
+        let flow = flowStaging
+
+        func uploadStrided<T>(_ p: UnsafePointer<T>, convert: (T) -> Float16) {
+            let mask: UnsafeMutablePointer<Float16>
+            if let maskStaging {
+                mask = maskStaging
+            } else {
+                mask = .allocate(capacity: w * h)
+                maskStaging = mask
+            }
+            let c1 = p + cs, c2 = c1 + cs, c3 = c2 + cs, c4 = c3 + cs
             for y in 0..<h {
+                let row = y * ys, dst = y * w
                 for x in 0..<w {
-                    let o = y * ys + x * xs, i = y * w + x
-                    flow[i * 4] = conv(p[o]); flow[i * 4 + 1] = conv(p[o + cs])
-                    flow[i * 4 + 2] = conv(p[o + 2 * cs]); flow[i * 4 + 3] = conv(p[o + 3 * cs])
-                    mask[i] = conv(p[o + 4 * cs])
+                    let i = row + x * xs
+                    flow[dst + x] = SIMD4(convert(p[i]), convert(c1[i]), convert(c2[i]), convert(c3[i]))
+                    mask[dst + x] = convert(c4[i])
+                }
+            }
+            tex.mask.replace(region: region, mipmapLevel: 0, withBytes: mask, bytesPerRow: w * 2)
+        }
+
+        arr.withUnsafeBytes { bytes in
+            if dataType == .float32 {
+                uploadStrided(bytes.bindMemory(to: Float.self).baseAddress!, convert: Float16.init)
+            } else {
+                let p = bytes.bindMemory(to: Float16.self).baseAddress!
+                if xs == 1, ys == w {
+                    let c1 = p + cs, c2 = c1 + cs, c3 = c2 + cs
+                    for i in 0..<(w * h) {
+                        flow[i] = SIMD4(p[i], c1[i], c2[i], c3[i])
+                    }
+                    tex.mask.replace(region: region, mipmapLevel: 0, withBytes: c3 + cs, bytesPerRow: w * 2)
+                } else {
+                    uploadStrided(p, convert: { $0 })
                 }
             }
         }
-        switch arr.dataType {
-        case .float16: arr.withUnsafeBytes { fill($0.bindMemory(to: Float16.self)) { $0 } }
-        case .float32: arr.withUnsafeBytes { fill($0.bindMemory(to: Float.self)) { Float16($0) } }
-        default: throw FGError("unexpected model output type")
-        }
-        let region = MTLRegionMake2D(0, 0, w, h)
-        flow.withUnsafeBytes { tex.flow.replace(region: region, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w * 8) }
-        mask.withUnsafeBytes { tex.mask.replace(region: region, mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w * 2) }
+        tex.flow.replace(region: region, mipmapLevel: 0, withBytes: flow, bytesPerRow: w * 8)
         return tex
     }
 

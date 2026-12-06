@@ -14,14 +14,39 @@ final class GlobalMotion {
     static let maxTiles = 5
     static let maxVectors = 4
 
+    private typealias Peak = (v: SIMD2<Float>, strength: Float)
+    private enum SpectrumState { case missing, flat, ready }
+
+    private static let stationary = [SIMD2<Float>.zero]
     private let n = GlobalMotion.tileSize
     private let log2n: vDSP_Length
     private let setup: FFTSetup
     private let window: [Float]
+    private let lock = NSLock()
+    private let spatial: UnsafeMutablePointer<Float>
+    private let magnitudes: UnsafeMutablePointer<Float>
+    private let crossPower: DSPSplitComplex
+    private let fftScratch: DSPSplitComplex
+    private var incoming: DSPSplitComplex
+    private var cached: [DSPSplitComplex]
+    private var states = [SpectrumState](repeating: .missing, count: maxTiles)
+    private var cachedID: UInt64?
+    private var peaks = [Peak](repeating: (.zero, 0), count: maxTiles)
+
+    private static func makeSpectrum(count: Int) -> DSPSplitComplex {
+        DSPSplitComplex(realp: .allocate(capacity: count), imagp: .allocate(capacity: count))
+    }
 
     init() {
         log2n = vDSP_Length(log2(Double(GlobalMotion.tileSize)))
         setup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))!
+        let packedCount = n * n / 2
+        spatial = .allocate(capacity: n * n)
+        magnitudes = .allocate(capacity: packedCount)
+        crossPower = Self.makeSpectrum(count: packedCount)
+        fftScratch = Self.makeSpectrum(count: n)
+        incoming = Self.makeSpectrum(count: packedCount)
+        cached = (0..<Self.maxTiles).map { _ in Self.makeSpectrum(count: packedCount) }
         // Separable Hann window, to suppress the tile-edge discontinuity in the FFT.
         var w1 = [Float](repeating: 0, count: n)
         vDSP_hann_window(&w1, vDSP_Length(n), Int32(vDSP_HANN_NORM))
@@ -30,7 +55,15 @@ final class GlobalMotion {
         window = w
     }
 
-    deinit { vDSP_destroy_fftsetup(setup) }
+    deinit {
+        vDSP_destroy_fftsetup(setup)
+        spatial.deallocate()
+        magnitudes.deallocate()
+        for spectrum in cached + [incoming, crossPower, fftScratch] {
+            spectrum.realp.deallocate()
+            spectrum.imagp.deallocate()
+        }
+    }
 
     /// Tile origins (half-res px) for a frame of the given full-res size.
     static func tileOrigins(width: Int, height: Int) -> [SIMD2<Int32>] {
@@ -46,47 +79,123 @@ final class GlobalMotion {
     }
 
     /// Motion A→B (full-res px) for each tile whose correlation peak is confident, deduplicated.
-    func estimate(tilesA: UnsafePointer<Float>, tilesB: UnsafePointer<Float>, count: Int) -> [SIMD2<Float>] {
-        var found: [(v: SIMD2<Float>, strength: Float)] = []
+    func estimate(tilesA: UnsafePointer<Float>, tilesB: UnsafePointer<Float>, count: Int,
+                  tileSetIDA: UInt64? = nil, tileSetIDB: UInt64? = nil) -> [SIMD2<Float>] {
+        precondition(count >= 0 && count <= Self.maxTiles)
+        lock.lock(); defer { lock.unlock() }
+        let reuse = tileSetIDA != nil && tileSetIDA == cachedID
+        var found = 0
         for k in 0..<count {
-            guard let r = correlate(tilesA + k * n * n, tilesB + k * n * n) else { continue }
-            if let i = found.firstIndex(where: { simd_length($0.v - r.v) < 1.0 }) {
-                if r.strength > found[i].strength { found[i] = r }
+            guard let r = estimateTile(tilesA + k * n * n, tilesB + k * n * n, index: k, reuse: reuse) else { continue }
+            if let i = (0..<found).first(where: { simd_length(peaks[$0].v - r.v) < 1.0 }) {
+                if r.strength > peaks[i].strength { peaks[i] = r }
             } else {
-                found.append(r)
+                peaks[found] = r
+                found += 1
             }
         }
-        return found.sorted { $0.strength > $1.strength }.prefix(Self.maxVectors).map(\.v)
+        for k in count..<Self.maxTiles { states[k] = .missing }
+        cachedID = tileSetIDB
+        if found == 0 { return [] }
+        if found == 1 && peaks[0].v == .zero { return Self.stationary }
+
+        // Stable insertion sort over at most five peaks, without allocating a sorting buffer.
+        for i in 1..<found {
+            let peak = peaks[i]
+            var j = i
+            while j > 0 && peak.strength > peaks[j - 1].strength {
+                peaks[j] = peaks[j - 1]
+                j -= 1
+            }
+            peaks[j] = peak
+        }
+        return (0..<min(found, Self.maxVectors)).map { peaks[$0].v }
     }
 
-    private func correlate(_ a: UnsafePointer<Float>, _ b: UnsafePointer<Float>) -> (v: SIMD2<Float>, strength: Float)? {
-        let count = n * n
-        guard var ar = prepare(a), var br = prepare(b) else { return nil }   // flat tile
-        var ai = [Float](repeating: 0, count: count), bi = [Float](repeating: 0, count: count)
-        ar.withUnsafeMutableBufferPointer { arp in ai.withUnsafeMutableBufferPointer { aip in
-        br.withUnsafeMutableBufferPointer { brp in bi.withUnsafeMutableBufferPointer { bip in
-            var sa = DSPSplitComplex(realp: arp.baseAddress!, imagp: aip.baseAddress!)
-            var sb = DSPSplitComplex(realp: brp.baseAddress!, imagp: bip.baseAddress!)
-            vDSP_fft2d_zip(setup, &sa, 1, 0, log2n, log2n, FFTDirection(kFFTDirection_Forward))
-            vDSP_fft2d_zip(setup, &sb, 1, 0, log2n, log2n, FFTDirection(kFFTDirection_Forward))
-            // Normalised cross-power spectrum  FB · conj(FA) / |…|  → its inverse peaks at the motion.
-            for i in 0..<count {
-                let re = brp[i] * arp[i] + bip[i] * aip[i]
-                let im = bip[i] * arp[i] - brp[i] * aip[i]
-                let mag = max(sqrtf(re * re + im * im), 1e-9)
-                arp[i] = re / mag; aip[i] = im / mag
+    private func estimateTile(_ a: UnsafePointer<Float>, _ b: UnsafePointer<Float>, index: Int, reuse: Bool) -> Peak? {
+        let count = vDSP_Length(n * n)
+        var previous = cached[index]
+        var previousState = reuse ? states[index] : .missing
+        vDSP_vsub(a, 1, b, 1, spatial, 1, count)
+        var maxDiff: Float = 0
+        vDSP_maxmgv(spatial, 1, &maxDiff, count)
+        if maxDiff < 2.0 / 255.0 {
+            // On smooth tiles, pans below ~0.15 px can snap to (0, 0), well below the
+            // 0.5 px dominant-motion threshold.
+            // A cached spectrum can carry forward if B's samples are identical. Otherwise
+            // compute B lazily if this tile moves next time.
+            states[index] = maxDiff == 0 ? previousState : .missing
+            if previousState == .missing {
+                previousState = statistics(a).sd > 0.01 ? .ready : .flat
             }
-            vDSP_fft2d_zip(setup, &sa, 1, 0, log2n, log2n, FFTDirection(kFFTDirection_Inverse))
-        } } } }
+            // A textured static tile used to produce a confident zero-motion peak.
+            return previousState == .ready && (maxDiff == 0 || statistics(b).sd > 0.01) ? (.zero, 1) : nil
+        }
+
+        if previousState == .missing { previousState = forward(a, into: previous) }
+        guard previousState == .ready else {
+            states[index] = .missing
+            return nil
+        }
+        var current = incoming
+        states[index] = forward(b, into: current)
+        guard states[index] == .ready else { return nil }
+        cached[index] = current
+        incoming = previous
+
+        // The regular bins are contiguous except for column zero. Process the full buffer first,
+        // then overwrite that column using its two vertically packed spectra.
+        let stride = n / 2
+        var power = crossPower
+        normalizePower(&previous, &current, into: &power, stride: 1, count: vDSP_Length(n * stride))
+        normalizeColumn(previous.realp, current.realp, into: power.realp, stride: stride)
+        normalizeColumn(previous.imagp, current.imagp, into: power.imagp, stride: stride)
+        transform(power, direction: FFTDirection(kFFTDirection_Inverse))
+
+        return peak(in: power)
+    }
+
+    private func normalizeColumn(_ a: UnsafeMutablePointer<Float>, _ b: UnsafeMutablePointer<Float>,
+                                 into c: UnsafeMutablePointer<Float>, stride: Int) {
+        // Rows zero and one hold independent real DC and vertical Nyquist values.
+        for row in 0..<2 {
+            let i = row * stride
+            let product = a[i] * b[i]
+            c[i] = product / max(abs(product), 4e-9)
+        }
+        // Subsequent row pairs hold the real and imaginary parts of each vertical frequency.
+        var aColumn = DSPSplitComplex(realp: a + 2 * stride, imagp: a + 3 * stride)
+        var bColumn = DSPSplitComplex(realp: b + 2 * stride, imagp: b + 3 * stride)
+        var cColumn = DSPSplitComplex(realp: c + 2 * stride, imagp: c + 3 * stride)
+        normalizePower(&aColumn, &bColumn, into: &cColumn, stride: 2 * stride, count: vDSP_Length(n / 2 - 1))
+    }
+
+    private func normalizePower(_ a: inout DSPSplitComplex, _ b: inout DSPSplitComplex,
+                                into c: inout DSPSplitComplex, stride: Int, count: vDSP_Length) {
+        // B · conj(A). Each real forward transform is scaled by two, so scale the floor by four.
+        vDSP_zvmul(&a, stride, &b, stride, &c, stride, count, -1)
+        vDSP_zvabs(&c, stride, magnitudes, 1, count)
+        var floor: Float = 4e-9
+        vDSP_vthr(magnitudes, 1, &floor, magnitudes, 1, count)
+        vDSP_vdiv(magnitudes, 1, c.realp, stride, c.realp, stride, count)
+        vDSP_vdiv(magnitudes, 1, c.imagp, stride, c.imagp, stride, count)
+    }
+
+    private func peak(in power: DSPSplitComplex) -> Peak? {
+        var packed = power
+        // The inverse packs even/odd spatial samples into real/imag and has the same scale as zip.
+        spatial.withMemoryRebound(to: DSPComplex.self, capacity: n * n / 2) {
+            vDSP_ztoc(&packed, 1, $0, 2, vDSP_Length(n * n / 2))
+        }
 
         // Peak and its sub-pixel position (parabolic fit along each axis, with wrap-around).
         var maxV: Float = 0
         var maxI: vDSP_Length = 0
-        vDSP_maxvi(ar, 1, &maxV, &maxI, vDSP_Length(count))
-        let strength = maxV / Float(count)
+        vDSP_maxvi(spatial, 1, &maxV, &maxI, vDSP_Length(n * n))
+        let strength = maxV / Float(n * n)
         guard strength > 0.06 else { return nil }
         let px = Int(maxI) % n, py = Int(maxI) / n
-        func at(_ x: Int, _ y: Int) -> Float { ar[((y + n) % n) * n + (x + n) % n] }
+        func at(_ x: Int, _ y: Int) -> Float { spatial[((y + n) % n) * n + (x + n) % n] }
         func sub(_ l: Float, _ c: Float, _ r: Float) -> Float {
             let d = l - 2 * c + r
             return abs(d) < 1e-9 ? 0 : max(-0.5, min(0.5, 0.5 * (l - r) / d))
@@ -98,16 +207,29 @@ final class GlobalMotion {
         return (SIMD2(dx * 2, dy * 2), strength)          // half-res → full-res px
     }
 
-    /// Mean-removed, windowed copy; nil if the tile is essentially flat.
-    private func prepare(_ src: UnsafePointer<Float>) -> [Float]? {
-        let count = n * n
+    private func statistics(_ src: UnsafePointer<Float>) -> (mean: Float, sd: Float) {
         var mean: Float = 0, sd: Float = 0
-        vDSP_normalize(src, 1, nil, 1, &mean, &sd, vDSP_Length(count))
-        guard sd > 0.01 else { return nil }
-        var out = [Float](repeating: 0, count: count)
+        vDSP_normalize(src, 1, nil, 1, &mean, &sd, vDSP_Length(n * n))
+        return (mean, sd)
+    }
+
+    private func forward(_ src: UnsafePointer<Float>, into spectrum: DSPSplitComplex) -> SpectrumState {
+        let (mean, sd) = statistics(src)
+        guard sd > 0.01 else { return .flat }
+        let count = vDSP_Length(n * n)
         var negMean = -mean
-        vDSP_vsadd(src, 1, &negMean, &out, 1, vDSP_Length(count))
-        vDSP_vmul(out, 1, window, 1, &out, 1, vDSP_Length(count))
-        return out
+        vDSP_vsadd(src, 1, &negMean, spatial, 1, count)
+        vDSP_vmul(spatial, 1, window, 1, spatial, 1, count)
+        var packed = spectrum
+        spatial.withMemoryRebound(to: DSPComplex.self, capacity: n * n / 2) {
+            vDSP_ctoz($0, 2, &packed, 1, count / 2)
+        }
+        transform(packed, direction: FFTDirection(kFFTDirection_Forward))
+        return .ready
+    }
+
+    private func transform(_ spectrum: DSPSplitComplex, direction: FFTDirection) {
+        var spectrum = spectrum, scratch = fftScratch
+        vDSP_fft2d_zript(setup, &spectrum, 1, 0, &scratch, log2n, log2n, direction)
     }
 }

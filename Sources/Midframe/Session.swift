@@ -13,23 +13,39 @@ final class Session: NSObject {
     private let stats = Stats()
     private let renderer: Renderer
     private var capture: Capture?
+    private var displayFilter: SCContentFilter?
     private let window: OverlayWindow
-    private let content: OverlayContentView
+    private let hudWindow: HUDWindow
     private var maxFPS: Int
+    private var effectiveCaptureFPS: Int
+    private var steadyCaptureWindows = 0
 
     private var pointPixelScale: CGFloat = 2
     private var displayLink: CADisplayLink?
+    private var displayLinkIdle = false
+    private var emptyStoreSince: CFTimeInterval?
+    private var pipelinePaused = false
+    private var awaitingFreshFrame = false
+    private var suppressInterpolationUntil: CFTimeInterval = 0
+    private var displaySpaceSettling = false
+    private var displaySpaceRefresh: Task<Void, Never>?
     private var trackTimer: Timer?
     /// When the target window was last seen missing from the window list (nil = present).
     private var missingSince: CFTimeInterval?
     /// Pending stream rebuild after a fullscreen / Space / size change of the target window.
     private var refreshWork: DispatchWorkItem?
+    private var refreshIsResumeFallback = false
     private var refreshing = false
     /// The target window is sliding without a mouse drag (Space switch animation); the overlay
     /// hides until it has stopped moving.
     private var lastAnimatedMove: CFTimeInterval?
+    private var lastObservedSlideOrigin: NSPoint?
     private var hudTimer: Timer?
     private var hudVisible: Bool
+    private var hudStyle: HUDStyle
+    private var hudCorner: HUDCorner
+    private var latestHUD: (snapshot: Stats.Snapshot, summary: String, details: String)?
+    private var hasSeenFrame = false
     private var debugFlow: Bool
     private var phase: Double = 0
     private var pacerGeneration: UInt64 = 0
@@ -50,6 +66,8 @@ final class Session: NSObject {
         self.target = target
         self.options = options
         hudVisible = options.showHUD
+        hudStyle = options.hudStyle
+        hudCorner = options.hudCorner
         debugFlow = options.debugFlow
         pacer = Pacer(multiplier: options.multiplier, steady: options.content.steadyPacing)
         engine = options.multiplier == 1 ? .classic : options.engine
@@ -73,29 +91,29 @@ final class Session: NSObject {
             level = .screenSaver
             maxFPS = screen.maximumFramesPerSecond
         }
+        effectiveCaptureFPS = maxFPS
 
         let allSpaces: Bool
         if case .display = target { allSpaces = true } else { allSpaces = false }
-        window = OverlayWindow(frame: frame, level: level, allSpaces: allSpaces)
-        content = OverlayContentView(frame: NSRect(origin: .zero, size: frame.size))
-        content.hud.isHidden = !options.showHUD
-        window.contentView = content
-        content.metalView.metalLayer.device = device
-        // Two drawables can block nextDrawable on the display-link thread under game load.
-        content.metalView.metalLayer.maximumDrawableCount = 3
+        let overlay = OverlayWindow(frame: frame, level: level, allSpaces: allSpaces)
+        window = overlay
+        hudWindow = HUDWindow(overlay: overlay, corner: options.hudCorner)
+        overlay.metalView.metalLayer.device = device
 
         super.init()
     }
 
     func start() async throws {
+        guard !ended else { return }
+        defer { if self.capture == nil { hideOverlay() } }
         // Display mode: the overlay must exist on screen before it can be excluded from the capture.
         // Window mode: only show it once the target is on the current desktop (it may be on another
         // Space, e.g. a fullscreen game); window tracking brings it in when it appears.
         switch target {
         case .display:
-            window.orderFrontRegardless()
+            showOverlay()
         case .window(let w):
-            if Targeting.liveBounds(of: w.windowID)?.onScreen == true { window.orderFrontRegardless() }
+            if Targeting.liveBounds(of: w.windowID)?.onScreen == true { showOverlay() }
         }
 
         let filter: SCContentFilter
@@ -108,13 +126,40 @@ final class Session: NSObject {
             (filter, crop) = Self.windowFilter(w, content: try await Targeting.content(onScreenOnly: false))
             frame = Targeting.cocoaRect(fromCG: w.frame)
         case .display(let d, let screen):
-            // Exclude only the overlay window (not our whole app), so Midframe's own settings
-            // window still shows up through the overlay.
-            let content = try await Targeting.content(onScreenOnly: false)
-            let overlay = content.windows.filter { $0.windowID == CGWindowID(window.windowNumber) }
-            filter = SCContentFilter(display: d, excludingWindows: overlay)
+            // Register a hidden HUD with the window server so it can be excluded before it is shown.
+            var excludedWindows: [SCWindow] = []
+            do {
+                let registerHUD = !hudVisible
+                if registerHUD {
+                    hudWindow.alphaValue = 0
+                    hudWindow.orderFrontRegardless()
+                }
+                defer {
+                    if registerHUD {
+                        hudWindow.orderOut(nil)
+                        hudWindow.alphaValue = 1
+                        updateHUDVisibility()
+                    }
+                }
+                let content = try await Targeting.content(onScreenOnly: false)
+                guard !ended else { return }
+                let captureWindows: [(window: NSWindow, name: String)] = [(window, "overlay"), (hudWindow, "HUD")]
+                for (captureWindow, name) in captureWindows {
+                    if let id = CGWindowID(exactly: captureWindow.windowNumber), id > 0,
+                       let match = content.windows.first(where: { $0.windowID == id }) {
+                        excludedWindows.append(match)
+                    } else if captureWindow.sharingType == .none {
+                        fputs("warning: the non-shareable \(name) was omitted from the display capture window list\n", stderr)
+                    } else {
+                        throw FGError("could not exclude the \(name) from display capture")
+                    }
+                }
+            }
+            filter = SCContentFilter(display: d, excludingWindows: excludedWindows)
+            self.displayFilter = filter
             frame = screen.frame
         }
+        guard !ended else { return }
         // Half resolution: capture at e.g. 1x instead of 2x Retina (¼ of the pixels to process);
         // the overlay's layer is scaled up to the window by the compositor.
         pointPixelScale = CGFloat(filter.pointPixelScale) * CGFloat(options.renderScale)
@@ -135,11 +180,16 @@ final class Session: NSObject {
             }
         }
         renderer.engine = engine
-        // Capture at the full refresh rate: rate-limiting delays frames by up to one capture interval,
-        // which adds timing jitter and drops frames from sources near the cap.
-        let capture = try Capture(device: device, filter: filter, pixelSize: pixelSize, maxFPS: maxFPS,
-                                  store: store, stats: stats, flow: flow, neural: neural)
+        // Start at the full refresh rate to measure source cadence before considering a lower cap.
+        let capture = try Capture(device: device, filter: filter, pixelSize: pixelSize, maxFPS: effectiveCaptureFPS,
+                                  store: store, stats: stats, flow: flow, neural: neural,
+                                  useNV12: options.content != .games && flow != nil)
         capture.crop = crop
+        if case .window(let w) = target, Targeting.liveBounds(of: w.windowID)?.onScreen != true {
+            pipelinePaused = true
+            capture.setPaused(true)
+            hideOverlay()
+        }
         capture.onError = { [weak self] error in
             Task { @MainActor in
                 guard let self else { return }
@@ -156,26 +206,20 @@ final class Session: NSObject {
                 }
             }
         }
-        do {
-            try await capture.start()
-        } catch {
-            window.orderOut(nil)
-            throw error
+        try await capture.start()
+        guard !ended else {
+            await capture.stop()
+            hideOverlay()
+            return
         }
         self.capture = capture
 
-        let link = content.metalView.displayLink(target: self, selector: #selector(tick(_:)))
-        let maxHz = Float(window.screen?.maximumFramesPerSecond ?? 60)
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maxHz), maximum: maxHz, preferred: maxHz)
-        link.add(to: .main, forMode: .common)
-        displayLink = link
-
+        installDisplayLink()
         if case .window(let w) = target {
-            let id = w.windowID
-            trackTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.trackWindow(id) }
-            }
+            trackWindow(w.windowID)
+            updateTrackingRate()
         }
+        updateRefreshRate()
         hudTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.updateRefreshRate()
@@ -190,39 +234,134 @@ final class Session: NSObject {
     }
 
     private func spaceChanged() {
-        store.clear()
-        capture?.reset()
-        lastJob = ""
-        if case .window(let w) = target {
+        switch target {
+        case .window(let w):
+            // A Space change on another display can leave both windows in place.
+            if window.isVisible && window.isOnActiveSpace,
+               let live = Targeting.liveBounds(of: w.windowID), live.onScreen,
+               Targeting.cocoaRect(fromCG: live.rect) == window.frame {
+                return
+            }
+            // Pausing clears the capture history and orders both windows out. Tracking resumes
+            // the pipeline on screen, with the windows hidden until a fresh frame is drawn.
+            awaitingFreshFrame = true
+            setPipelinePaused(true)
             scheduleRefresh()
-            // Overlay follows the target window to whichever Space shows it now.
-            if lastAnimatedMove == nil, let live = Targeting.liveBounds(of: w.windowID), live.onScreen {
-                window.orderFrontRegardless()
+            trackWindow(w.windowID)
+        case .display(_, let screen):
+            hideOverlay()
+            awaitingFreshFrame = true
+            displaySpaceSettling = true
+            suppressInterpolationUntil = CACurrentMediaTime() + 0.50
+            resetTimeline()
+            // The view's display link can stop ticking while the overlay is ordered out.
+            installDisplayLink(on: screen)
+            scheduleDisplaySpaceRefresh(after: 0.25)
+        }
+    }
+
+    private func scheduleDisplaySpaceRefresh(after delay: TimeInterval) {
+        let previous = displaySpaceRefresh
+        previous?.cancel()
+        displaySpaceRefresh = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            // A cancelled task may already be restarting the stream. Let it finish first.
+            await previous?.value
+            guard !Task.isCancelled, let self, !self.ended,
+                  let capture = self.capture, let filter = self.displayFilter else { return }
+
+            // Discard frames from the transition. A new stream captures even a static desktop.
+            self.resetTimeline()
+            do {
+                try await capture.restart(filter: filter)
+                guard !Task.isCancelled, !self.ended else { return }
+                self.displaySpaceSettling = false
+                self.displaySpaceRefresh = nil
+            } catch {
+                guard !Task.isCancelled, !self.ended else { return }
+                await self.end("Could not restart display capture: \(error.localizedDescription)")
             }
         }
     }
 
+    private func resetTimeline() {
+        capture?.reset()
+        resetCaptureFPS()
+        resetPresentation()
+    }
+
+    private func resetPresentation() {
+        lastJob = ""
+        lastShownIndex = 0
+        phase = 0
+        emptyStoreSince = nil
+        pacer.reset()
+        setDisplayLinkIdle(false)
+    }
+
+    private func setPipelinePaused(_ paused: Bool) {
+        guard case .window = target, pipelinePaused != paused else { return }
+        pipelinePaused = paused
+        // Capture clears the store and invalidates in-flight frames under the same lock.
+        capture?.setPaused(paused)
+        if paused {
+            hideOverlay()
+            resetCaptureFPS()
+            cancelResumeFallback()
+        } else {
+            awaitingFreshFrame = true
+            resetPresentation()
+            // A view's display link can stop ticking while its window is ordered out.
+            let screen = NSScreen.screens.first { $0.frame.intersects(window.frame) } ?? NSScreen.main
+            installDisplayLink(on: screen)
+            if refreshWork == nil { scheduleRefresh(after: 0.08, resumeFallback: true) }
+        }
+        updatePipelineScheduling()
+    }
+
     /// Rebuild the window stream once the target settles (fullscreen animations take ~0.7 s).
-    private func scheduleRefresh(after delay: TimeInterval = 1.0) {
+    private func scheduleRefresh(after delay: TimeInterval = 1.0, resumeFallback: Bool = false) {
         guard case .window = target, !ended else { return }
         refreshWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated { Task { await self?.refreshCapture() } }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.refreshWork = nil
+                self.refreshIsResumeFallback = false
+                Task { await self.refreshCapture(resumeFallback: resumeFallback) }
+            }
         }
         refreshWork = work
+        refreshIsResumeFallback = resumeFallback
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    private func refreshCapture() async {
+    private func cancelResumeFallback() {
+        guard refreshIsResumeFallback else { return }
+        refreshWork?.cancel()
+        refreshWork = nil
+        refreshIsResumeFallback = false
+    }
+
+    private func showOverlayAfterFreshDraw() {
+        guard awaitingFreshFrame, !displaySpaceSettling, !pipelinePaused, !ended else { return }
+        awaitingFreshFrame = false
+        cancelResumeFallback()
+        showOverlay()
+        installDisplayLink()
+    }
+
+    private func refreshCapture(resumeFallback: Bool) async {
         guard case .window(let old) = target, !ended, !refreshing, let capture else { return }
+        if resumeFallback && (pipelinePaused || !awaitingFreshFrame) { return }
         refreshing = true
         defer { refreshing = false }
         do {
             let content = try await Targeting.content(onScreenOnly: false)
-            guard let w = content.windows.first(where: { $0.windowID == old.windowID }) else { return }
+            guard !ended, let w = content.windows.first(where: { $0.windowID == old.windowID }) else { return }
+            if resumeFallback && (pipelinePaused || !awaitingFreshFrame) { return }
             let (filter, crop) = Self.windowFilter(w, content: content)
-            store.clear()
-            lastJob = ""
+            resetTimeline()
             let frame = Targeting.liveBounds(of: w.windowID).map { Targeting.cocoaRect(fromCG: $0.rect) } ?? window.frame
             capture.resize(to: CGSize(width: frame.width * pointPixelScale, height: frame.height * pointPixelScale))
             capture.crop = crop
@@ -264,12 +403,15 @@ final class Session: NSObject {
         guard !ended else { return }
         ended = true
         displayLink?.invalidate()
+        capture?.onNewFrame = nil
         trackTimer?.invalidate()
         refreshWork?.cancel()
+        displaySpaceRefresh?.cancel()
+        displaySpaceRefresh = nil
         hudTimer?.invalidate()
         if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
+        hideOverlay()
         await capture?.stop()
-        window.orderOut(nil)
         store.clear()
     }
 
@@ -283,26 +425,73 @@ final class Session: NSObject {
 
     func setHUDVisible(_ visible: Bool) {
         hudVisible = visible
-        content.hud.isHidden = !visible
+        if visible { renderHUD() }
+        updateHUDVisibility()
     }
 
-    func setDebugFlow(_ on: Bool) { debugFlow = on; lastJob = "" }
+    func setHUDStyle(_ style: HUDStyle) {
+        hudStyle = style
+        renderHUD()
+    }
+
+    func setHUDCorner(_ corner: HUDCorner) {
+        hudCorner = corner
+        hudWindow.position(relativeTo: window.frame, corner: corner)
+    }
+
+    private func showOverlay() {
+        guard !ended, !pipelinePaused, !awaitingFreshFrame else { return }
+        window.orderFrontRegardless()
+        hudWindow.position(relativeTo: window.frame, corner: hudCorner)
+        updateHUDVisibility()
+    }
+
+    private func hideOverlay() {
+        hudWindow.orderOut(nil)
+        window.orderOut(nil)
+    }
+
+    private func updateHUDVisibility() {
+        if hudVisible && !pipelinePaused && !awaitingFreshFrame && !ended && window.isVisible && window.isOnActiveSpace {
+            if !hudWindow.isVisible || !hudWindow.isOnActiveSpace {
+                if hudWindow.isVisible { hudWindow.orderOut(nil) }
+                hudWindow.orderFrontRegardless()
+            }
+        } else if hudWindow.isVisible {
+            hudWindow.orderOut(nil)
+        }
+    }
+
+    func setDebugFlow(_ on: Bool) {
+        debugFlow = on
+        lastJob = ""
+        setDisplayLinkIdle(false)
+    }
 
     // MARK: Per-vsync
 
     @objc private func tick(_ link: CADisplayLink) {
-        let layer = content.metalView.metalLayer
+        guard !pipelinePaused, !displayLinkIdle, !displaySpaceSettling, !ended else { return }
+        let layer = window.metalView.metalLayer
         let target = link.targetTimestamp
 
-        if options.multiplier == 1 {
+        let awaitingDisplayFrame = awaitingFreshFrame && displayFilter != nil
+        if options.multiplier == 1 || awaitingDisplayFrame || CACurrentMediaTime() < suppressInterpolationUntil {
             // Passthrough: newest frame, no added delay. Nothing new → nothing to draw.
-            guard let f = store.latest() else { return }
+            guard let f = store.latest() else {
+                idleIfStatic(since: nil)
+                return
+            }
+            emptyStoreSince = nil
             let isNew = f.index != lastShownIndex
             if isNew {
                 guard renderer.draw(.single(f), to: layer, targetTime: target, stats: stats) else { return }
                 lastShownIndex = f.index
+                showOverlayAfterFreshDraw()
+            } else {
+                idleIfStatic(since: f)
             }
-            stats.recordPresent(isNew ? .source : .held, glassLatency: isNew ? target - f.displayTime : nil)
+            stats.recordPresent(isNew ? .source : .held, drew: isNew, glassLatency: isNew ? target - f.displayTime : nil)
             return
         }
 
@@ -312,7 +501,11 @@ final class Session: NSObject {
             pacerGeneration = snapshot.generation
         }
         let frames = snapshot.frames
-        guard !frames.isEmpty else { return }
+        guard let newest = frames.last else {
+            idleIfStatic(since: nil)
+            return
+        }
+        emptyStoreSince = nil
         let cadence = store.cadence()
         pacer.updateDelay(interval: options.content.steadyPacing ? cadence.baseInterval : cadence.gameInterval,
                           readyLatency: cadence.readyLatency, now: CACurrentMediaTime(), target: target,
@@ -357,23 +550,89 @@ final class Session: NSObject {
         // the layer still shows that image, so skip the GPU work entirely.
         let debugMode = options.debugView != 0 ? options.debugView : (debugFlow ? 1 : 0)
         let identity = job.identity + "d\(debugMode)"
-        if identity != lastJob {
+        let drew = identity != lastJob
+        if drew {
             guard renderer.draw(job, to: layer, debugMode: debugMode, targetTime: target, stats: stats) else { return }
             lastJob = identity
+            showOverlayAfterFreshDraw()
+        } else {
+            idleIfStatic(since: newest)
         }
-        stats.recordPresent(kind, glassLatency: contentTime.map { target - $0 })
+        stats.recordPresent(kind, drew: drew, glassLatency: contentTime.map { target - $0 })
+    }
+
+    private func idleIfStatic(since frame: CapturedFrame?) {
+        guard !awaitingFreshFrame else { return }
+        let now = CACurrentMediaTime()
+        if frame == nil && emptyStoreSince == nil { emptyStoreSince = now }
+        let lastActivity = frame?.arrivalTime ?? emptyStoreSince ?? now
+        guard now - lastActivity > 1 else { return }
+        setDisplayLinkIdle(true)
+        // A frame may have been published between the tick's snapshot and arming the callback.
+        if store.latest()?.index != frame?.index { setDisplayLinkIdle(false) }
+    }
+
+    private func setDisplayLinkIdle(_ idle: Bool) {
+        guard displayLinkIdle != idle else { return }
+        displayLinkIdle = idle
+        if idle {
+            capture?.onNewFrame = { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.pipelinePaused, !self.ended else { return }
+                    self.setDisplayLinkIdle(false)
+                }
+            }
+        } else {
+            capture?.onNewFrame = nil
+        }
+        updatePipelineScheduling()
+    }
+
+    private func updatePipelineScheduling() {
+        displayLink?.isPaused = pipelinePaused || displayLinkIdle
+        updateTrackingRate()
+    }
+
+    private func installDisplayLink(on screen: NSScreen? = nil) {
+        displayLink?.invalidate()
+        let selector = #selector(tick(_:))
+        let link = screen?.displayLink(target: self, selector: selector)
+            ?? window.metalView.displayLink(target: self, selector: selector)
+        displayLink = link
+        link.isPaused = pipelinePaused || displayLinkIdle
+        updateDisplayLinkRate()
+        link.add(to: .main, forMode: .common)
+    }
+
+    private func updateDisplayLinkRate() {
+        let hz = Float(maxFPS)
+        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, hz), maximum: hz, preferred: hz)
     }
 
     // MARK: Window tracking
 
+    private func updateTrackingRate() {
+        guard case .window(let w) = target, !ended else { return }
+        let id = w.windowID
+        let interval = pipelinePaused && lastObservedSlideOrigin == nil ? 0.25 : 1.0 / 30.0
+        guard trackTimer?.timeInterval != interval else { return }
+        trackTimer?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.trackWindow(id) }
+        }
+        trackTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     private func trackWindow(_ id: CGWindowID) {
+        guard !ended else { return }
+        let now = CACurrentMediaTime()
         // The window server briefly stops listing a window while it animates into or out of
         // fullscreen (e.g. Firefox), so only treat it as closed once it stays gone for a while.
         guard let live = Targeting.liveBounds(of: id) else {
-            let now = CACurrentMediaTime()
+            setPipelinePaused(true)
             if missingSince == nil {
                 missingSince = now
-                if window.isVisible { window.orderOut(nil) }
             } else if now - missingSince! > 3 {
                 Task { await end("\(targetDescription) closed its window") }
             }
@@ -381,52 +640,62 @@ final class Session: NSObject {
         }
         if missingSince != nil {
             missingSince = nil
-            store.clear()
-            capture?.reset()
-            lastJob = ""
             scheduleRefresh()
         }
-        if !live.onScreen {
-            if window.isVisible { window.orderOut(nil) }
+        let newFrame = Targeting.cocoaRect(fromCG: live.rect)
+
+        // Follow the observed origin while the overlay stays at its last settled position.
+        // WindowServer can report the target as on screen while it slides onto a neighboring display.
+        let previousOrigin = lastObservedSlideOrigin ?? window.frame.origin
+        if newFrame.origin != previousOrigin,
+           lastObservedSlideOrigin != nil || (live.onScreen && newFrame.size == window.frame.size && NSEvent.pressedMouseButtons == 0) {
+            lastAnimatedMove = now
+            lastObservedSlideOrigin = newFrame.origin
+            setPipelinePaused(true)
+            updateTrackingRate()
             return
         }
-        let newFrame = Targeting.cocoaRect(fromCG: live.rect)
+        guard live.onScreen, NSScreen.screens.contains(where: { $0.frame.intersects(newFrame) }) else {
+            setPipelinePaused(true)
+            return
+        }
+        if let t = lastAnimatedMove {
+            guard now - t >= 0.25,
+                  newFrame.origin == window.frame.origin || NSScreen.screens.contains(where: {
+                      $0.frame.insetBy(dx: -4, dy: -4).contains(newFrame)
+                  }) else { return }
+            lastAnimatedMove = nil
+            lastObservedSlideOrigin = nil
+        }
 
         // Stay above the target. Wine games raise their window (level 26) only while focused, so the
         // level changes after the session starts (e.g. Start was clicked in Midframe's window).
         let level = NSWindow.Level(rawValue: max(NSWindow.Level.floating.rawValue, live.layer + 1))
-        if window.level != level { window.level = level }
-
-        // During a Space switch the window server reports the target as on screen while it slides
-        // a whole screen width sideways (onto a neighbouring monitor). Following it would draw the
-        // overlay there, so hide while the window moves on its own (no mouse drag) and come back
-        // once it has been still for a moment.
-        let now = CACurrentMediaTime()
-        if newFrame.origin != window.frame.origin, newFrame.size == window.frame.size, NSEvent.pressedMouseButtons == 0 {
-            lastAnimatedMove = now
-            if window.isVisible { window.orderOut(nil) }
-            window.setFrame(newFrame, display: false)
-            return
+        if window.level != level {
+            window.level = level
+            hudWindow.level = NSWindow.Level(rawValue: level.rawValue + 1)
         }
-        if let t = lastAnimatedMove {
-            if now - t < 0.25 { return }
-            lastAnimatedMove = nil
-            store.clear()
-            capture?.reset()
-            lastJob = ""
-        }
-        if !window.isVisible { window.orderFrontRegardless() }
 
         if newFrame != window.frame {
             if newFrame.size != window.frame.size {
-                store.clear()
-                capture?.reset()
+                resetTimeline()
                 capture?.resize(to: CGSize(width: newFrame.width * pointPixelScale,
                                            height: newFrame.height * pointPixelScale))
                 scheduleRefresh()
             }
-            window.setFrame(newFrame, display: false)
+            setOverlayFrame(newFrame)
         }
+        setPipelinePaused(false)
+        if window.isVisible {
+            updateHUDVisibility()
+        } else if !awaitingFreshFrame {
+            showOverlay()
+        }
+    }
+
+    private func setOverlayFrame(_ frame: NSRect) {
+        window.setFrame(frame, display: false)
+        hudWindow.position(relativeTo: window.frame, corner: hudCorner)
     }
 
     /// Follow refresh-rate changes (System Settings → Displays, or the overlay moving to another
@@ -439,30 +708,88 @@ final class Session: NSObject {
         }
         guard let hz = screen?.maximumFramesPerSecond, hz > 0, hz != maxFPS else { return }
         maxFPS = hz
-        let f = Float(hz)
-        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, f), maximum: f, preferred: f)
-        capture?.setMaxFPS(hz)
+        updateDisplayLinkRate()
+        resetCaptureFPS()
+    }
+
+    private func setCaptureFPS(_ fps: Int) {
+        guard effectiveCaptureFPS != fps else { return }
+        effectiveCaptureFPS = fps
+        capture?.setMaxFPS(fps)
+    }
+
+    private func resetCaptureFPS() {
+        steadyCaptureWindows = 0
+        setCaptureFPS(maxFPS)
+    }
+
+    private func updateCaptureFPS(sourceFPS: Double) {
+        guard options.content.steadyPacing, maxFPS > 60, !pipelinePaused else { return }
+        let baseInterval = store.cadence().baseInterval
+        let ratio = 60.0 * baseInterval
+        let nearInteger = ratio >= 1.85 && abs(ratio - ratio.rounded()) < 0.06
+        if !nearInteger || sourceFPS > 34.0 {
+            resetCaptureFPS()
+        } else if effectiveCaptureFPS == maxFPS {
+            if baseInterval >= 1.0 / 32.0, sourceFPS > 1.0, sourceFPS <= 32.5 {
+                steadyCaptureWindows += 1
+                if steadyCaptureWindows >= 3 { setCaptureFPS(60) }
+            } else {
+                steadyCaptureWindows = 0
+            }
+        }
     }
 
     // MARK: HUD
 
     private func updateHUD() {
         var s = stats.roll()
+        hasSeenFrame = hasSeenFrame || s.sourceFPS > 0
+        updateCaptureFPS(sourceFPS: s.sourceFPS)
         s.delayMs = options.multiplier == 1 ? 0 : pacer.delay * 1000
-        var line = String(
-            format: " src %5.1f fps (raw %5.1f) │ out %5.1f │ gen %5.1f │ hold %4.1f │ glass %5.1f ms │ arrive %4.1f ms",
+        onStats?(s)
+
+        let summary = String(
+            format: "src %5.1f fps (raw %5.1f) │ out %5.1f │ gen %5.1f │ hold %4.1f │ glass %5.1f ms │ arrive %4.1f ms",
             s.sourceFPS, s.deliveredFPS, s.presentFPS, s.generatedFPS, s.heldFPS, s.glassLatencyMs, s.captureLatencyMs)
+        latestHUD = (s, summary, detailedHUDTiming(s))
+        if options.logStats { logStats(s, summary: summary) }
+        if hudVisible { renderHUD() }
+    }
+
+    private func renderHUD() {
+        guard let latestHUD else { return }
+        hudWindow.setHUD(latestHUD.snapshot, hasSeenFrame: hasSeenFrame, style: hudStyle, passthrough: options.multiplier == 1,
+                         engine: engine, summary: latestHUD.summary, details: latestHUD.details)
+    }
+
+    private func delayTiming(_ s: Stats.Snapshot, format: String) -> String {
+        String(format: format, s.delayMs, pacer.intervalPart * 1000, pacer.readyPart * 1000,
+               pacer.leadPart * 1000, pacer.jitterMargin * 1000,
+               (pacer.delay - pacer.intervalPart - pacer.readyPart - pacer.leadPart - pacer.jitterMargin) * 1000, phase)
+    }
+
+    private func detailedHUDTiming(_ s: Stats.Snapshot) -> String {
+        let mode = "\(options.content.label)·\(options.modeName)·\(engine.label)\(engineNote)"
+        let present = String(format: "present%+5.1f wait%5.1f miss%2d", s.presentOffsetMs, s.drawableWaitMs, s.drawableMisses)
+        guard options.multiplier != 1 else { return "\(present) │ \(mode)" }
+
+        var compute = String(format: "flow %5.2f", s.flowMs)
+        if engine == .neural { compute += String(format: " │ model %5.1f/%3.0f%%", s.neuralMs, s.neuralCoverage * 100) }
+        let delay = delayTiming(s, format: "delay %5.1f [src%5.1f ready%5.1f lead%5.1f m%5.1f Δ%+5.1f] ms t%4.2f")
+        return "\(compute) │ \(delay) │ \(present) │ \(mode)"
+    }
+
+    private func logStats(_ s: Stats.Snapshot, summary: String) {
+        var line = " \(summary)"
         if options.multiplier != 1 {
             line += String(format: " │ flow %4.2f ms", s.flowMs)
             if engine == .neural { line += String(format: " │ model %4.1f ms %3.0f%%", s.neuralMs, s.neuralCoverage * 100) }
-            line += String(format: " │ delay %.1f [src%.1f ready%.1f lead%.1f m%.1f Δ%+.1f] ms t%.2f",
-                           pacer.delay * 1000, pacer.intervalPart * 1000, pacer.readyPart * 1000,
-                           pacer.leadPart * 1000, pacer.jitterMargin * 1000,
-                           (pacer.delay - pacer.intervalPart - pacer.readyPart - pacer.leadPart - pacer.jitterMargin) * 1000, phase)
+            let delay = delayTiming(s, format: "delay %.1f [src%.1f ready%.1f lead%.1f m%.1f Δ%+.1f] ms t%.2f")
+            line += " │ \(delay)"
             line += String(format: " present%+.1f ms wait%.1f miss%d", s.presentOffsetMs, s.drawableWaitMs, s.drawableMisses)
         }
         line += " │ \(options.content.label) · \(options.modeName) · \(engine.label)\(engineNote) "
-        if options.logStats { print(line); fflush(stdout) }
-        if hudVisible { content.setHUD(line) }
+        print(line); fflush(stdout)
     }
 }

@@ -2,239 +2,988 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var model: AppModel
+    @State private var selectedTab: Tab = .general
 
-    var body: some View {
-        VStack(spacing: 0) {
-            Form {
-                if model.needsPermission {
-                    permissionSection
-                }
-                targetSection
-                modeSection
-                overlaySection
+    private enum Tab: String, CaseIterable, Identifiable {
+        case general = "General"
+        case display = "HUD & Display"
+        case shortcuts = "Shortcuts"
+
+        var id: Self { self }
+
+        var symbol: String {
+            switch self {
+            case .general: "slider.horizontal.3"
+            case .display: "display"
+            case .shortcuts: "keyboard"
             }
-            .formStyle(.grouped)
-            // A grouped Form scrolls and has no intrinsic height; give it room for every section.
-            .frame(minHeight: model.needsPermission ? 860 : 700)
-
-            Divider()
-            footer
         }
-        .frame(width: 480)
-        .task {
-            // Keep the app list current while the window is open (apps launch, windows open).
-            while !Task.isCancelled {
-                await model.refreshTargets()
-                try? await Task.sleep(for: .seconds(3))
+
+        var tint: Color {
+            switch self {
+            case .general: .blue
+            case .display: .indigo
+            case .shortcuts: .orange
+            }
+        }
+
+        var subtitle: String {
+            switch self {
+            case .general: "Choose what Midframe captures and how it generates frames."
+            case .display: "Choose where the HUD appears and what it shows."
+            case .shortcuts: "Set global shortcuts for frame generation and the HUD."
             }
         }
     }
 
-    // MARK: Sections
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+            detail
+        }
+        .frame(width: 680, height: 540)
+        .ignoresSafeArea(.container, edges: .top)
+    }
 
-    private var permissionSection: some View {
-        Section {
-            VStack(alignment: .leading, spacing: 8) {
-                Label("Screen Recording permission needed", systemImage: "lock.shield")
+    private var sidebar: some View {
+        sidebarControls
+            .background(.ultraThinMaterial)
+    }
+
+    @ViewBuilder
+    private var sidebarControls: some View {
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: 2) { sidebarContent }
+        } else {
+            sidebarContent
+        }
+    }
+
+    private var sidebarContent: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(spacing: 10) {
+                Image(systemName: "square.stack.3d.forward.dottedline")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 38, height: 38)
+                    .settingsGlass(in: RoundedRectangle(cornerRadius: 11),
+                                   tint: .accentColor.opacity(0.17))
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Midframe").font(.headline.bold())
+                    statusPill
+                }
+            }
+            .padding(.horizontal, 4)
+
+            VStack(spacing: 4) {
+                ForEach(Tab.allCases) { tab in
+                    sidebarButton(tab)
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Settings sections")
+
+            Spacer(minLength: 0)
+            sidebarFooter
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 38)
+        .padding(.bottom, 16)
+        .frame(width: 200)
+    }
+
+    private func sidebarButton(_ tab: Tab) -> some View {
+        let selected = selectedTab == tab
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return Button {
+            selectedTab = tab
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: tab.symbol)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 24, height: 24)
+                    .background(tab.tint.gradient, in: RoundedRectangle(cornerRadius: 6))
+                    .accessibilityHidden(true)
+                Text(tab.rawValue)
+                    .font(.callout.weight(selected ? .semibold : .regular))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(shape)
+            .settingsGlass(in: shape, isActive: selected, tint: .accentColor.opacity(0.22), interactive: true)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var sidebarFooter: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Divider()
+
+            HStack(spacing: 8) {
+                if model.targetKind == .app {
+                    appIcon(model.currentTargetApp, size: 24)
+                } else {
+                    Image(systemName: "display")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .accessibilityHidden(true)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Capture target")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(targetTitle)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                }
+                .accessibilityElement(children: .combine)
+                .help(targetTitle)
+            }
+            .padding(.horizontal, 4)
+
+            if !model.running, !model.busy, model.statusKind == .error {
+                Text(model.status)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .help(model.status)
+            }
+
+            Button {
+                Task { await model.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: model.running ? "stop.fill" : "play.fill")
+                        .font(.caption)
+                        .accessibilityHidden(true)
+                    Text(model.running ? "Stop" : "Start")
+                        .fontWeight(.semibold)
+                    Spacer(minLength: 0)
+                    Text(model.startStopShortcut.displayString)
+                        .font(.system(.caption, design: .monospaced, weight: .medium))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 4))
+                        .accessibilityHidden(true)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .settingsButtonStyle(prominent: true)
+            .controlSize(.large)
+            .tint(model.running ? .red : .accentColor)
+            .keyboardShortcut(model.running ? nil : .defaultAction)
+            .disabled(!model.running && !model.canStart)
+            .help("Shortcut: \(model.startStopShortcut.displayString)")
+        }
+    }
+
+    private var targetTitle: String {
+        switch model.targetKind {
+        case .app:
+            if let app = model.currentTargetApp { return app.name }
+            return model.selectedApp.isEmpty ? "Choose an app" : model.selectedApp.replacingOccurrences(of: "name:", with: "")
+        case .display:
+            return model.currentTargetDisplay?.name ?? "Choose a display"
+        }
+    }
+
+    private var statusPill: some View {
+        let status: (label: String, color: Color)
+        if model.busy {
+            let label = model.running ? "Restarting…" : model.status == "Stopped" ? "Stopping…" : "Starting…"
+            status = (label, .orange)
+        } else if model.running {
+            status = ("Running", .green)
+        } else if model.needsPermission {
+            status = ("Permission needed", .orange)
+        } else if model.statusKind == .error {
+            status = ("Needs attention", .orange)
+        } else {
+            status = ("Idle", .gray)
+        }
+
+        return HStack(spacing: 5) {
+            Circle().fill(status.color).frame(width: 6, height: 6)
+                .accessibilityHidden(true)
+            Text(status.label)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(.primary.opacity(0.06), in: Capsule())
+        .help(model.status)
+    }
+
+    // MARK: Detail pane
+
+    private var detail: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(selectedTab.rawValue)
+                        .font(.title2.bold())
+                        .accessibilityAddTraits(.isHeader)
+                    Text(selectedTab.subtitle)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+
+                if model.needsPermission {
+                    permissionCard
+                }
+                if model.running {
+                    SettingsTelemetryStrip(telemetry: model.telemetry, engine: model.engine, mode: model.mode,
+                                           steadyPacing: model.content.steadyPacing, copyAudioDelay: model.copyAudioDelay)
+                }
+
+                switch selectedTab {
+                case .general: generalTab
+                case .display: displayTab
+                case .shortcuts: shortcutsTab
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 24)
+            .padding(.top, 32)
+            .padding(.bottom, 22)
+        }
+        .id(selectedTab)
+        .scrollBounceBehavior(.basedOnSize)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var permissionCard: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "lock.shield.fill")
+                .font(.title2)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 32, height: 32)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Allow screen recording")
                     .font(.headline)
-                Text("Midframe captures the app or display you pick so it can generate frames. Allow it in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen Midframe.")
+                Text("Enable Midframe under Screen & System Audio Recording in System Settings, then reopen Midframe.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    Button("Open System Settings") { model.requestPermission() }
-                    Button("Check Again") { Task { await model.refreshTargets() } }
+
+                HStack(spacing: 8) {
+                    Button("Open System Settings", action: model.requestPermission)
+                        .settingsButtonStyle(prominent: true)
+                    Button("Check Again", action: refreshTargets)
+                        .settingsButtonStyle()
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .settingsGlass(in: RoundedRectangle(cornerRadius: 14), tint: .accentColor.opacity(0.08))
+    }
+
+    // MARK: General
+
+    private var generalTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 7) {
+                sectionTitle("Content Mode")
+                if #available(macOS 26.0, *) {
+                    GlassEffectContainer(spacing: 2) { contentModeCards }
+                } else {
+                    contentModeCards
                 }
             }
-            .padding(.vertical, 4)
+
+            settingsSection("Target") {
+                settingsRow {
+                    LabeledContent("Capture") {
+                        segmentedPicker("Capture", selection: $model.targetKind) {
+                            Text("App window").tag(AppModel.TargetKind.app)
+                            Text("Whole display").tag(AppModel.TargetKind.display)
+                        }
+                    }
+                    .disabled(model.running || model.busy)
+                }
+
+                rowDivider
+
+                settingsRow {
+                    if model.targetKind == .app {
+                        appPicker
+                    } else {
+                        displayPicker
+                    }
+                }
+
+                if model.targetKind == .app, let app = model.currentTargetApp, app.windows.count > 1 {
+                    rowDivider
+                    settingsRow {
+                        LabeledContent("Window") {
+                            Picker("Window", selection: $model.selectedWindow) {
+                                Text("Best window (automatic)").tag(CGWindowID(0))
+                                ForEach(app.windows) { window in
+                                    Text(windowLabel(window)).tag(window.windowID)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: 235, alignment: .trailing)
+                        }
+                        .disabled(model.running || model.busy)
+                    }
+                }
+
+                rowDivider
+
+                settingsRow {
+                    HStack(spacing: 8) {
+                        Toggle("Remember settings per app", isOn: $model.perAppProfilesEnabled)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+
+                        if model.hasSavedProfileForCurrentTarget {
+                            Text("Saved")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.primary.opacity(0.06), in: Capsule())
+                            Button("Reset", action: model.resetCurrentProfile)
+                                .controlSize(.small)
+                        }
+                    }
+                }
+            }
+
+            settingsSection("Output") {
+                settingsRow {
+                    LabeledContent("Frame rate") {
+                        segmentedPicker("Frame rate", selection: $model.mode) {
+                            ForEach(AppModel.Mode.allCases) { mode in
+                                Text(mode == .off ? "Off" : mode.label).tag(mode)
+                            }
+                        }
+                    }
+                }
+
+                rowDivider
+
+                settingsRow {
+                    LabeledContent("Engine") {
+                        segmentedPicker("Engine", selection: $model.engine) {
+                            ForEach(Engine.allCases, id: \.self) { engine in Text(engine.label).tag(engine) }
+                        }
+                    }
+                }
+
+                rowDivider
+
+                settingsRow {
+                    Toggle(isOn: $model.halfResolution) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Half resolution")
+                            Text(model.content == .games
+                                 ? "Games use native resolution."
+                                 : "Reduces GPU load with a softer image.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(model.content == .games)
+                    .padding(.vertical, 3)
+                }
+            }
         }
     }
 
-    private var targetSection: some View {
-        Section {
-            Picker("Capture", selection: $model.targetKind) {
-                Text("App window").tag(AppModel.TargetKind.app)
-                Text("Whole display").tag(AppModel.TargetKind.display)
-            }
-            .pickerStyle(.segmented)
-            .disabled(model.running)
+    private var contentModeCards: some View {
+        HStack(spacing: 10) {
+            contentModeCard(.games, title: "Games", symbol: "gamecontroller.fill", subtitle: "Lowest latency", tint: .blue)
+            contentModeCard(.anime, title: "Anime", symbol: "sparkles.tv.fill", subtitle: "Smooth pans", tint: .indigo)
+            contentModeCard(.video, title: "Video", symbol: "film.fill", subtitle: "Steady A/V", tint: .teal)
+        }
+    }
 
-            if model.targetKind == .app {
+    private func contentModeCard(
+        _ content: ContentType, title: String, symbol: String, subtitle: String, tint: Color
+    ) -> some View {
+        let selected = model.content == content
+        let shape = RoundedRectangle(cornerRadius: 12)
+        return Button {
+            model.content = content
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack {
+                    Image(systemName: symbol)
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(tint)
+                    Spacer(minLength: 0)
+                    if selected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(tint)
+                    }
+                }
+                .frame(height: 19)
+                .accessibilityHidden(true)
+
+                Text(title).font(.callout.weight(.semibold))
+                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(shape)
+            .settingsGlass(in: shape, tint: selected ? tint.opacity(0.26) : nil, interactive: true)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityHint(subtitle)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var appPicker: some View {
+        let selectedApp = model.currentTargetApp
+        let placeholder = model.selectedApp.isEmpty
+            ? (model.apps.isEmpty ? "No apps found" : "Choose an app")
+            : "\(targetTitle) (not running)"
+
+        return LabeledContent("App") {
+            HStack(spacing: 8) {
+                Menu {
                     Picker("App", selection: $model.selectedApp) {
-                        if !model.selectedApp.isEmpty && !model.apps.contains(where: { $0.key == model.selectedApp }) {
-                            Text("\(model.selectedApp.replacingOccurrences(of: "name:", with: "")) (not running)").tag(model.selectedApp)
+                        if selectedApp == nil {
+                            Text(placeholder).tag(model.selectedApp)
                         }
                         ForEach(model.apps) { app in
-                            HStack {
-                                if let icon = app.icon {
-                                    Image(nsImage: icon).resizable().frame(width: 16, height: 16)
-                                }
-                                Text(app.onCurrentDesktop ? app.name : "\(app.name) · other desktop")
+                            Label {
+                                Text(app.onCurrentDesktop ? app.name : "\(app.name) · Other desktop")
+                            } icon: {
+                                appMenuIcon(app)
                             }
                             .tag(app.key)
                         }
                     }
-                    .disabled(model.running)
-                    Button {
-                        Task { await model.refreshTargets() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Refresh the list of apps")
-                }
-                if let app = model.apps.first(where: { $0.key == model.selectedApp }), app.windows.count > 1 {
-                    Picker("Window", selection: $model.selectedWindow) {
-                        Text("Best window (automatic)").tag(CGWindowID(0))
-                        ForEach(app.windows) { w in
-                            Text(windowLabel(w)).tag(w.windowID)
+                    .pickerStyle(.inline)
+                } label: {
+                    HStack(spacing: 5) {
+                        appMenuIcon(selectedApp)
+                            .accessibilityHidden(true)
+                        Text(selectedApp?.name ?? placeholder).lineLimit(1)
+                        if selectedApp?.onCurrentDesktop == false {
+                            Text("Other desktop")
+                                .font(.caption2)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(.primary.opacity(0.08), in: Capsule())
+                                .fixedSize()
                         }
                     }
-                    .disabled(model.running)
                 }
-            } else {
-                Picker("Display", selection: $model.selectedDisplay) {
-                    ForEach(model.displays) { d in
-                        Text("\(d.name) — \(Int(d.size.width))×\(Int(d.size.height)), \(d.hz) Hz").tag(d.displayID)
-                    }
-                }
-                .disabled(model.running)
+                .menuStyle(.button)
+                .frame(maxWidth: 230, alignment: .trailing)
+                .disabled(model.running || model.busy || model.apps.isEmpty)
+
+                refreshButton
             }
-        } header: {
-            Text("Target")
-        } footer: {
-            Text(model.targetKind == .app
-                 ? "Lists apps on every desktop. The overlay follows the window when it moves or resizes, and appears when you switch to its desktop."
-                 : "Generates frames for everything on the display. This costs more GPU time than a single window.")
         }
     }
 
-    private func windowLabel(_ w: AppModel.TargetWindow) -> String {
-        let title = w.title.isEmpty ? "Untitled window" : w.title
-        let short = title.count > 48 ? String(title.prefix(47)) + "…" : title
-        return "\(short) — \(Int(w.size.width))×\(Int(w.size.height))" + (w.onScreen ? "" : " · other desktop")
+    private func appMenuIcon(_ app: AppModel.TargetApp?) -> Image {
+        guard let icon = app?.icon else { return Image(systemName: "macwindow") }
+        return Image(nsImage: icon)
     }
 
-    private var modeSection: some View {
+    private func appIcon(_ app: AppModel.TargetApp?, size: CGFloat) -> some View {
         Group {
-            Section {
-                Picker("Content", selection: $model.content) {
-                    ForEach(ContentType.allCases, id: \.self) { c in Text(c.label).tag(c) }
-                }
-                .pickerStyle(.segmented)
-            } header: {
-                Text("Content")
-            } footer: {
-                Text(contentHelp)
+            if let icon = app?.icon {
+                Image(nsImage: icon).resizable().scaledToFit()
+            } else {
+                Image(systemName: "macwindow")
+                    .font(.system(size: size * 0.65))
+                    .foregroundStyle(.secondary)
             }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
 
-            Section {
-                Picker("Frame rate", selection: $model.mode) {
-                    ForEach(AppModel.Mode.allCases) { m in Text(m.label).tag(m) }
-                }
-                .pickerStyle(.segmented)
-                Toggle(isOn: $model.halfResolution) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Half resolution")
-                        Text(model.content == .games
-                             ? "Not used for games: they always run at native resolution."
-                             : "About 4× less GPU work. The image is softer.")
-                            .font(.caption).foregroundStyle(.secondary)
+    private var displayPicker: some View {
+        LabeledContent("Display") {
+            HStack(spacing: 8) {
+                Picker("Display", selection: $model.selectedDisplay) {
+                    if model.currentTargetDisplay == nil {
+                        Text(model.displays.isEmpty ? "No displays found" : "Choose a display")
+                            .tag(model.selectedDisplay)
+                    }
+                    ForEach(model.displays) { display in
+                        Text("\(display.name) · \(Int(display.size.width))×\(Int(display.size.height)) · \(display.hz) Hz")
+                            .tag(display.displayID)
                     }
                 }
-                .disabled(model.content == .games)
-                Picker("Engine", selection: $model.engine) {
-                    ForEach(Engine.allCases, id: \.self) { e in Text(e.label).tag(e) }
+                .labelsHidden()
+                .frame(maxWidth: 230, alignment: .trailing)
+                .disabled(model.running || model.busy || model.displays.isEmpty)
+
+                refreshButton
+            }
+        }
+    }
+
+    private var refreshButton: some View {
+        Button(action: refreshTargets) {
+            Image(systemName: "arrow.clockwise")
+        }
+        .buttonStyle(.borderless)
+        .disabled(model.running || model.busy)
+        .accessibilityLabel("Refresh targets")
+        .help("Refresh targets")
+    }
+
+    private func refreshTargets() {
+        Task { await model.refreshTargets() }
+    }
+
+    private func windowLabel(_ window: AppModel.TargetWindow) -> String {
+        let title = window.title.isEmpty ? "Untitled window" : window.title
+        let shortTitle = title.count > 48 ? String(title.prefix(47)) + "…" : title
+        let size = "\(Int(window.size.width))×\(Int(window.size.height))"
+        return "\(shortTitle) · \(size)" + (window.onScreen ? "" : " · Other desktop")
+    }
+
+    // MARK: HUD and shortcuts
+
+    private var displayTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 7) {
+                HUDPlacementPreview(corner: $model.hudCorner, style: model.hudStyle)
+                Text("Click a corner to move the HUD.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: 384)
+            .frame(maxWidth: .infinity)
+
+            settingsSection("On-screen HUD") {
+                settingsRow {
+                    Toggle("Show on-screen HUD", isOn: $model.showHUD)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
                 }
-                .pickerStyle(.segmented)
-            } header: {
-                Text("Output")
-            } footer: {
-                Text(modeHelp)
+
+                rowDivider
+
+                settingsRow {
+                    LabeledContent("HUD style") {
+                        segmentedPicker("HUD style", selection: $model.hudStyle) {
+                            ForEach(HUDStyle.allCases) { style in Text(style.label).tag(style) }
+                        }
+                    }
+                }
+
+                rowDivider
+
+                settingsRow {
+                    LabeledContent("Diagnostics") {
+                        Toggle("Tint by motion (debug)", isOn: $model.showFlow)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .help("Colors the overlay to show detected motion.")
+                    }
+                }
             }
         }
     }
 
-    private var contentHelp: String {
-        switch model.content {
-        case .anime:
-            return "Smooths camera pans and scrolling backgrounds. Character drawings are never morphed into in-betweens that were never drawn. Each drawing moves with the camera. Best with Auto (24 → 120 fps)."
-        case .games:
-            return "Interpolates all motion and keeps latency as low as possible. Always native resolution."
-        case .video:
-            return "Interpolates all motion and tolerates film grain and compression. The delay is kept steady, so set your player's audio delay once (shown below while running)."
+    private var shortcutsTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            settingsSection("Global Shortcuts") {
+                settingsRow {
+                    LabeledContent("Start / Stop Frame Generation") {
+                        ShortcutRecorderView(actionName: "Start or Stop Frame Generation",
+                                             shortcut: model.startStopShortcut, allowClear: false,
+                                             isRecordingGlobally: $model.isRecordingShortcut,
+                                             conflictMessage: $model.shortcutConflictMessage,
+                                             onRecord: model.setStartStopShortcut)
+                    }
+                }
+
+                rowDivider
+
+                settingsRow {
+                    LabeledContent("Toggle On-Screen HUD") {
+                        ShortcutRecorderView(actionName: "Toggle On-Screen HUD",
+                                             shortcut: model.toggleHUDShortcut, allowClear: true,
+                                             isRecordingGlobally: $model.isRecordingShortcut,
+                                             conflictMessage: $model.shortcutConflictMessage,
+                                             onRecord: { model.setToggleHUDShortcut($0) },
+                                             onClear: { model.setToggleHUDShortcut(nil) })
+                    }
+                }
+            }
+
+            if let warning = model.hotkeyWarning {
+                Label {
+                    Text(warning)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                }
+                .font(.callout)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+            }
+
+            Text("Global shortcuts work inside fullscreen games without Accessibility permission.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Button("Reset to Defaults", action: model.resetShortcuts)
+                .settingsButtonStyle()
+                .disabled(model.isRecordingShortcut)
         }
     }
 
-    private var modeHelp: String {
-        let engine = model.engine == .neural
-            ? " Neural: a learned motion model on the Neural Engine, sharper on complex motion; switches to Classic by itself if your Mac can't keep up."
-            : " Classic: GPU block matching."
-        return modeText + engine
-    }
+    // MARK: Settings controls
 
-    private var modeText: String {
-        switch model.mode {
-        case .off: return "Passthrough: shows the captured frames as they are. Useful for comparing."
-        case .x2: return "Up to two frames per real frame, e.g. 60 → 120 fps. Adds about one source frame of delay."
-        case .x3: return "Up to three frames per real frame, e.g. 40 → 120 fps. Adds about one source frame of delay."
-        case .auto: return "A new frame on every display refresh, whatever the source frame rate (24 → 120, 40 → 120 …). Adds about one source frame of delay."
+    private func settingsSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12)
+        return VStack(alignment: .leading, spacing: 7) {
+            sectionTitle(title)
+            VStack(spacing: 0, content: content)
+                .background(.primary.opacity(0.035), in: shape)
+                .overlay {
+                    shape.strokeBorder(.primary.opacity(0.07))
+                        .allowsHitTesting(false)
+                }
         }
     }
 
-    private var overlaySection: some View {
-        Section("Overlay") {
-            Toggle("Show stats", isOn: $model.showHUD)
-            Toggle("Tint by motion (debug)", isOn: $model.showFlow)
-            LabeledContent("Start / stop shortcut") {
-                Text("⌃⌥F").font(.body.monospaced()).foregroundStyle(.secondary)
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.headline)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private var rowDivider: some View {
+        Divider().padding(.horizontal, 12)
+    }
+
+    private func settingsRow<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .frame(minHeight: 30)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 3)
+    }
+
+    private func segmentedPicker<Selection: Hashable, Content: View>(
+        _ title: String, selection: Binding<Selection>, @ViewBuilder content: () -> Content
+    ) -> some View {
+        Picker(title, selection: selection, content: content)
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .frame(width: 218)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func settingsGlass<S: Shape>(
+        in shape: S, isActive: Bool = true, tint: Color? = nil, interactive: Bool = false
+    ) -> some View {
+        if #available(macOS 26.0, *) {
+            let glass = tint.map { Glass.regular.tint($0) } ?? .regular
+            glassEffect(isActive ? glass.interactive(interactive) : .identity, in: shape)
+        } else {
+            background {
+                if isActive {
+                    shape.fill(.ultraThinMaterial)
+                        .overlay { shape.fill(tint ?? .clear) }
+                        .overlay { shape.stroke(.primary.opacity(0.08)) }
+                }
             }
         }
     }
 
-    // MARK: Footer
+    @ViewBuilder
+    func settingsButtonStyle(prominent: Bool = false) -> some View {
+        if #available(macOS 26.0, *) {
+            if prominent {
+                buttonStyle(.glassProminent)
+            } else {
+                buttonStyle(.glass)
+            }
+        } else if prominent {
+            buttonStyle(.borderedProminent)
+        } else {
+            buttonStyle(.bordered)
+        }
+    }
+}
 
-    private var footer: some View {
-        HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
+private struct SettingsTelemetryStrip: View {
+    @ObservedObject var telemetry: TelemetryModel
+    let engine: Engine
+    let mode: AppModel.Mode
+    let steadyPacing: Bool
+    let copyAudioDelay: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let stats = telemetry.stats {
+                readout(stats)
+            } else {
+                Label("Waiting for frames…", systemImage: "waveform.path")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .settingsGlass(in: RoundedRectangle(cornerRadius: 14), tint: .accentColor.opacity(0.07))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Live telemetry")
+    }
+
+    private func readout(_ stats: Stats.Snapshot) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    frameRateReadout(stats)
+                    Spacer(minLength: 0)
+                    metrics(stats)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    frameRateReadout(stats)
+                    metrics(stats)
+                }
+            }
+
+            if steadyPacing && stats.delayMs.isFinite && stats.delayMs > 0 {
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(model.running ? Color.green : Color.secondary.opacity(0.4))
-                        .frame(width: 8, height: 8)
-                    Text(model.status)
-                        .font(.callout)
-                        .lineLimit(2)
-                        .truncationMode(.tail)
-                }
-                if let s = model.stats {
-                    Text(statsLine(s))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    if model.content != .games && s.delayMs > 0 {
-                        Text(String(format: "Set your player's audio delay to +%.0f ms to keep lip sync.", s.delayMs))
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                    Image(systemName: "waveform")
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                    Text("Audio delay")
+                    Text(String(format: "+%.0f ms", stats.delayMs))
+                        .fontWeight(.semibold)
+                        .monospacedDigit()
+                    Spacer()
+                    Button(action: copyAudioDelay) {
+                        Label(telemetry.copiedAudioDelay ? "Copied" : "Copy",
+                              systemImage: telemetry.copiedAudioDelay ? "checkmark" : "doc.on.doc")
+                            .frame(minWidth: 52)
                     }
+                    .settingsButtonStyle()
+                    .controlSize(.small)
+                    .accessibilityLabel(telemetry.copiedAudioDelay ? "Audio delay copied" : "Copy audio delay")
+                    .help("Copy the audio delay in milliseconds")
                 }
+                .font(.caption)
             }
-            Spacer()
-            Button(model.running ? "Stop" : "Start") {
-                Task { await model.toggle() }
-            }
-            .keyboardShortcut(.defaultAction)
-            .controlSize(.large)
-            .disabled(!model.running && !model.canStart)
         }
-        .padding(16)
     }
 
-    private func statsLine(_ s: Stats.Snapshot) -> String {
-        var parts = [String(format: "source %.0f fps", s.sourceFPS),
-                     String(format: "output %.0f fps", s.presentFPS)]
-        if model.mode != .off { parts.append(String(format: "generated %.0f", s.generatedFPS)) }
-        if model.mode != .off && model.engine == .neural && s.neuralMs > 0 { parts.append(String(format: "model %.1f ms", s.neuralMs)) }
-        if s.sourceFPS > 0.5 { parts.append(String(format: "latency %.0f ms", s.glassLatencyMs)) }
-        return parts.joined(separator: " · ")
+    private func frameRateReadout(_ stats: Stats.Snapshot) -> some View {
+        HStack(spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(String(format: "%.0f → %.0f", stats.sourceFPS, stats.outputFPS))
+                    .font(.system(.title3, design: .rounded, weight: .semibold))
+                    .monospacedDigit()
+                Text("fps")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Source to output frame rate")
+            .accessibilityValue(String(format: "%.0f to %.0f frames per second", stats.sourceFPS, stats.outputFPS))
+
+            sparkline
+                .frame(minWidth: 30, maxWidth: 76)
+                .frame(height: 24)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func metrics(_ stats: Stats.Snapshot) -> some View {
+        HStack(spacing: 10) {
+            metric("Latency", stats.glassLatencyMs < 0.5 ? "—" : String(format: "%.0f ms", stats.glassLatencyMs))
+            metric("Generated", String(format: "%.0f fps", stats.drawnGeneratedFPS))
+            if mode != .off {
+                metric("Model", engine == .neural && stats.neuralMs > 0 ? String(format: "%.1f ms", stats.neuralMs) : "—")
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func metric(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(value)
+                .font(.callout.weight(.medium).monospacedDigit())
+                .fixedSize(horizontal: true, vertical: false)
+            Text(label).font(.caption2).foregroundStyle(.secondary)
+        }
+        .frame(minWidth: 52, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(value)
+    }
+
+    private var sparkline: some View {
+        let source = telemetry.recentSourceFPS
+        let output = telemetry.recentOutputFPS
+        let scale = max(source.max() ?? 0, output.max() ?? 0, 1)
+        return Canvas { context, size in
+            func plot(_ values: [Double], color: Color, lineWidth: CGFloat) {
+                guard values.count >= 2 else { return }
+                var path = Path()
+                for (index, value) in values.enumerated() {
+                    let x = size.width * CGFloat(index) / CGFloat(values.count - 1)
+                    let y = 2 + (size.height - 4) * (1 - value / scale)
+                    let point = CGPoint(x: x, y: y)
+                    if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
+                }
+                context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
+            }
+
+            plot(source, color: .secondary.opacity(0.65), lineWidth: 1)
+            plot(output, color: .accentColor, lineWidth: 1.5)
+        }
+        .help("Recent frame rates. Accent shows output, gray shows source.")
+    }
+}
+
+private struct HUDPlacementPreview: View {
+    @Binding var corner: HUDCorner
+    let style: HUDStyle
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private let frameShape = RoundedRectangle(cornerRadius: 13)
+    private let menuBarHeight: CGFloat = 16
+    private let inset: CGFloat = 11
+
+    var body: some View {
+        GeometryReader { geometry in
+            ZStack {
+                wallpaper
+
+                VStack(spacing: 0) {
+                    previewMenuBar
+                    HStack(spacing: 0) {
+                        cornerButton(.topLeft)
+                        cornerButton(.topRight)
+                    }
+                    HStack(spacing: 0) {
+                        cornerButton(.bottomLeft)
+                        cornerButton(.bottomRight)
+                    }
+                }
+
+                let width: CGFloat = style == .compact ? 124 : 152
+                let height: CGFloat = style == .compact ? 22 : 34
+                sampleHUD
+                    .frame(width: width, height: height)
+                    .settingsGlass(in: Capsule())
+                    .position(
+                        x: isLeft(corner) ? inset + width / 2 : geometry.size.width - inset - width / 2,
+                        y: isTop(corner) ? menuBarHeight + inset + height / 2 : geometry.size.height - inset - height / 2
+                    )
+                    .animation(reduceMotion ? nil : .snappy, value: corner)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .environment(\.colorScheme, .dark)
+            .clipShape(frameShape)
+            .overlay { frameShape.strokeBorder(.white.opacity(0.17)).allowsHitTesting(false) }
+        }
+        .aspectRatio(16.0 / 10.0, contentMode: .fit)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("HUD placement")
+    }
+
+    private var wallpaper: some View {
+        LinearGradient(colors: [Color(red: 0.19, green: 0.31, blue: 0.46),
+                                Color(red: 0.12, green: 0.19, blue: 0.36),
+                                Color(red: 0.08, green: 0.14, blue: 0.26)],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+            .overlay {
+                RadialGradient(colors: [Color(red: 0.26, green: 0.57, blue: 0.64).opacity(0.84), .clear],
+                               center: .bottomTrailing, startRadius: 4, endRadius: 320)
+            }
+            .accessibilityHidden(true)
+    }
+
+    private var previewMenuBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "apple.logo")
+            Spacer()
+            Image(systemName: "wifi")
+            Image(systemName: "battery.100percent")
+        }
+        .font(.system(size: 7, weight: .medium))
+        .foregroundStyle(.white.opacity(0.68))
+        .padding(.horizontal, 9)
+        .frame(height: menuBarHeight)
+        .background(.black.opacity(0.2))
+        .accessibilityHidden(true)
+    }
+
+    private func cornerButton(_ choice: HUDCorner) -> some View {
+        Button {
+            corner = choice
+        } label: {
+            Image(systemName: "viewfinder")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.white.opacity(0.65))
+                .padding(inset)
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: Alignment(horizontal: isLeft(choice) ? .leading : .trailing,
+                                            vertical: isTop(choice) ? .top : .bottom))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(choice.label)
+        .accessibilityAddTraits(corner == choice ? .isSelected : [])
+        .help(choice.label)
+    }
+
+    private var sampleHUD: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Circle().fill(.green).frame(width: 4, height: 4)
+                Text("30 → 60 fps · 50 ms")
+                    .fontWeight(.semibold)
+            }
+            if style == .detailed {
+                Text("30 generated · 4.2 ms model")
+                    .foregroundStyle(.white.opacity(0.82))
+            }
+        }
+        .font(.system(size: 8, design: .monospaced))
+        .foregroundStyle(.white)
+        .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+    }
+
+    private func isLeft(_ corner: HUDCorner) -> Bool {
+        corner == .topLeft || corner == .bottomLeft
+    }
+
+    private func isTop(_ corner: HUDCorner) -> Bool {
+        corner == .topLeft || corner == .topRight
     }
 }
