@@ -182,7 +182,8 @@ final class Session: NSObject {
         renderer.engine = engine
         // Start at the full refresh rate to measure source cadence before considering a lower cap.
         let capture = try Capture(device: device, filter: filter, pixelSize: pixelSize, maxFPS: effectiveCaptureFPS,
-                                  store: store, stats: stats, flow: flow, neural: neural)
+                                  store: store, stats: stats, flow: flow, neural: neural,
+                                  useNV12: options.content != .games && flow != nil)
         capture.crop = crop
         if case .window(let w) = target, Targeting.liveBounds(of: w.windowID)?.onScreen != true {
             pipelinePaused = true

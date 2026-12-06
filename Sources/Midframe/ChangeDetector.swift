@@ -13,12 +13,20 @@ final class ChangeDetector {
 
     private let queue: MTLCommandQueue
     private let pipeline: MTLComputePipelineState
+    private let nv12Pipeline: MTLComputePipelineState
+    private let bgraThreadsPerBlock: Int
+    private let nv12ThreadsPerBlock: Int
     private let counter: MTLBuffer
     private let pool: TexturePool
 
     static let shaderSource = """
     #include <metal_stdlib>
     using namespace metal;
+
+    inline uint quad_or_flag(uint c) {
+        c |= simd_shuffle_xor(c, 1);
+        return c | simd_shuffle_xor(c, 2);
+    }
 
     // One thread per 8x8 block: 16 samples (every 2nd pixel), flag if any differs.
     kernel void fg_diff(texture2d<float, access::read> a [[texture(0)]],
@@ -43,15 +51,107 @@ final class ChangeDetector {
             atomic_fetch_add_explicit(changed, s, memory_order_relaxed);
         }
     }
+
+    // A quad covers the four sampled columns of one block. Across the SIMD group,
+    // consecutive lanes read every other pixel of the same row of the IOSurface.
+    kernel void fg_diff_coalesced(texture2d<float, access::read> a [[texture(0)]],
+                                  texture2d<float, access::read> b [[texture(1)]],
+                                  texture2d<half, access::write> mask [[texture(2)]],
+                                  device atomic_uint* changed [[buffer(0)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+        uint column = gid.x % 4;
+        uint2 block = uint2(gid.x / 4, gid.y);
+        uint2 base = block * 8 + uint2(column * 2, 0);
+        uint2 limit = uint2(a.get_width() - 1, a.get_height() - 1);
+        uint c = 0;
+        for (uint y = 0; y < 8 && c == 0; y += 2) {
+            uint2 p = min(base + uint2(0, y), limit);
+            float3 d = abs(a.read(p).rgb - b.read(p).rgb);
+            c = max3(d.x, d.y, d.z) > (2.0 / 255.0);
+        }
+        c = quad_or_flag(c);
+        if (column == 0) mask.write(half4(half(c)), block);
+        uint s = simd_sum(column == 0 ? c : 0u);
+        if (simd_is_first() && s > 0) {
+            atomic_fetch_add_explicit(changed, s, memory_order_relaxed);
+        }
+    }
+
+    inline bool nv12_luma_changed(texture2d<float, access::read> a, texture2d<float, access::read> b,
+                                  uint2 block, uint column) {
+        uint2 base = block * 8 + uint2(column * 2, 0);
+        uint2 limit = uint2(a.get_width() - 1, a.get_height() - 1);
+        for (uint y = 0; y < 8; y += 2) {
+            uint2 p = min(base + uint2(0, y), limit);
+            if (abs(a.read(p).r - b.read(p).r) > (2.0 / 255.0)) return true;
+        }
+        return false;
+    }
+
+    inline bool nv12_chroma_changed(texture2d<float, access::read> a, texture2d<float, access::read> b,
+                                    uint2 block, uint column) {
+        uint2 limit = uint2(a.get_width() - 1, a.get_height() - 1);
+        uint2 p = min(block * 4 + uint2(column % 2, column / 2) * 2, limit);
+        float2 d = abs(a.read(p).rg - b.read(p).rg);
+        return max(d.x, d.y) > (1.0 / 255.0);
+    }
+
+    kernel void fg_diff_nv12(texture2d<float, access::read> yA [[texture(0)]],
+                             texture2d<float, access::read> yB [[texture(1)]],
+                             texture2d<half, access::write> mask [[texture(2)]],
+                             texture2d<float, access::read> cbcrA [[texture(3)]],
+                             texture2d<float, access::read> cbcrB [[texture(4)]],
+                             device atomic_uint* changed [[buffer(0)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+        uint column = gid.x % 4;
+        uint2 block = uint2(gid.x / 4, gid.y);
+        uint c = quad_or_flag(nv12_luma_changed(yA, yB, block, column));
+        if (c == 0) c = nv12_chroma_changed(cbcrA, cbcrB, block, column);
+        c = quad_or_flag(c);
+        if (column == 0) mask.write(half4(half(c)), block);
+        uint s = simd_sum(column == 0 ? c : 0u);
+        if (simd_is_first() && s > 0) {
+            atomic_fetch_add_explicit(changed, s, memory_order_relaxed);
+        }
+    }
+
+    kernel void fg_diff_nv12_scalar(texture2d<float, access::read> yA [[texture(0)]],
+                                    texture2d<float, access::read> yB [[texture(1)]],
+                                    texture2d<half, access::write> mask [[texture(2)]],
+                                    texture2d<float, access::read> cbcrA [[texture(3)]],
+                                    texture2d<float, access::read> cbcrB [[texture(4)]],
+                                    device atomic_uint* changed [[buffer(0)]],
+                                    uint2 block [[thread_position_in_grid]]) {
+        uint c = 0;
+        for (uint column = 0; column < 4 && c == 0; ++column) {
+            c = nv12_luma_changed(yA, yB, block, column) || nv12_chroma_changed(cbcrA, cbcrB, block, column);
+        }
+        mask.write(half4(half(c)), block);
+        uint s = simd_sum(c);
+        if (simd_is_first() && s > 0) {
+            atomic_fetch_add_explicit(changed, s, memory_order_relaxed);
+        }
+    }
     """
 
-    init(device: MTLDevice, pool: TexturePool, queue: MTLCommandQueue? = nil) throws {
+    init(device: MTLDevice, pool: TexturePool, queue: MTLCommandQueue? = nil, coalesced: Bool = true) throws {
         self.pool = pool
         guard let q = queue ?? device.makeCommandQueue() else { throw FGError("no Metal command queue") }
         self.queue = q
         let lib = try device.makeLibrary(source: Self.shaderSource, options: nil)
-        guard let fn = lib.makeFunction(name: "fg_diff") else { throw FGError("fg_diff missing") }
-        pipeline = try device.makeComputePipelineState(function: fn)
+        func makePipeline(_ name: String) throws -> MTLComputePipelineState {
+            guard let fn = lib.makeFunction(name: name) else { throw FGError("\(name) missing") }
+            return try device.makeComputePipelineState(function: fn)
+        }
+        func selectPipeline(quad: String, scalar: String) throws -> (MTLComputePipelineState, Int) {
+            if coalesced {
+                let candidate = try makePipeline(quad)
+                if candidate.threadExecutionWidth.isMultiple(of: 4) { return (candidate, 4) }
+            }
+            return (try makePipeline(scalar), 1)
+        }
+        (pipeline, bgraThreadsPerBlock) = try selectPipeline(quad: "fg_diff_coalesced", scalar: "fg_diff")
+        (nv12Pipeline, nv12ThreadsPerBlock) = try selectPipeline(quad: "fg_diff_nv12", scalar: "fg_diff_nv12_scalar")
         guard let buf = device.makeBuffer(length: 4, options: .storageModeShared) else { throw FGError("no buffer") }
         counter = buf
     }
@@ -60,6 +160,19 @@ final class ChangeDetector {
     /// if the sizes differ (treat as entirely changed). Blocks until the GPU finishes.
     func compare(_ a: MTLTexture, _ b: MTLTexture) -> (changedBlocks: Int, mask: MTLTexture?) {
         guard a.width == b.width, a.height == b.height else { return (Int.max, nil) }
+        return compare(a, b, chroma: nil, pipeline: pipeline, threadsPerBlock: bgraThreadsPerBlock)
+    }
+
+    func compareNV12(yA: MTLTexture, cbcrA: MTLTexture, yB: MTLTexture, cbcrB: MTLTexture)
+        -> (changedBlocks: Int, mask: MTLTexture?) {
+        guard yA.width == yB.width, yA.height == yB.height,
+              cbcrA.width == cbcrB.width, cbcrA.height == cbcrB.height else { return (Int.max, nil) }
+        return compare(yA, yB, chroma: (cbcrA, cbcrB), pipeline: nv12Pipeline, threadsPerBlock: nv12ThreadsPerBlock)
+    }
+
+    private func compare(_ a: MTLTexture, _ b: MTLTexture, chroma: (MTLTexture, MTLTexture)?,
+                         pipeline: MTLComputePipelineState, threadsPerBlock: Int)
+        -> (changedBlocks: Int, mask: MTLTexture?) {
         let mw = (a.width + Self.block - 1) / Self.block, mh = (a.height + Self.block - 1) / Self.block
         let mask = pool.make(mw, mh, .r8Unorm)
         counter.contents().storeBytes(of: UInt32(0), as: UInt32.self)
@@ -70,13 +183,18 @@ final class ChangeDetector {
         enc.setTexture(a, index: 0)
         enc.setTexture(b, index: 1)
         enc.setTexture(mask, index: 2)
+        if let (cbcrA, cbcrB) = chroma {
+            enc.setTexture(cbcrA, index: 3)
+            enc.setTexture(cbcrB, index: 4)
+        }
         enc.setBuffer(counter, offset: 0, index: 0)
         let w = pipeline.threadExecutionWidth
         let tg = MTLSize(width: w, height: max(1, min(8, pipeline.maxTotalThreadsPerThreadgroup / w)), depth: 1)
-        enc.dispatchThreads(MTLSize(width: mw, height: mh, depth: 1), threadsPerThreadgroup: tg)
+        enc.dispatchThreads(MTLSize(width: mw * threadsPerBlock, height: mh, depth: 1), threadsPerThreadgroup: tg)
         enc.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { pool.recycle(mask); return (Int.max, nil) }
         return (Int(counter.contents().load(as: UInt32.self)), mask)
     }
 

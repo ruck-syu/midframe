@@ -14,6 +14,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private let detector: ChangeDetector
     private let flow: FlowEstimator?
     private let neural: NeuralFlow?
+    private let useNV12: Bool
     private let neuralQueue = DispatchQueue(label: "midframe.neural", qos: .userInteractive)
     private let publicationQueue = DispatchQueue(label: "midframe.publish", qos: .userInteractive)
     private let queue = DispatchQueue(label: "midframe.capture", qos: .userInteractive)
@@ -50,9 +51,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }()
 
     init(device: MTLDevice, filter: SCContentFilter, pixelSize: CGSize, maxFPS: Int,
-         store: FrameStore, stats: Stats, flow: FlowEstimator?, neural: NeuralFlow? = nil) throws {
+         store: FrameStore, stats: Stats, flow: FlowEstimator?, neural: NeuralFlow? = nil, useNV12: Bool = false) throws {
         self.flow = flow
         self.neural = neural
+        self.useNV12 = useNV12
         self.filter = filter
         self.store = store
         self.stats = stats
@@ -69,7 +71,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private static func clampedSize(_ size: CGSize) -> CGSize {
-        CGSize(width: max(Int(size.width), 2), height: max(Int(size.height), 2))
+        let w = Int(size.width), h = Int(size.height)
+        return CGSize(width: max(2, w), height: max(2, h))
     }
 
     private struct Configuration: Equatable {
@@ -87,7 +90,13 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let c = SCStreamConfiguration()
         c.width = Int(settings.pixelSize.width)
         c.height = Int(settings.pixelSize.height)
-        c.pixelFormat = kCVPixelFormatType_32BGRA
+        if useNV12 {
+            c.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            c.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+        } else {
+            c.pixelFormat = kCVPixelFormatType_32BGRA
+        }
+        // Leave colorSpaceName unset for both formats so they use the same capture color space.
         c.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(settings.maxFPS))
         c.queueDepth = flow == nil ? 8 : 5
         c.showsCursor = false      // the real cursor is drawn above our overlay by the system
@@ -175,6 +184,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Called with stateLock held.
     private func resetHistory() {
         generation &+= 1
+        last?.aux?.releaseAnalysisInputs()
         last = nil
         store.clear()
     }
@@ -255,20 +265,45 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             displayTime = Double(ticks) * Self.ticksToSeconds
         }
 
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        var cvTexture: CVMetalTexture?
-        let rc = CVMetalTextureCacheCreateTextureFromImage(
-            nil, textureCache, pixelBuffer, nil, .bgra8Unorm, width, height, 0, &cvTexture)
-        guard rc == kCVReturnSuccess, let cvTexture, let texture = CVMetalTextureGetTexture(cvTexture) else { return }
-        defer { withExtendedLifetime(cvTexture) {} }
+        let input: FlowInput
+        let cvTexture: CVMetalTexture
+        let cvChroma: CVMetalTexture?
+        switch CVPixelBufferGetPixelFormatType(pixelBuffer) {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+            guard flow != nil, CVPixelBufferGetPlaneCount(pixelBuffer) >= 2,
+                  let (y, yWrapper) = wrap(pixelBuffer, as: .r8Unorm, plane: 0),
+                  let (cbcr, chromaWrapper) = wrap(pixelBuffer, as: .rg8Unorm, plane: 1) else { return }
+            let attachment = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil)
+            let is601 = attachment.map { CFEqual($0, kCVImageBufferYCbCrMatrix_ITU_R_601_4) } ?? false
+            let location = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferChromaLocationTopFieldKey, nil)
+            let isLeft = location.map {
+                CFEqual($0, kCVImageBufferChromaLocation_Left)
+                    || CFEqual($0, kCVImageBufferChromaLocation_TopLeft)
+                    || CFEqual($0, kCVImageBufferChromaLocation_BottomLeft)
+            } ?? false
+            input = .nv12(y: y, cbcr: cbcr, matrix: is601 ? .bt601Full : .bt709Full,
+                          chromaLocation: isLeft ? .left : .center)
+            cvTexture = yWrapper
+            cvChroma = chromaWrapper
+        case kCVPixelFormatType_32BGRA:
+            guard let (texture, wrapper) = wrap(pixelBuffer, as: .bgra8Unorm) else { return }
+            input = .bgra(texture)
+            cvTexture = wrapper
+            cvChroma = nil
+        default:
+            return
+        }
+        defer { withExtendedLifetime((pixelBuffer, cvTexture, cvChroma)) {} }
 
         stats.recordDelivery()
         var changeMask: MTLTexture?
         var changedFraction = 1.0
-        if let prev {
-            let (changed, mask) = detector.compare(prev.aux?.copy ?? prev.texture, texture)
-            if let mask { changedFraction = Double(changed) / Double(mask.width * mask.height) }
+        var previousAux: FrameAux?
+        if let prev, let (changed, mask) = compare(input, to: prev) {
+            if let mask {
+                changedFraction = Double(changed) / Double(mask.width * mask.height)
+                previousAux = prev.aux
+            }
             if changed == 0 {
                 if let mask { detector.recycle(mask) }
                 return   // duplicate of the last new frame
@@ -279,7 +314,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         var aux: FrameAux?
         var flowGroup: DispatchGroup?
         let neural = neuralEnabled ? self.neural : nil
-        let prevSmall = neural == nil ? nil : prev?.aux?.small
+        let prevSmall = neural == nil ? nil : previousAux?.small
         var reservedInference = false
         defer {
             if reservedInference { inferenceLock.withLock { inferenceBusy = false } }
@@ -295,11 +330,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                         return true
                     }
                 }
-                (a, flowGroup) = flow.processPipelined(frame: texture, prev: prev?.aux, changeMask: changeMask,
+                (a, flowGroup) = flow.processPipelined(frame: input, prev: previousAux, changeMask: changeMask,
                                                        neural: neural, subpixel: !reservedInference,
                                                        onFlowComplete: stats.recordFlow(gpuSeconds:))
             } else {
-                let (result, gpuSeconds) = flow.process(frame: texture, prev: prev?.aux, changeMask: changeMask)
+                let (result, gpuSeconds) = flow.process(frame: input, prev: previousAux, changeMask: changeMask)
                 a = result
                 stats.recordFlow(gpuSeconds: gpuSeconds)
             }
@@ -311,27 +346,30 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
         if let changeMask { detector.recycle(changeMask) }
 
-        frameIndex += 1
+        let nextIndex = frameIndex + 1
         let frame: CapturedFrame
         if let copy = aux?.copy {
-            frame = CapturedFrame(index: frameIndex, pixelBuffer: nil, cvTexture: nil,
+            frame = CapturedFrame(index: nextIndex, pixelBuffer: nil, cvTexture: nil,
                                   texture: copy, displayTime: displayTime, arrivalTime: arrival, aux: aux)
-        } else {
-            frame = CapturedFrame(index: frameIndex, pixelBuffer: pixelBuffer, cvTexture: cvTexture,
+        } else if case .bgra(let texture) = input {
+            frame = CapturedFrame(index: nextIndex, pixelBuffer: pixelBuffer, cvTexture: cvTexture,
                                   texture: texture, displayTime: displayTime, arrivalTime: arrival, aux: aux)
+        } else {
+            return  // A failed NV12 conversion has no BGRA frame to publish.
         }
         guard stateLock.withLock({
             guard self.generation == generation else { return false }
+            frameIndex = nextIndex
             last = frame
             return true
         }) else { return }
+        // Diff and analysis have consumed these planes. In-flight classic flow retains its inputs.
+        prev?.aux?.releaseAnalysisInputs()
 
         guard self.neural != nil, let a = aux else {
-            prev?.aux?.releaseAnalysisInputs()
             publish(frame, generation: generation)
             return
         }
-        let prevAux = prev?.aux
         let pendingFlow = flowGroup
         let inference = DispatchGroup()
         // Keep the downscale for the next frame, but leave tiny changes to classic flow.
@@ -361,8 +399,32 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         publicationQueue.async {
             inference.wait()
             pendingFlow?.wait()
-            prevAux?.releaseAnalysisInputs()
             self.publish(frame, generation: generation)
+        }
+    }
+
+    private func wrap(_ buffer: CVPixelBuffer, as format: MTLPixelFormat, plane: Int? = nil)
+        -> (MTLTexture, CVMetalTexture)? {
+        let width = plane.map { CVPixelBufferGetWidthOfPlane(buffer, $0) } ?? CVPixelBufferGetWidth(buffer)
+        let height = plane.map { CVPixelBufferGetHeightOfPlane(buffer, $0) } ?? CVPixelBufferGetHeight(buffer)
+        var wrapper: CVMetalTexture?
+        let rc = CVMetalTextureCacheCreateTextureFromImage(
+            nil, textureCache, buffer, nil, format, width, height, plane ?? 0, &wrapper)
+        guard rc == kCVReturnSuccess, let wrapper, let texture = CVMetalTextureGetTexture(wrapper) else { return nil }
+        return (texture, wrapper)
+    }
+
+    private func compare(_ input: FlowInput, to prev: CapturedFrame) -> (Int, MTLTexture?)? {
+        switch input {
+        case .bgra(let texture):
+            guard prev.aux?.nv12Color == nil else { return nil }
+            return detector.compare(prev.aux?.copy ?? prev.texture, texture)
+        case .nv12(let y, let cbcr, let matrix, let location):
+            guard let prevColor = prev.aux?.nv12Color, prevColor == (matrix, location),
+                  let planes = prev.aux?.retainNV12() else { return nil }
+            return withExtendedLifetime(planes.token) {
+                detector.compareNV12(yA: planes.y, cbcrA: planes.cbcr, yB: y, cbcrB: cbcr)
+            }
         }
     }
 
