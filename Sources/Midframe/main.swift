@@ -62,6 +62,8 @@ struct Options {
     var renderScale = 1.0
     var modeName: String { multiplier == 0 ? "auto" : "\(multiplier)x" }
     var showHUD = true
+    var hudStyle: HUDStyle = .compact
+    var hudCorner: HUDCorner = .topLeft
     var logStats = false
 }
 
@@ -89,6 +91,8 @@ OPTIONS:
   --show-flow                       Tint generated frames by motion direction/magnitude
   --half-res                        Process at half resolution (~4x less GPU, softer image;
                                     not available for games)
+  --hud-style <compact|detailed>    Stats overlay style (default: compact)
+  --hud-corner <tl|tr|bl|br>        Stats overlay corner (default: tl)
   --no-hud                          Hide the stats overlay
   --log                             Print stats to stdout every 0.5 s
   -h, --help                        Show this help
@@ -111,6 +115,19 @@ func parseArgs() -> Options {
             print(usage); exit(0)
         case "--no-hud":
             opts.showHUD = false
+        case "--hud-style":
+            guard let a = args.first, let style = HUDStyle(rawValue: a) else {
+                fail("--hud-style expects compact or detailed")
+            }
+            args.removeFirst()
+            opts.hudStyle = style
+        case "--hud-corner":
+            let corners: [String: HUDCorner] = ["tl": .topLeft, "tr": .topRight, "bl": .bottomLeft, "br": .bottomRight]
+            guard let a = args.first, let corner = corners[a] else {
+                fail("--hud-corner expects tl, tr, bl or br")
+            }
+            args.removeFirst()
+            opts.hudCorner = corner
         case "--log":
             opts.logStats = true
         case "--mode":

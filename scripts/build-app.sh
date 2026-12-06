@@ -31,8 +31,17 @@ if [[ -z "${SIGN_IDENTITY:-}" && -f "$LOCAL_KEYCHAIN" ]]; then
 fi
 
 echo "==> Building release binary"
-swift build -c release --arch arm64
+SDK_VER="$(xcrun --show-sdk-version)"
+swift build -c release --arch arm64 \
+    -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VER"
 BIN="$(swift build -c release --arch arm64 --show-bin-path)/Midframe"
+if [[ "${SDK_VER%%.*}" -ge 26 ]]; then
+    if ! BIN_SDK="$(vtool -show-build "$BIN" | awk '$1 == "sdk" {print $2}')" ||
+        [[ "${BIN_SDK%%.*}" -lt 26 ]]; then
+        echo "error: Midframe has SDK stamp ${BIN_SDK:-missing} with macOS SDK $SDK_VER. Liquid Glass requires a stamp of 26.0 or newer." >&2
+        exit 1
+    fi
+fi
 
 echo "==> Rendering icon"
 mkdir -p build
