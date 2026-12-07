@@ -60,35 +60,77 @@ final class QualityGate {
     }
 
     func evaluate(prevLuma: MTLTexture, curLuma: MTLTexture, flowA: MTLTexture, flowB: MTLTexture,
-                  neuralFlow: MTLTexture?, changeMask: MTLTexture?, changedFraction _: Double,
+                  neuralFlow: MTLTexture?, changeMask: MTLTexture?, changedFraction: Double,
                   hasDominantMotion: Bool, content: ContentType) -> Assessment {
+        // Every requested gate evaluation produces an assessment, including on GPU failure.
+        evaluateAndTrackHUD(hudTracker: nil, prevLuma: prevLuma, curLuma: curLuma, flowA: flowA, flowB: flowB,
+                            neuralFlow: neuralFlow, changeMask: changeMask, changedFraction: changedFraction,
+                            hasDominantMotion: hasDominantMotion, content: content, evaluateGate: true).assessment!
+    }
+
+    /// Runs both passes on the gate's queue. On cuts, omit the classic flow and set `evaluateGate` to false.
+    /// The caller owns any returned HUD mask and returns it to the tracker's pool.
+    func evaluateAndTrackHUD(hudTracker: HUDMaskTracker?, prevLuma: MTLTexture, curLuma: MTLTexture,
+                             flowA: MTLTexture?, flowB: MTLTexture?, neuralFlow: MTLTexture?,
+                             changeMask: MTLTexture?, changedFraction: Double, hasDominantMotion: Bool,
+                             content: ContentType, evaluateGate: Bool) -> (assessment: Assessment?, hudMask: MTLTexture?) {
         lock.withLock {
-            guard let sums = measure(prevLuma: prevLuma, curLuma: curLuma, flowA: flowA, flowB: flowB,
-                                     neuralFlow: neuralFlow, changeMask: changeMask,
-                                     lumaTolerance: 0.08 * content.matchTolerance) else {
-                // A failed measurement interrupts a clean streak and preserves the current gate.
-                let shouldGate = hysteresis.update(rawGate: hysteresis.isGated)
-                return Assessment(shouldGate: shouldGate, isFadeOrFlash: false, meanLumaDelta: 0,
-                                  lowConfidenceFraction: 0)
+            // Fused calls always acquire the gate lock before the tracker lock.
+            hudTracker?.lock.lock()
+            defer { hudTracker?.lock.unlock() }
+
+            var commandBuffer: MTLCommandBuffer?
+            func getCommandBuffer() -> MTLCommandBuffer? {
+                if commandBuffer == nil { commandBuffer = queue.makeCommandBuffer() }
+                return commandBuffer
             }
-            let blockCount = prevLuma.width * prevLuma.height
-            let lumaDelta = Float(abs(Int64(sums.y) - Int64(sums.x))) / (1024 * Float(blockCount))
-            let fraction = sums.z > 0 ? Float(sums.w) / Float(sums.z) : 0
-            let fadeOrFlash = lumaDelta > 0.25
-                || (lumaDelta > 0.14 && (!hasDominantMotion || fraction > 0.20))
-            let lowConfidence = sums.z >= 32 && fraction > (content == .games ? 0.35 : 0.45)
-            let shouldGate = hysteresis.update(rawGate: lowConfidence || fadeOrFlash)
-            return Assessment(shouldGate: shouldGate, isFadeOrFlash: fadeOrFlash, meanLumaDelta: lumaDelta,
-                              lowConfidenceFraction: fraction)
+
+            var measured = false
+            if evaluateGate, let flowA, let flowB {
+                measured = encodeMeasurement(prevLuma: prevLuma, curLuma: curLuma, flowA: flowA, flowB: flowB,
+                                             neuralFlow: neuralFlow, changeMask: changeMask,
+                                             lumaTolerance: 0.08 * content.matchTolerance, on: getCommandBuffer)
+            }
+            let hudUpdate = hudTracker?.encodeUpdate(prevLuma: prevLuma, curLuma: curLuma, changeMask: changeMask,
+                                                     changedFraction: changedFraction,
+                                                     hasDominantMotion: hasDominantMotion, on: getCommandBuffer)
+            var completed = false
+            if let commandBuffer, measured || hudUpdate != nil {
+                completed = completeQualityCommands(commandBuffer)
+            }
+            let sums = measured && completed ? counters.contents().load(as: SIMD4<UInt32>.self) : nil
+            let assessment = evaluateGate ? assess(sums, on: prevLuma, hasDominantMotion: hasDominantMotion,
+                                                   content: content) : nil
+            let hudMask = hudUpdate.flatMap { hudTracker?.finishUpdate($0, completed: completed) }
+            return (assessment, hudMask)
         }
     }
 
-    private func measure(prevLuma: MTLTexture, curLuma: MTLTexture, flowA: MTLTexture, flowB: MTLTexture,
-                         neuralFlow: MTLTexture?, changeMask: MTLTexture?,
-                         lumaTolerance: Float) -> SIMD4<UInt32>? {
+    private func assess(_ sums: SIMD4<UInt32>?, on grid: MTLTexture,
+                        hasDominantMotion: Bool, content: ContentType) -> Assessment {
+        guard let sums else {
+            // A failed measurement interrupts a clean streak and preserves the current gate.
+            let shouldGate = hysteresis.update(rawGate: hysteresis.isGated)
+            return Assessment(shouldGate: shouldGate, isFadeOrFlash: false, meanLumaDelta: 0,
+                              lowConfidenceFraction: 0)
+        }
+        let blockCount = grid.width * grid.height
+        let lumaDelta = Float(abs(Int64(sums.y) - Int64(sums.x))) / (1024 * Float(blockCount))
+        let fraction = sums.z > 0 ? Float(sums.w) / Float(sums.z) : 0
+        let fadeOrFlash = lumaDelta > 0.25
+            || (lumaDelta > 0.14 && (!hasDominantMotion || fraction > 0.20))
+        let lowConfidence = sums.z >= 32 && fraction > (content == .games ? 0.35 : 0.45)
+        let shouldGate = hysteresis.update(rawGate: lowConfidence || fadeOrFlash)
+        return Assessment(shouldGate: shouldGate, isFadeOrFlash: fadeOrFlash, meanLumaDelta: lumaDelta,
+                          lowConfidenceFraction: fraction)
+    }
+
+    private func encodeMeasurement(prevLuma: MTLTexture, curLuma: MTLTexture, flowA: MTLTexture, flowB: MTLTexture,
+                                   neuralFlow: MTLTexture?, changeMask: MTLTexture?, lumaTolerance: Float,
+                                   on commandBuffer: () -> MTLCommandBuffer?) -> Bool {
         guard sameGrid(prevLuma, curLuma), sameGrid(prevLuma, flowA), sameGrid(prevLuma, flowB),
               changeMask.map({ sameGrid(prevLuma, $0) }) ?? true,
-              let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else { return nil }
+              let enc = commandBuffer()?.makeComputeCommandEncoder() else { return false }
         var params = Params(lumaTolerance: lumaTolerance, hasNeuralFlow: neuralFlow == nil ? 0 : 1,
                             hasChangeMask: changeMask == nil ? 0 : 1)
         counters.contents().storeBytes(of: SIMD4<UInt32>.zero, as: SIMD4<UInt32>.self)
@@ -103,20 +145,23 @@ final class QualityGate {
         enc.setBytes(&params, length: MemoryLayout<Params>.stride, index: 1)
         dispatchQualityGrid(enc, pipeline, prevLuma)
         enc.endEncoding()
-        cmd.commit()
-        cmd.waitUntilCompleted()
-        guard cmd.status == .completed else { return nil }
-        return counters.contents().load(as: SIMD4<UInt32>.self)
+        return true
     }
 }
 
 /// Tracks screen-space overlays through consecutive pairs with dominant scene motion.
 final class HUDMaskTracker {
+    fileprivate struct PendingUpdate {
+        let previous: MTLTexture
+        let next: MTLTexture
+        let mask: MTLTexture
+    }
+
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pool: TexturePool
     private let pipeline: MTLComputePipelineState
-    private let lock = NSLock()
+    fileprivate let lock = NSLock()
     private var streak: (previous: MTLTexture, next: MTLTexture)?
     private var hasPreviousStreak = false
     private var skippedFrames = 0
@@ -142,60 +187,72 @@ final class HUDMaskTracker {
     func update(prevLuma: MTLTexture, curLuma: MTLTexture, changeMask: MTLTexture?,
                 changedFraction: Double, hasDominantMotion: Bool) -> MTLTexture? {
         lock.withLock {
-            if let streak, !sameGrid(streak.previous, curLuma) {
-                self.streak = nil
-                hasPreviousStreak = false
-                skippedFrames = 0
+            var commandBuffer: MTLCommandBuffer?
+            let pending = encodeUpdate(prevLuma: prevLuma, curLuma: curLuma, changeMask: changeMask,
+                                       changedFraction: changedFraction, hasDominantMotion: hasDominantMotion) {
+                commandBuffer = queue.makeCommandBuffer()
+                return commandBuffer
             }
-            guard sameGrid(prevLuma, curLuma), changeMask.map({ sameGrid(curLuma, $0) }) ?? true else {
-                hasPreviousStreak = false
-                skippedFrames = 0
-                return nil
-            }
-            guard hasDominantMotion, changedFraction > 0.20 else {
-                skippedFrames = min(skippedFrames + 1, 16)
-                if skippedFrames == 16 { hasPreviousStreak = false }
-                return nil
-            }
-            skippedFrames = 0
-            let w = curLuma.width, h = curLuma.height
-            if streak == nil {
-                // Separate read and write textures keep the streak valid until a dispatch succeeds.
-                let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm,
-                                                                   width: w, height: h, mipmapped: false)
-                desc.usage = [.shaderRead, .shaderWrite]
-                desc.storageMode = .private
-                if let previous = device.makeTexture(descriptor: desc), let next = device.makeTexture(descriptor: desc) {
-                    streak = (previous, next)
-                }
-            }
-            guard let streak, let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else {
-                hasPreviousStreak = false
-                return nil
-            }
-            let mask = pool.make(w, h, .r8Unorm)
-            var flags = SIMD2<UInt32>(changeMask == nil ? 0 : 1, hasPreviousStreak ? 1 : 0)
-            enc.setComputePipelineState(pipeline)
-            enc.setTexture(prevLuma, index: 0)
-            enc.setTexture(curLuma, index: 1)
-            enc.setTexture(changeMask ?? prevLuma, index: 2)
-            enc.setTexture(streak.previous, index: 3)
-            enc.setTexture(streak.next, index: 4)
-            enc.setTexture(mask, index: 5)
-            enc.setBytes(&flags, length: MemoryLayout<SIMD2<UInt32>>.size, index: 0)
-            dispatchQualityGrid(enc, pipeline, curLuma)
-            enc.endEncoding()
-            cmd.commit()
-            cmd.waitUntilCompleted()
-            guard cmd.status == .completed else {
-                hasPreviousStreak = false
-                pool.recycle(mask)
-                return nil
-            }
-            self.streak = (streak.next, streak.previous)
-            hasPreviousStreak = true
-            return mask
+            guard let pending, let commandBuffer else { return nil }
+            return finishUpdate(pending, completed: completeQualityCommands(commandBuffer))
         }
+    }
+
+    // The caller holds the tracker lock through encoding, GPU completion, and finishUpdate.
+    fileprivate func encodeUpdate(prevLuma: MTLTexture, curLuma: MTLTexture, changeMask: MTLTexture?,
+                                  changedFraction: Double, hasDominantMotion: Bool,
+                                  on commandBuffer: () -> MTLCommandBuffer?) -> PendingUpdate? {
+        if let streak, !sameGrid(streak.previous, curLuma) {
+            self.streak = nil
+            hasPreviousStreak = false
+            skippedFrames = 0
+        }
+        guard sameGrid(prevLuma, curLuma), changeMask.map({ sameGrid(curLuma, $0) }) ?? true else {
+            hasPreviousStreak = false
+            skippedFrames = 0
+            return nil
+        }
+        guard hasDominantMotion, changedFraction > 0.20 else {
+            skippedFrames = min(skippedFrames + 1, 16)
+            if skippedFrames == 16 { hasPreviousStreak = false }
+            return nil
+        }
+        let w = curLuma.width, h = curLuma.height
+        if streak == nil {
+            // Separate read and write textures keep the streak valid until a dispatch succeeds.
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm,
+                                                               width: w, height: h, mipmapped: false)
+            desc.usage = [.shaderRead, .shaderWrite]
+            desc.storageMode = .private
+            if let previous = device.makeTexture(descriptor: desc), let next = device.makeTexture(descriptor: desc) {
+                streak = (previous, next)
+            }
+        }
+        guard let streak, let enc = commandBuffer()?.makeComputeCommandEncoder() else { return nil }
+        let mask = pool.make(w, h, .r8Unorm)
+        var flags = SIMD2<UInt32>(changeMask == nil ? 0 : 1, hasPreviousStreak ? 1 : 0)
+        enc.setComputePipelineState(pipeline)
+        enc.setTexture(prevLuma, index: 0)
+        enc.setTexture(curLuma, index: 1)
+        enc.setTexture(changeMask ?? prevLuma, index: 2)
+        enc.setTexture(streak.previous, index: 3)
+        enc.setTexture(streak.next, index: 4)
+        enc.setTexture(mask, index: 5)
+        enc.setBytes(&flags, length: MemoryLayout<SIMD2<UInt32>>.size, index: 0)
+        dispatchQualityGrid(enc, pipeline, curLuma)
+        enc.endEncoding()
+        return PendingUpdate(previous: streak.previous, next: streak.next, mask: mask)
+    }
+
+    fileprivate func finishUpdate(_ pending: PendingUpdate, completed: Bool) -> MTLTexture? {
+        guard completed else {
+            pool.recycle(pending.mask)
+            return nil
+        }
+        streak = (pending.next, pending.previous)
+        hasPreviousStreak = true
+        skippedFrames = 0
+        return pending.mask
     }
 }
 
@@ -203,10 +260,25 @@ private func sameGrid(_ a: MTLTexture, _ b: MTLTexture) -> Bool {
     a.width == b.width && a.height == b.height
 }
 
+private let qualityLibraryLock = NSLock()
+private var qualityLibraries: [ObjectIdentifier: MTLLibrary] = [:]
+
 private func makeQualityPipeline(_ device: MTLDevice, _ name: String) throws -> MTLComputePipelineState {
-    let library = try device.makeLibrary(source: qualityShaderSource, options: nil)
+    let library = try qualityLibraryLock.withLock {
+        let id = ObjectIdentifier(device)
+        if let library = qualityLibraries[id] { return library }
+        let library = try device.makeLibrary(source: qualityShaderSource, options: nil)
+        qualityLibraries[id] = library
+        return library
+    }
     guard let kernel = library.makeFunction(name: name) else { throw FGError("\(name) missing") }
     return try device.makeComputePipelineState(function: kernel)
+}
+
+private func completeQualityCommands(_ commandBuffer: MTLCommandBuffer) -> Bool {
+    commandBuffer.commit()
+    commandBuffer.waitUntilCompleted()
+    return commandBuffer.status == .completed
 }
 
 private func dispatchQualityGrid(_ encoder: MTLComputeCommandEncoder, _ pipeline: MTLComputePipelineState,

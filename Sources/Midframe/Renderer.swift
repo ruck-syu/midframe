@@ -1,6 +1,30 @@
 import Metal
 import QuartzCore
 
+enum DebugView: String, CaseIterable, Codable, Identifiable {
+    case off, flow, branch, kind
+
+    var id: String { rawValue }
+
+    var mode: Int32 {
+        switch self {
+        case .off: return 0
+        case .flow: return 1
+        case .branch: return 2
+        case .kind: return 3
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .flow: return "Motion Tint"
+        case .branch: return "Branch Map"
+        case .kind: return "Classic Kind"
+        }
+    }
+}
+
 /// Draws either a single source frame or a motion-compensated in-between frame.
 final class Renderer {
     let device: MTLDevice
@@ -554,11 +578,12 @@ final class Renderer {
         half3 c = half3(0.0h);
         int branch = 0;
         int refinedCorner = -1;
+        half4 activeN = half4(0.0h);
         float2 v = float2(0.0);
         if (!isStatic) {
             float2 q;
-            half4 n = midpointFlow(in.uv, t, px, P.scale, N, s, q);
-            float2 fa = float2(n.xy) * P.scale, fb = float2(n.zw) * P.scale;
+            activeN = midpointFlow(in.uv, t, px, P.scale, N, s, q);
+            float2 fa = float2(activeN.xy) * P.scale, fb = float2(activeN.zw) * P.scale;
             v = fb - fa;
             float2 xa = q + fa * px, xb = q + fb * px;
             bool validA = inFrame(xa, px), validB = inFrame(xb, px);
@@ -604,6 +629,7 @@ final class Renderer {
                         if (dc >= bestDiff) continue;
                         bestDiff = dc;
                         refinedCorner = i;
+                        activeN = nc;
                         bestQ = qc;
                         v = vc;
                         xa = xac;
@@ -735,6 +761,34 @@ final class Renderer {
             }
             if (debug == 2) return half4(1.0, 0.6, 0.0, 1.0);
             return half4(t < 0.5 ? A.sample(s, in.uv - t * g * px).rgb : B.sample(s, in.uv + (1.0 - t) * g * px).rgb, 1.0);
+        }
+
+        // Use the same nearest frame across the output and carry it along dominant motion.
+        if (branch == 0 && agree > 0.14h * tol) {
+            float bidirErr = length(float2(activeN.xy) + float2(activeN.zw));
+            half bidirBad = clamp(half((bidirErr - 1.5) / 3.5), 0.0h, 1.0h);
+            half agreeBad = clamp((agree - 0.14h * tol) / (0.22h * tol), 0.0h, 1.0h);
+            half conf = 1.0h - (bidirBad * agreeBad);
+            if (debug == 2 && conf < 0.5h) return half4(1.0h, 0.25h, 0.75h, 1.0h);
+            if (conf < 0.999h) {
+                half3 nearest = t < 0.5 ? a0 : b0;
+                float2 g = float2(0.0);
+                float bd = 12.0;
+                for (int k = 0; k < gc; k++) {
+                    float2 motion = globals[k];
+                    if (length(motion) < 0.5) continue;
+                    float d = length(v - motion);
+                    if (d < bd || length(g) < 0.5) {
+                        bd = min(bd, d);
+                        g = motion;
+                    }
+                }
+                if (length(g) >= 0.5) {
+                    float2 fbUV = t < 0.5 ? in.uv - t * g * px : in.uv + (1.0 - t) * g * px;
+                    if (inFrame(fbUV, px)) nearest = t < 0.5 ? A.sample(s, fbUV).rgb : B.sample(s, fbUV).rgb;
+                }
+                c = mix(nearest, c, conf);
+            }
         }
 
         if (debug == 2) return branch == 1 ? half4(0.2, 0.4, 1.0, 1.0) : (branch == 2 ? half4(1.0, 0.0, 1.0, 1.0) : half4(0.0, 0.6, 0.0, 1.0));
@@ -871,7 +925,7 @@ final class Renderer {
     }
 
     func encode(_ job: Job, into target: MTLTexture, cmd: MTLCommandBuffer, debugFlow: Bool = false, debugMode: Int32? = nil) {
-        let debug = debugMode ?? (debugFlow ? 1 : 0)
+        let debug = debugMode ?? (debugFlow ? DebugView.flow : .off).mode
         let content = self.content
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = target
