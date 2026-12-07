@@ -406,19 +406,24 @@ struct SettingsView: View {
                 rowDivider
 
                 settingsRow {
-                    Toggle(isOn: $model.halfResolution) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Half resolution")
-                            Text(model.content == .games
-                                 ? "Games use native resolution."
-                                 : "Reduces GPU load with a softer image.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent("Resolution Scale") {
+                            Picker("Resolution Scale", selection: $model.renderScale) {
+                                ForEach(RenderScale.allCases) { scale in
+                                    Text(scale.label).tag(scale)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .labelsHidden()
+                            .controlSize(.small)
                         }
+                        Text(model.content == .games
+                             ? "On Retina, 75% renders 44% fewer pixels. Try 67% for demanding games."
+                             : "Lower scales reduce GPU load with a softer image.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .disabled(model.content == .games)
                     .padding(.vertical, 3)
                 }
 

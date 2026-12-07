@@ -6,12 +6,49 @@ import SwiftUI
 extension ContentType: Codable {}
 extension Engine: Codable {}
 
+enum RenderScale: String, CaseIterable, Codable, Identifiable {
+    case native = "1.0"
+    case quality = "0.75"
+    case performance = "0.67"
+    case half = "0.5"
+
+    var id: String { rawValue }
+
+    var factor: Double {
+        switch self {
+        case .native: 1.0
+        case .quality: 0.75
+        case .performance: 0.67
+        case .half: 0.5
+        }
+    }
+
+    var shortLabel: String { "\(Int((factor * 100).rounded()))%" }
+
+    var label: String {
+        let name = switch self {
+        case .native: "Native"
+        case .quality: "Quality"
+        case .performance: "Performance"
+        case .half: "Half"
+        }
+        return "\(name) (\(shortLabel))"
+    }
+}
+
 struct AppProfile: Codable, Equatable {
     var content: ContentType
     var mode: AppModel.Mode
     var engine: Engine
     var halfResolution: Bool
+    var renderScale: RenderScale? = nil
     var autoStart: Bool = false
+
+    func effectiveRenderScale(isRetina: Bool) -> RenderScale {
+        if let renderScale { return renderScale }
+        if content == .games { return isRetina ? .quality : .native }
+        return halfResolution ? .half : .native
+    }
 }
 
 extension AppProfile {
@@ -21,6 +58,7 @@ extension AppProfile {
         mode = try container.decode(AppModel.Mode.self, forKey: .mode)
         engine = try container.decode(Engine.self, forKey: .engine)
         halfResolution = try container.decode(Bool.self, forKey: .halfResolution)
+        renderScale = try container.decodeIfPresent(RenderScale.self, forKey: .renderScale)
         autoStart = try container.decodeIfPresent(Bool.self, forKey: .autoStart) ?? false
     }
 }
@@ -69,6 +107,7 @@ final class AppModel: ObservableObject {
         let title: String
         let size: CGSize
         let onScreen: Bool
+        let backingScaleFactor: CGFloat?
         var id: CGWindowID { windowID }
     }
 
@@ -78,6 +117,7 @@ final class AppModel: ObservableObject {
         let name: String
         let pid: pid_t
         let windows: [TargetWindow]
+        let preferredWindowID: CGWindowID?
         let icon: NSImage?
         var id: String { key }
         var onCurrentDesktop: Bool { windows.contains { $0.onScreen } }
@@ -88,12 +128,14 @@ final class AppModel: ObservableObject {
         let name: String
         let size: CGSize
         let hz: Int
+        let backingScaleFactor: CGFloat?
         var id: CGDirectDisplayID { displayID }
     }
 
     private static let autoStartAppsDefaultsKey = "midframe.autoStartApps"
     private static let keepANEWarmDefaultsKey = "midframe.keepANEWarm"
     private static let dumpShortcutDefaultsKey = "midframe.shortcut.dump"
+    private static let renderScaleDefaultsKey = "midframe.renderScale"
     static let defaultDumpDirectory: URL = {
         let files = FileManager.default
         let pictures = files.urls(for: .picturesDirectory, in: .userDomainMask).first
@@ -112,6 +154,7 @@ final class AppModel: ObservableObject {
     private var sessionOperations = 0
     private var runningProfileKey: String?
     private var runningTarget: TargetSpec?
+    private var sessionTargetIsRetina: Bool?
     private var latestStats: Stats.Snapshot?
     private var fpsHistory: [(source: Double, output: Double)] = []
     private var lastTelemetryPublish: ContinuousClock.Instant?
@@ -155,8 +198,17 @@ final class AppModel: ObservableObject {
     @Published var engine: Engine {
         didSet { if oldValue != engine { profileSettingsDidChange() } }
     }
-    @Published var halfResolution: Bool {
-        didSet { if oldValue != halfResolution { profileSettingsDidChange() } }
+    @Published private var halfResolution: Bool
+    @Published private var profileRenderScale: RenderScale?
+    var renderScale: RenderScale {
+        get { currentProfile.effectiveRenderScale(isRetina: isCurrentTargetRetina) }
+        set {
+            let usesHalfResolution = newValue == .half
+            guard profileRenderScale != newValue || halfResolution != usesHalfResolution else { return }
+            profileRenderScale = newValue
+            halfResolution = usesHalfResolution
+            profileSettingsDidChange()
+        }
     }
     @Published var perAppProfilesEnabled: Bool {
         didSet {
@@ -294,13 +346,15 @@ final class AppModel: ObservableObject {
             content: ContentType(rawValue: defaults.string(forKey: "content") ?? "") ?? .games,
             mode: Mode(rawValue: defaults.integer(forKey: "mode")) ?? .auto,
             engine: Engine(rawValue: defaults.string(forKey: "engine") ?? "") ?? .neural,
-            halfResolution: defaults.bool(forKey: "halfResolution")
+            halfResolution: defaults.bool(forKey: "halfResolution"),
+            renderScale: defaults.string(forKey: Self.renderScaleDefaultsKey).flatMap(RenderScale.init(rawValue:))
         )
         self.defaultProfile = defaultProfile
         mode = defaultProfile.mode
         content = defaultProfile.content
         engine = defaultProfile.engine
         halfResolution = defaultProfile.halfResolution
+        profileRenderScale = defaultProfile.renderScale
 
         let decoder = JSONDecoder()
         let savedProfiles = defaults.data(forKey: "appProfiles")
@@ -418,7 +472,8 @@ final class AppModel: ObservableObject {
     }
 
     private var currentProfile: AppProfile {
-        AppProfile(content: content, mode: mode, engine: engine, halfResolution: halfResolution)
+        AppProfile(content: content, mode: mode, engine: engine,
+                   halfResolution: halfResolution, renderScale: profileRenderScale)
     }
 
     func resetCurrentProfile() {
@@ -456,6 +511,7 @@ final class AppModel: ObservableObject {
         if mode != profile.mode { mode = profile.mode }
         if engine != profile.engine { engine = profile.engine }
         if halfResolution != profile.halfResolution { halfResolution = profile.halfResolution }
+        if profileRenderScale != profile.renderScale { profileRenderScale = profile.renderScale }
         applyingProfile = false
         if running && key == runningProfileKey {
             scheduleRestart()
@@ -480,6 +536,7 @@ final class AppModel: ObservableObject {
         defaults.set(profile.mode.rawValue, forKey: "mode")
         defaults.set(profile.engine.rawValue, forKey: "engine")
         defaults.set(profile.halfResolution, forKey: "halfResolution")
+        defaults.set(profile.renderScale?.rawValue, forKey: Self.renderScaleDefaultsKey)
         scheduleRestart()
     }
 
@@ -643,6 +700,30 @@ final class AppModel: ObservableObject {
     var currentTargetApp: TargetApp? { apps.first { $0.key == selectedApp } }
     var currentTargetDisplay: TargetDisplay? { displays.first { $0.displayID == selectedDisplay } }
 
+    private var isCurrentTargetRetina: Bool {
+        if let sessionTargetIsRetina { return sessionTargetIsRetina }
+
+        let scale: CGFloat?
+        switch targetKind {
+        case .app:
+            let app = currentTargetApp
+            let windowID = selectedWindow == 0 ? app?.preferredWindowID : selectedWindow
+            scale = app?.windows.first { $0.windowID == windowID }?.backingScaleFactor
+        case .display:
+            scale = currentTargetDisplay?.backingScaleFactor
+        }
+        return isRetina(backingScaleFactor: scale)
+    }
+
+    private func isRetina(backingScaleFactor: CGFloat?) -> Bool {
+        (backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0) >= 2.0
+    }
+
+    private func screen(forWindowFrame frame: CGRect) -> NSScreen? {
+        let cocoaFrame = Targeting.cocoaRect(fromCG: frame)
+        return NSScreen.screens.first { $0.frame.intersects(cocoaFrame) }
+    }
+
     private func updateTargetPolling() {
         guard shouldPollTargets else {
             pollTask?.cancel()
@@ -704,7 +785,11 @@ final class AppModel: ObservableObject {
                         ($0.isOnScreen ? 0 : 1, -$0.frame.width * $0.frame.height, $0.windowID)
                             < ($1.isOnScreen ? 0 : 1, -$1.frame.width * $1.frame.height, $1.windowID)
                     }
-                    .map { TargetWindow(windowID: $0.windowID, title: $0.title ?? "", size: $0.frame.size, onScreen: $0.isOnScreen) }
+                    .map {
+                        TargetWindow(windowID: $0.windowID, title: $0.title ?? "", size: $0.frame.size,
+                                     onScreen: $0.isOnScreen,
+                                     backingScaleFactor: screen(forWindowFrame: $0.frame)?.backingScaleFactor)
+                    }
                 let pid = v.app.processID
                 let icon: NSImage?
                 if let previous = previousApps[key], previous.pid == pid {
@@ -713,7 +798,8 @@ final class AppModel: ObservableObject {
                     icon = NSRunningApplication(processIdentifier: pid)?.icon?.copy() as? NSImage
                     icon?.size = NSSize(width: 16, height: 16)
                 }
-                return TargetApp(key: key, name: Targeting.appName(v.app), pid: pid, windows: wins, icon: icon)
+                return TargetApp(key: key, name: Targeting.appName(v.app), pid: pid, windows: wins,
+                                 preferredWindowID: Targeting.preferredWindow(v.windows)?.windowID, icon: icon)
             }
             .sorted {
                 let order = $0.name.localizedCaseInsensitiveCompare($1.name)
@@ -729,7 +815,8 @@ final class AppModel: ObservableObject {
                 let screen = Targeting.screen(for: d)
                 return TargetDisplay(displayID: d.displayID, name: screen?.localizedName ?? "Display \(d.displayID)",
                                      size: CGSize(width: d.width, height: d.height),
-                                     hz: screen?.maximumFramesPerSecond ?? 60)
+                                     hz: screen?.maximumFramesPerSecond ?? 60,
+                                     backingScaleFactor: screen?.backingScaleFactor)
             }
             if newDisplays != displays { displays = newDisplays }
             if currentTargetDisplay == nil {
@@ -841,8 +928,6 @@ final class AppModel: ObservableObject {
         options.content = profile.content
         options.engine = profile.engine
         options.hdrMode = hdrMode
-        // Games always run at native resolution.
-        options.renderScale = (profile.halfResolution && profile.content != .games) ? 0.5 : 1.0
 
         do {
             let target = try await Targeting.resolve(spec)
@@ -851,6 +936,12 @@ final class AppModel: ObservableObject {
                case .display(let display, _) = target, display.displayID != expectedID {
                 throw FGError("The selected display is no longer available")
             }
+            let targetScreen: NSScreen? = switch target {
+            case .window(let window): screen(forWindowFrame: window.frame)
+            case .display(_, let displayScreen): displayScreen
+            }
+            let targetIsRetina = isRetina(backingScaleFactor: targetScreen?.backingScaleFactor)
+            options.renderScale = profile.effectiveRenderScale(isRetina: targetIsRetina).factor
             options.showHUD = showHUD
             options.hudStyle = hudStyle
             options.hudCorner = hudCorner
@@ -879,6 +970,7 @@ final class AppModel: ObservableObject {
                 throw error
             }
             guard generation == sessionGeneration, session === s else { return }
+            sessionTargetIsRetina = targetIsRetina
             running = true
             updateStatus(.running, "Running on \(s.targetDescription) · \(profile.content.label) · \(profile.mode.label) · \(profile.engine.label)")
         } catch {
@@ -912,6 +1004,7 @@ final class AppModel: ObservableObject {
     private func finishSession(_ kind: StatusKind, status: String) {
         runningTarget = nil
         runningProfileKey = nil
+        sessionTargetIsRetina = nil
         running = false
         isCapturingFrameDump = false
         dumpStatus = nil

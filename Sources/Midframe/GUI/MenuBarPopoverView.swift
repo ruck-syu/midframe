@@ -43,7 +43,8 @@ struct MenuBarPopoverView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
+        let scale = model.renderScale
+        return HStack(spacing: 8) {
             Image(systemName: "square.stack.3d.forward.dottedline")
                 .font(.system(size: 18, weight: .medium))
                 .accessibilityHidden(true)
@@ -54,6 +55,11 @@ struct MenuBarPopoverView: View {
             statusPill
                 .lineLimit(1)
                 .fixedSize()
+            if scale != .native {
+                infoPill("\(scale.shortLabel)", symbol: "arrow.up.left.and.arrow.down.right")
+                    .accessibilityLabel("Resolution Scale, \(scale.label)")
+                    .help("Resolution Scale: \(scale.label)")
+            }
             Spacer(minLength: 0)
             iconButton("Settings…", symbol: "gearshape", action: openSettings)
             iconButton("Quit Midframe", symbol: "power", action: quit)
@@ -135,10 +141,10 @@ struct MenuBarPopoverView: View {
                 if model.hasSavedProfileForCurrentTarget || showsAutoStart {
                     HStack(spacing: 6) {
                         if model.hasSavedProfileForCurrentTarget {
-                            targetBadge("Saved profile", symbol: "bookmark.fill")
+                            infoPill("Saved profile", symbol: "bookmark.fill")
                         }
                         if showsAutoStart {
-                            targetBadge("Auto", symbol: "bolt.fill")
+                            infoPill("Auto", symbol: "bolt.fill")
                                 .accessibilityLabel("Auto-start on launch")
                                 .help("Auto-start when app launches")
                         }
@@ -150,7 +156,7 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private func targetBadge(_ title: LocalizedStringKey, symbol: String) -> some View {
+    private func infoPill(_ title: LocalizedStringKey, symbol: String) -> some View {
         Label(title, systemImage: symbol)
             .font(.caption2.weight(.medium))
             .foregroundStyle(.secondary)
