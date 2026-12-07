@@ -73,7 +73,8 @@ final class GlobalMotion {
         var out: [SIMD2<Int32>] = []
         for i in 0..<maxTiles {
             let cx = Int(Double(w2) * fx[i]) - tileSize / 2, cy = Int(Double(h2) * fy[i]) - tileSize / 2
-            out.append(SIMD2(Int32(min(max(cx, 0), w2 - tileSize)), Int32(min(max(cy, 0), h2 - tileSize))))
+            let origin = SIMD2(Int32(min(max(cx, 0), w2 - tileSize)), Int32(min(max(cy, 0), h2 - tileSize)))
+            if !out.contains(origin) { out.append(origin) }
         }
         return out
     }

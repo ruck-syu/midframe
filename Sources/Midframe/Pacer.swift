@@ -20,6 +20,7 @@ struct Pacer {
     private var lastStarved = -Double.infinity
     private(set) var lockedRefresh: Double = 0
     private(set) var lockedSteps: Int = 0
+    private var lockedPhase: Double?
     private var lowerStepSince: Double?
     private var requirements: [(time: Double, ready: Double, lead: Double)] = []
     private var requirementsRefresh: Double = 0
@@ -73,6 +74,7 @@ struct Pacer {
     private mutating func resetLock() {
         lockedRefresh = 0
         lockedSteps = 0
+        lockedPhase = nil
         lowerStepSince = nil
     }
     private(set) var intervalPart: Double = 0
@@ -99,20 +101,18 @@ struct Pacer {
         }
         let elapsed = max(0, now - (lastUpdate ?? now))
         lastTarget = target
-        let previousRefresh = lockedRefresh
         lastUpdate = now
         lastInterval = interval
         if !steady { jitterMargin = max(0.0015, jitterMargin - elapsed * 0.001) }
-        lockedRefresh = 0
+        let nextRefresh: Double
         if qualifyCadence(refresh: refresh, times: times),
            multiplier == 0 || (multiplier >= 2 && cadenceMultiple % multiplier == 0) {
-            lockedRefresh = refresh
+            nextRefresh = refresh
+        } else {
+            nextRefresh = 0
         }
-        if lockedRefresh == 0 || abs(lockedRefresh - previousRefresh) > 1e-6 {
-            let nextRefresh = lockedRefresh
-            resetLock()
-            lockedRefresh = nextRefresh
-        }
+        if nextRefresh == 0 || abs(nextRefresh - lockedRefresh) > 1e-6 { resetLock() }
+        lockedRefresh = nextRefresh
         if lockedRefresh > 0 {
             intervalPart = Double(cadenceMultiple - sourceSteps) * refresh
         } else if multiplier >= 2 {
@@ -142,13 +142,16 @@ struct Pacer {
         if lockedRefresh > 0, let anchor = times.last {
             // Include the source grid phase: rounding the duration alone is insufficient when
             // capture and display timestamps have a fixed phase offset.
-            // Canonical positive phase survives anchor advances and floating-point modulo
-            // wraparound at exact vsyncs; neither should change the persistent step count.
             var phase = (target - anchor).truncatingRemainder(dividingBy: refresh)
             if phase < 0 { phase += refresh }
             if phase < refresh * 1e-6 || refresh - phase < refresh * 1e-6 { phase = 0 }
+            // Use the equivalent phase closest to the last tick across modulo wraparound.
+            let halfRefresh = 0.5 * refresh
+            if let previousPhase = lockedPhase {
+                phase = previousPhase + (phase - previousPhase).remainder(dividingBy: refresh)
+            }
             let requiredSteps = max(0, Int(ceil((wanted - phase) / refresh - 1e-6)))
-            if lockedSteps == 0 {
+            if lockedPhase == nil {
                 let currentSteps = steady && delay > 0 ? max(0, Int(((delay - phase) / refresh).rounded())) : 0
                 lockedSteps = max(requiredSteps, currentSteps)
                 lowerStepSince = nil
@@ -165,6 +168,15 @@ struct Pacer {
             } else {
                 lowerStepSince = nil
             }
+            // Re-center sustained drift by moving one refresh between phase and steps.
+            if phase < -halfRefresh {
+                phase += refresh
+                lockedSteps -= 1
+            } else if phase >= refresh + halfRefresh {
+                phase -= refresh
+                lockedSteps += 1
+            }
+            lockedPhase = phase
             delay = Double(lockedSteps) * refresh + phase
         } else if delay == 0 {
             delay = wanted

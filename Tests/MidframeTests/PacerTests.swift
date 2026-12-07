@@ -76,6 +76,79 @@ final class PacerTests: XCTestCase {
         }
     }
 
+    func testLockedDelayStaysContinuousAcrossZeroPhaseJitter() {
+        for (displayHz, jitter) in [(120, 0.00017), (60, 0.00025)] {
+            let refresh = 1.0 / Double(displayHz)
+            let interval = 2 * refresh
+            let readyLatency = 0.014
+            let firstMeasuredTick = 2 * displayHz
+            var pacer = Pacer(multiplier: 2)
+            var previousGridTick: Int?
+            var largestDelayChange = 0.0
+
+            for tick in 0..<(4 * displayHz) {
+                let phase = tick < firstMeasuredTick ? 0 : (tick.isMultiple(of: 2) ? jitter : -jitter)
+                let target = Double(tick) * refresh + phase
+                let now = target - refresh
+                let latest = Int(floor((now - readyLatency) / interval))
+                let times = ((latest - 4)...latest).map { Double($0) * interval }
+                let previousDelay = pacer.delay
+                let previousSteps = pacer.lockedSteps
+                pacer.updateDelay(interval: interval, readyLatency: readyLatency, now: now, target: target,
+                                  refresh: refresh, times: times)
+
+                guard tick >= firstMeasuredTick else { continue }
+                let context = "\(displayHz) Hz, tick \(tick)"
+                XCTAssertEqual(pacer.lockedRefresh, refresh, context)
+                XCTAssertEqual(pacer.lockedSteps, previousSteps, context)
+                largestDelayChange = max(largestDelayChange, abs(pacer.delay - previousDelay))
+                let gridTime = (target - pacer.delay) / refresh
+                let gridTick = Int(gridTime.rounded())
+                XCTAssertEqual(gridTime, Double(gridTick), accuracy: 1e-6, context)
+                if let previousGridTick {
+                    XCTAssertEqual(gridTick, previousGridTick + 1, context)
+                }
+                previousGridTick = gridTick
+            }
+
+            XCTAssertLessThan(largestDelayChange, 0.001, "\(displayHz) Hz")
+        }
+    }
+
+    func testLockedDelayTracksDriftAcrossARefresh() {
+        let refresh = 1.0 / 120
+        let interval = 2 * refresh
+        let driftStart = 3 * 120
+
+        for (driftPerTick, driftTicks) in [(-0.0001, 100), (0.0001, 150)] {
+            var pacer = Pacer(multiplier: 2, steady: true)
+            var initialDelay = 0.0
+            var initialSteps = 0
+
+            for tick in 0...(driftStart + driftTicks) {
+                // Let the peak readiness budget expire before drifting so no extra step is needed.
+                let readyLatency = tick < 2 * 120 ? 0.030 : 0.014
+                let phase = Double(max(0, tick - driftStart)) * driftPerTick
+                let target = Double(tick) * refresh + phase
+                let now = target - refresh
+                let latest = Int(floor((now - readyLatency) / interval))
+                let times = ((latest - 4)...latest).map { Double($0) * interval }
+                pacer.updateDelay(interval: interval, readyLatency: readyLatency, now: now, target: target,
+                                  refresh: refresh, times: times)
+
+                guard tick >= driftStart else { continue }
+                if tick == driftStart {
+                    initialDelay = pacer.delay
+                    initialSteps = pacer.lockedSteps
+                }
+                XCTAssertEqual(pacer.lockedRefresh, refresh)
+                XCTAssertEqual(pacer.delay, initialDelay + phase, accuracy: 1e-9, "tick \(tick)")
+            }
+
+            XCTAssertEqual(pacer.lockedSteps, initialSteps + (driftPerTick < 0 ? -1 : 1))
+        }
+    }
+
     func testIncompatibleCadencesUseUnlockedSourcePhase() {
         let refresh = 1.0 / 120
         for (sourceHz, multiplier) in [(24, 2), (60, 3)] {

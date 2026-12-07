@@ -112,6 +112,17 @@ final class FrameStoreAndStatsTests: XCTestCase {
     }
 }
 
+final class GlobalMotionTests: XCTestCase {
+    func testTileOriginsDeduplicateClampedPositionsInOrder() {
+        XCTAssertEqual(GlobalMotion.tileOrigins(width: 512, height: 512), [.zero])
+        XCTAssertEqual(GlobalMotion.tileOrigins(width: 1280, height: 512),
+                       [SIMD2(192, 0), SIMD2(32, 0), SIMD2(352, 0)])
+        XCTAssertEqual(GlobalMotion.tileOrigins(width: 3456, height: 2168),
+                       [SIMD2(736, 414), SIMD2(304, 143), SIMD2(1168, 143),
+                        SIMD2(304, 685), SIMD2(1168, 685)])
+    }
+}
+
 final class HotKeyAndProfileTests: XCTestCase {
     func testRejectsReservedMacOSNavigationShortcuts() throws {
         for (keyCode, characters, flags) in [
