@@ -241,27 +241,28 @@ struct MenuBarPopoverView: View {
                     .fixedSize()
             }
 
-            if model.running || model.lastDumpURL != nil {
-                HStack(spacing: 8) {
-                    if model.running {
-                        Button("Dump Frame", action: model.captureFrameDump)
-                            .menuBarGlassButton(fallback: .bordered)
-                            .disabled(!model.canCaptureFrameDump)
-                            .fixedSize()
-                    }
-                    if model.lastDumpURL != nil {
-                        Button("Reveal Dump", action: model.revealLastDump)
-                            .buttonStyle(.borderless)
-                            .fixedSize()
-                    }
-                    Spacer(minLength: 0)
-                    if let status = model.dumpStatus {
-                        Text(status)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .help(status)
-                    }
+            HStack(spacing: 8) {
+                if model.running {
+                    Button("Dump Frame", action: model.captureFrameDump)
+                        .menuBarGlassButton(fallback: .bordered)
+                        .disabled(!model.canCaptureFrameDump)
+                        .fixedSize()
+                }
+                if model.lastDumpURL != nil {
+                    Button("Reveal Dump", action: model.revealLastDump)
+                        .buttonStyle(.borderless)
+                        .fixedSize()
+                }
+                Button("Inspect", action: model.openDumpInspector)
+                    .buttonStyle(.borderless)
+                    .fixedSize()
+                Spacer(minLength: 0)
+                if let status = model.dumpStatus {
+                    Text(status)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help(status)
                 }
             }
         }

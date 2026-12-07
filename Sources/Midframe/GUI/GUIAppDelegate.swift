@@ -34,8 +34,11 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var menuPanelMonitors: [Any] = []
     private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
+    private var dumpInspectorWindow: NSWindow?
+    private var dumpInspectorCloseObserver: NSObjectProtocol?
     private var startStopHotKey: HotKey?
     private var toggleHUDHotKey: HotKey?
+    private var dumpHotKey: HotKey?
     private var registrationWarning: String?
     private var cancellables: Set<AnyCancellable> = []
 
@@ -45,6 +48,7 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return event.eventID == kAEOpenApplication
                 && event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
         }()
+        model.onOpenDumpInspector = { [weak self] url in self?.showDumpInspector(selecting: url) }
         installStatusItem()
         model.$running
             .combineLatest(model.$status)
@@ -52,21 +56,23 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.updateStatusItem(running: running, status: status)
             }
             .store(in: &cancellables)
-        Publishers.CombineLatest3(model.$startStopShortcut, model.$toggleHUDShortcut, model.$isRecordingShortcut)
-            .sink { [weak self] startStop, toggleHUD, recording in
+        Publishers.CombineLatest4(model.$startStopShortcut, model.$toggleHUDShortcut,
+                                  model.$dumpShortcut, model.$isRecordingShortcut)
+            .sink { [weak self] startStop, toggleHUD, dump, recording in
                 // Use the emitted values so recording releases the Carbon registrations immediately.
-                self?.syncHotKeys(startStop: startStop, toggleHUD: toggleHUD, recording: recording)
+                self?.syncHotKeys(startStop: startStop, toggleHUD: toggleHUD, dump: dump, recording: recording)
             }
             .store(in: &cancellables)
         model.$hotkeyWarning
             .sink { [weak self] warning in
                 guard warning == nil, self?.registrationWarning != nil else { return }
-                // Reset to Defaults can clear the warning without changing either shortcut.
+                // Reset to Defaults can clear the warning without changing any shortcut.
                 Task { @MainActor [weak self] in
                     guard let self, self.model.hotkeyWarning == nil, self.registrationWarning != nil,
                           !self.model.isRecordingShortcut else { return }
                     self.syncHotKeys(startStop: self.model.startStopShortcut,
-                                     toggleHUD: self.model.toggleHUDShortcut, recording: false)
+                                     toggleHUD: self.model.toggleHUDShortcut,
+                                     dump: self.model.dumpShortcut, recording: false)
                 }
             }
             .store(in: &cancellables)
@@ -93,9 +99,10 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Global shortcuts
 
-    private func syncHotKeys(startStop: KeyShortcut, toggleHUD: KeyShortcut?, recording: Bool) {
+    private func syncHotKeys(startStop: KeyShortcut, toggleHUD: KeyShortcut?, dump: KeyShortcut?, recording: Bool) {
         startStopHotKey = nil
         toggleHUDHotKey = nil
+        dumpHotKey = nil
         guard !recording else { return }
 
         var failures: [String] = []
@@ -110,6 +117,11 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let toggleHUD {
             toggleHUDHotKey = HotKey(shortcut: toggleHUD) { [weak self] in self?.model.toggleHUD() }
             if toggleHUDHotKey == nil { failures.append("Toggle HUD (\(toggleHUD.displayString))") }
+        }
+
+        if let dump {
+            dumpHotKey = HotKey(shortcut: dump) { [weak self] in self?.captureFrameDump() }
+            if dumpHotKey == nil { failures.append("Capture frame dump (\(dump.displayString))") }
         }
 
         if failures.isEmpty {
@@ -252,6 +264,11 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let hud = shortcutMenuItem("Toggle HUD", action: #selector(toggleHUD), shortcut: model.toggleHUDShortcut)
         hud.state = model.showHUD ? .on : .off
         menu.addItem(hud)
+        let capture = shortcutMenuItem("Capture Frame Dump", action: #selector(captureFrameDump),
+                                       shortcut: model.dumpShortcut)
+        capture.isEnabled = model.canCaptureFrameDump
+        menu.addItem(capture)
+        menu.addItem(shortcutMenuItem("Inspect Dumps…", action: #selector(openDumpInspector), shortcut: nil))
         menu.addItem(.separator())
 
         let settings = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
@@ -278,6 +295,18 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func toggleHUD() {
         model.toggleHUD()
+    }
+
+    @objc private func captureFrameDump() {
+        guard model.canCaptureFrameDump else {
+            NSSound.beep()
+            return
+        }
+        model.captureFrameDump()
+    }
+
+    @objc private func openDumpInspector() {
+        model.openDumpInspector()
     }
 
     @objc private func openSettings() {
@@ -322,6 +351,43 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if settingsWindow?.isMiniaturized == true { settingsWindow?.deminiaturize(nil) }
         settingsWindow?.makeKeyAndOrderFront(nil)
         updateSettingsVisibility()
+    }
+
+    func showDumpInspector(selecting url: URL? = nil) {
+        closeMenuPanel()
+        let view = DumpInspectorView(model: model, directory: AppModel.defaultDumpDirectory,
+                                     selectionRequest: .init(url: url)) { [weak model] url in
+            model?.frameDumpDidDelete(url)
+        }
+        if let host = dumpInspectorWindow?.contentViewController as? NSHostingController<DumpInspectorView> {
+            host.rootView = view
+        } else {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+            window.title = "Frame Dump Inspector"
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            window.toolbarStyle = .unified
+            window.isReleasedWhenClosed = false
+            window.minSize = NSSize(width: 820, height: 560)
+            window.setContentSize(NSSize(width: 1080, height: 720))
+            window.center()
+            dumpInspectorWindow = window
+            dumpInspectorCloseObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let observer = self.dumpInspectorCloseObserver {
+                        NotificationCenter.default.removeObserver(observer)
+                        self.dumpInspectorCloseObserver = nil
+                    }
+                    self.dumpInspectorWindow?.contentViewController = nil
+                    self.dumpInspectorWindow = nil
+                }
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if dumpInspectorWindow?.isMiniaturized == true { dumpInspectorWindow?.deminiaturize(nil) }
+        dumpInspectorWindow?.makeKeyAndOrderFront(nil)
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {

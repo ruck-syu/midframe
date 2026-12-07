@@ -31,7 +31,7 @@ struct SettingsView: View {
             switch self {
             case .general: "Choose what Midframe captures and how it generates frames."
             case .display: "Set up the on-screen HUD and HDR output."
-            case .shortcuts: "Set global shortcuts for frame generation and the HUD."
+            case .shortcuts: "Set global shortcuts for frame generation, the HUD, and frame dumps."
             }
         }
     }
@@ -690,6 +690,8 @@ struct SettingsView: View {
                                 Button("Reveal in Finder", action: model.revealLastDump)
                                     .settingsButtonStyle()
                             }
+                            Button("Inspect Dumps…", action: model.openDumpInspector)
+                                .settingsButtonStyle()
                         }
                         .controlSize(.small)
 
@@ -729,6 +731,19 @@ struct SettingsView: View {
                                              conflictMessage: $model.shortcutConflictMessage,
                                              onRecord: { model.setToggleHUDShortcut($0) },
                                              onClear: { model.setToggleHUDShortcut(nil) })
+                    }
+                }
+
+                rowDivider
+
+                settingsRow {
+                    LabeledContent("Capture frame dump") {
+                        ShortcutRecorderView(actionName: "Capture frame dump",
+                                             shortcut: model.dumpShortcut, allowClear: true,
+                                             isRecordingGlobally: $model.isRecordingShortcut,
+                                             conflictMessage: $model.shortcutConflictMessage,
+                                             onRecord: { model.setDumpShortcut($0) },
+                                             onClear: { model.setDumpShortcut(nil) })
                     }
                 }
             }

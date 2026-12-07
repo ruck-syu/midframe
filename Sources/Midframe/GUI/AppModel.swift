@@ -93,14 +93,15 @@ final class AppModel: ObservableObject {
 
     private static let autoStartAppsDefaultsKey = "midframe.autoStartApps"
     private static let keepANEWarmDefaultsKey = "midframe.keepANEWarm"
-    private static let defaultDumpDirectory: URL = {
+    private static let dumpShortcutDefaultsKey = "midframe.shortcut.dump"
+    static let defaultDumpDirectory: URL = {
         let files = FileManager.default
         let pictures = files.urls(for: .picturesDirectory, in: .userDomainMask).first
-            ?? files.homeDirectoryForCurrentUser
+            ?? files.homeDirectoryForCurrentUser.appendingPathComponent("Pictures", isDirectory: true)
         return pictures.appendingPathComponent("Midframe Dumps", isDirectory: true)
     }()
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private var defaultProfile: AppProfile
     private var appProfiles: [String: AppProfile]
     private var autoStartKeys: Set<String>
@@ -228,12 +229,19 @@ final class AppModel: ObservableObject {
     @Published private(set) var lastDumpURL: URL?
     @Published private(set) var dumpStatus: String?
     @Published private var isCapturingFrameDump = false
+    var onOpenDumpInspector: ((URL?) -> Void)?
     @Published private(set) var startStopShortcut: KeyShortcut {
         didSet { defaults.set(try? JSONEncoder().encode(startStopShortcut), forKey: "startStopShortcut") }
     }
     @Published private(set) var toggleHUDShortcut: KeyShortcut? {
         // JSON null records that the user cleared the shortcut.
         didSet { defaults.set(try? JSONEncoder().encode(toggleHUDShortcut), forKey: "toggleHUDShortcut") }
+    }
+    @Published private(set) var dumpShortcut: KeyShortcut? {
+        didSet {
+            defaults.set(dumpShortcut.flatMap { try? JSONEncoder().encode($0) },
+                         forKey: Self.dumpShortcutDefaultsKey)
+        }
     }
     @Published var hotkeyWarning: String?
     @Published var shortcutConflictMessage: String?
@@ -277,7 +285,8 @@ final class AppModel: ObservableObject {
 
     private var session: Session?
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         targetKind = TargetKind(rawValue: defaults.string(forKey: "targetKind") ?? "") ?? .app
         selectedApp = defaults.string(forKey: "selectedApp") ?? ""
         selectedDisplay = CGDirectDisplayID(defaults.integer(forKey: "selectedDisplay"))
@@ -314,6 +323,8 @@ final class AppModel: ObservableObject {
         } else {
             toggleHUDShortcut = .defaultToggleHUD
         }
+        dumpShortcut = defaults.data(forKey: Self.dumpShortcutDefaultsKey)
+            .flatMap { try? decoder.decode(KeyShortcut.self, from: $0) }
 
         showHUD = defaults.object(forKey: "showHUD") as? Bool ?? true
         hdrMode = defaults.string(forKey: "midframe.hdrMode").flatMap(HDRMode.init(rawValue:)) ?? .auto
@@ -324,6 +335,10 @@ final class AppModel: ObservableObject {
         if startStopShortcut == toggleHUDShortcut {
             toggleHUDShortcut = nil
             defaults.set(try? JSONEncoder().encode(toggleHUDShortcut), forKey: "toggleHUDShortcut")
+        }
+        if let dumpShortcut, dumpShortcut == startStopShortcut || dumpShortcut == toggleHUDShortcut {
+            self.dumpShortcut = nil
+            defaults.removeObject(forKey: Self.dumpShortcutDefaultsKey)
         }
         loadCurrentProfile()
         refreshLaunchAtLoginStatus()
@@ -556,6 +571,10 @@ final class AppModel: ObservableObject {
             shortcutConflictMessage = "That shortcut is already assigned to Toggle HUD."
             return false
         }
+        guard shortcut != dumpShortcut else {
+            shortcutConflictMessage = "That shortcut is already assigned to Capture frame dump."
+            return false
+        }
         shortcutConflictMessage = nil
         if startStopShortcut != shortcut { startStopShortcut = shortcut }
         return true
@@ -567,13 +586,35 @@ final class AppModel: ObservableObject {
             shortcutConflictMessage = "That shortcut is already assigned to Start / Stop."
             return false
         }
+        if let shortcut, shortcut == dumpShortcut {
+            shortcutConflictMessage = "That shortcut is already assigned to Capture frame dump."
+            return false
+        }
         shortcutConflictMessage = nil
         if toggleHUDShortcut != shortcut { toggleHUDShortcut = shortcut }
         return true
     }
 
+    @discardableResult
+    func setDumpShortcut(_ shortcut: KeyShortcut?) -> Bool {
+        if let shortcut {
+            if shortcut == startStopShortcut {
+                shortcutConflictMessage = "That shortcut is already assigned to Start / Stop."
+                return false
+            }
+            if shortcut == toggleHUDShortcut {
+                shortcutConflictMessage = "That shortcut is already assigned to Toggle HUD."
+                return false
+            }
+        }
+        shortcutConflictMessage = nil
+        if dumpShortcut != shortcut { dumpShortcut = shortcut }
+        return true
+    }
+
     func resetShortcuts() {
         hotkeyWarning = nil
+        setDumpShortcut(nil)
         if toggleHUDShortcut == .defaultStartStop { toggleHUDShortcut = nil }
         setStartStopShortcut(.defaultStartStop)
         setToggleHUDShortcut(.defaultToggleHUD)
@@ -725,7 +766,7 @@ final class AppModel: ObservableObject {
                 self.isCapturingFrameDump = false
                 switch result {
                 case .success(let url):
-                    self.lastDumpURL = url
+                    self.lastDumpURL = url.resolvingSymlinksInPath()
                     self.dumpStatus = "Saved frame dump"
                 case .failure(let error):
                     self.dumpStatus = error.localizedDescription
@@ -737,6 +778,20 @@ final class AppModel: ObservableObject {
     func revealLastDump() {
         guard let lastDumpURL else { return }
         NSWorkspace.shared.activateFileViewerSelecting([lastDumpURL])
+    }
+
+    func openDumpInspector() {
+        openDumpInspector(selecting: nil)
+    }
+
+    func openDumpInspector(selecting url: URL? = nil) {
+        onOpenDumpInspector?(url ?? lastDumpURL)
+    }
+
+    func frameDumpDidDelete(_ url: URL) {
+        guard lastDumpURL?.path == url.path else { return }
+        lastDumpURL = nil
+        if dumpStatus == "Saved frame dump" { dumpStatus = nil }
     }
 
     private func updateStatus(_ kind: StatusKind, _ message: String) {
