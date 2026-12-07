@@ -85,6 +85,7 @@ enum SelfTest {
             ok = try testPipelinedFlow(device, cache, flow, neural) && ok
             ok = try testNeural(device, cache, flow, renderer, neural: neural) && ok
         }
+        ok = try testThirdPersonCharacter(device, cache, flow, renderer, neural: neural) && ok
         ok = try testNV12Pipeline(device, cache, flow, renderer, neural: neural) && ok
         ok = try testWave1Features(device, cache, flow, renderer, neural: neural) && ok
         renderer.content = .games
@@ -1483,7 +1484,71 @@ enum SelfTest {
         return ok
     }
 
-    /// Bilinear warp of A and B along the exact motion, blended by t. With `keepStatic`, pixels
+    /// 3rd-person character (slowly moving/animating with crisp cel-shaded outlines) in front of a
+    /// fast-panning textured background (64 px/frame, typical of 25–30 fps 3D games).
+    static func thirdPersonScene(pan: Double, charDX: Double, armShift: Double) -> [UInt8] {
+        var px = hudScene(pan: pan, withText: false)
+        draw(into: &px) {
+            let cx = 1728.0 + charDX, cy = 1084.0
+            NSColor.black.setStroke()
+            // Hair / head with crisp cel-shaded outline.
+            NSColor(red: 0.14, green: 0.25, blue: 0.65, alpha: 1).setFill()
+            let hair = NSBezierPath(ovalIn: NSRect(x: cx - 125, y: cy - 355, width: 250, height: 220))
+            hair.lineWidth = 6; hair.fill(); hair.stroke()
+            NSColor(red: 0.96, green: 0.82, blue: 0.72, alpha: 1).setFill()
+            let head = NSBezierPath(ovalIn: NSRect(x: cx - 95, y: cy - 280, width: 190, height: 210))
+            head.lineWidth = 5; head.fill(); head.stroke()
+            // Dark school jacket + white collar (high contrast against background).
+            NSColor(red: 0.10, green: 0.12, blue: 0.20, alpha: 1).setFill()
+            let body = NSBezierPath(roundedRect: NSRect(x: cx - 150, y: cy - 65, width: 300, height: 420),
+                                    xRadius: 36, yRadius: 36)
+            body.lineWidth = 6; body.fill(); body.stroke()
+            NSColor(red: 0.92, green: 0.94, blue: 0.98, alpha: 1).setFill()
+            let arm = NSBezierPath(roundedRect: NSRect(x: cx + 135, y: cy - 30 - armShift, width: 65, height: 290),
+                                   xRadius: 24, yRadius: 24)
+            arm.lineWidth = 6; arm.fill(); arm.stroke()
+        }
+        return px
+    }
+
+    static func testThirdPersonCharacter(_ device: MTLDevice, _ cache: CVMetalTextureCache, _ flow: FlowEstimator,
+                                         _ renderer: Renderer, neural: NeuralFlow?) throws -> Bool {
+        let pa = thirdPersonScene(pan: 0, charDX: 0, armShift: 0)
+        let pb = thirdPersonScene(pan: 64, charDX: 4, armShift: 18)
+        let a = try makeFrame(device, cache, pixels: pa, index: 1, flow: flow)
+        let b = try makeFrame(device, cache, pixels: pb, index: 2, prevAux: a.aux, flow: flow)
+        if let neural { try attachNeural(neural, a, b) }
+        guard let field = b.aux?.flowFromPrev else { print("  no flow"); return false }
+
+        let roi = (x0: 1460, y0: 680, x1: 2060, y1: 1500)
+        let prevLowOverhead = renderer.lowOverheadGamesWarp
+        renderer.content = .games
+        renderer.lowOverheadGamesWarp = true
+        defer { renderer.lowOverheadGamesWarp = prevLowOverhead }
+
+        print("\n3rd-person character silhouette (64 px pan, Games lowOverhead; PSNR dB)")
+        print("  phase    classic   neural   crossfade  repeat")
+        var ok = true
+        for t in [0.25, 0.50, 0.75] {
+            let want = thirdPersonScene(pan: 64 * t, charDX: 4 * t, armShift: 18 * t)
+            renderer.engine = .classic
+            let gc = readback(device, renderer, .interpolate(a, b, flow: field, t: Float(t)))
+            let pc = psnr(gc, want, roi)
+            var pn = pc
+            if neural != nil {
+                renderer.engine = .neural
+                let gn = readback(device, renderer, .interpolate(a, b, flow: field, t: Float(t)))
+                pn = psnr(gn, want, roi)
+            }
+            let pf = psnr(crossfade(a: pa, b: pb, t: t), want, roi)
+            let pr = psnr(t < 0.5 ? pa : pb, want, roi)
+            print(String(format: "   %.2f    %7.2f  %7.2f     %7.2f %7.2f", t, pc, pn, pf, pr))
+            if pc < max(pf, pr) + 3 || pn < max(pf, pr) + 3 {
+                print("    ✗ below threshold"); ok = false
+            }
+        }
+        return ok
+    }
     /// identical in A and B (the static layer) are copied instead.
     static func oracle(_ a: [UInt8], _ b: [UInt8], motion: (Double, Double), t: Double, keepStatic: Bool) -> [UInt8] {
         var out = a

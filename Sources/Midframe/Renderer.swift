@@ -162,10 +162,39 @@ final class Renderer {
     // Candidates are the two fields' vectors at p, then at neighbours if none is consistent.
     struct Cand { float score; half3 c; int kind; float2 v; };
 
+    inline int globalRank(float2 v, int gc, constant float2* globals, float tolPx = 1.0) {
+        for (int g = 0; g < gc; g++) {
+            if (length(v - globals[g]) < tolPx) return g == 0 ? 0 : 1;
+        }
+        return 2;
+    }
+
+    inline half3 compensatedNearest(float2 uv, float t, float2 px, float2 v, int gc, constant float2* globals,
+                                    texture2d<half> A, texture2d<half> B, sampler s, half3 a0, half3 b0) {
+        half3 nearest = t < 0.5 ? a0 : b0;
+        float2 g = float2(0.0);
+        float bd = 12.0;
+        for (int k = 0; k < gc; k++) {
+            float2 motion = globals[k];
+            if (length(motion) < 0.5) continue;
+            float d = length(v - motion);
+            if (d < bd || length(g) < 0.5) {
+                bd = min(bd, d);
+                g = motion;
+            }
+        }
+        if (length(g) >= 0.5) {
+            float2 fbUV = t < 0.5 ? uv - t * g * px : uv + (1.0 - t) * g * px;
+            if (inFrame(fbUV, px)) nearest = t < 0.5 ? A.sample(s, fbUV).rgb : B.sample(s, fbUV).rgb;
+        }
+        return nearest;
+    }
+
     inline Cand evalCand(float2 v, float2 uv, float t, float2 px, float2 fscale, half tol,
                          texture2d<half> A, texture2d<half> B,
                          texture2d<half> FA, texture2d<half> FB, sampler s,
-                         bool requireBoth = false, float scoreLimit = 100.0f, bool cleanOnly = false) {
+                         bool requireBoth = false, float scoreLimit = 100.0f, bool cleanOnly = false,
+                         int gRank = 2) {
         float2 xa = uv - t * v * px;
         float2 xb = uv + (1.0 - t) * v * px;
         bool validA = inFrame(xa, px), validB = inFrame(xb, px);
@@ -220,26 +249,32 @@ final class Renderer {
         }
         Cand r;
         r.v = v;
+        // Prefer the area-dominant background motion (globals[0]) over foreground bleed on
+        // one-sided disocclusions, while keeping every one-sided score in [1.0, 1.5).
+        float occBase = gRank == 0 ? 1.0f : 1.12f;
+        float occScale = gRank == 0 ? 0.0002f : 0.0005f;
         // A two-sided match whose colours disagree is not credible: rank it below a clean one-sided
         // (occlusion) explanation, but above no explanation at all.
         if (okA && okB) { r.kind = 3; r.score = d < 0.1h * tol ? float(d) : 1.5f + float(d); r.c = mix(a, b, half(t)); }
-        else if (okB)   { r.kind = 2; r.score = 1.0f + 0.001f * mag; r.c = b; }
-        else if (okA)   { r.kind = 1; r.score = 1.0f + 0.001f * mag; r.c = a; }
+        else if (okB)   { r.kind = 2; r.score = min(1.49f, occBase + occScale * mag); r.c = b; }
+        else if (okA)   { r.kind = 1; r.score = min(1.49f, occBase + occScale * mag); r.c = a; }
         else            { r.kind = 0; r.score = 2.0f + float(d); r.c = t < 0.5 ? a : b; }
         return r;
     }
 
     // Candidate vector i (full-res px): 0 = FA(p), 1 = FB(p), then the dominant motions, then the
-    // fields' vectors at neighbours in 3 rings (motion boundaries are blurred at 1/8 res, and
-    // occlusion bands need the background layer's vector from further away).
+    // fields' vectors at neighbours (motion boundaries are blurred at 1/8 res, and occlusion bands
+    // need the background layer's vector from further away).
     inline float2 candidate(int i, float2 uv, float2 fsize, float2 fscale, int gc, constant float2* globals,
-                            texture2d<half> FA, texture2d<half> FB, sampler s) {
+                            texture2d<half> FA, texture2d<half> FB, sampler s, bool lowOverhead = false) {
         if (i < 2) return float2((i == 0 ? FA : FB).sample(s, uv).xy) * fscale;
         if (i < 2 + gc) return globals[i - 2];
         int j = i - 2 - gc;
         const float2 dirs[4] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1) };
-        const float radii[3] = { 1.5, 4.0, 10.0 };
-        float2 o = dirs[(j % 8) >> 1] * radii[j / 8] / fsize;
+        const float radiiFull[3] = { 1.5, 4.0, 10.0 };
+        const float radiiLow[2] = { 2.0, 7.0 };
+        float radius = lowOverhead ? radiiLow[min(j / 8, 1)] : radiiFull[min(j / 8, 2)];
+        float2 o = dirs[(j % 8) >> 1] * radius / fsize;
         return float2(((j & 1) == 0 ? FA : FB).sample(s, uv + o).xy) * fscale;
     }
 
@@ -501,9 +536,10 @@ final class Renderer {
         bool anime = P.content == 2 && !isStatic;
         Cand best;
         best.kind = -1; best.score = 100.0f; best.c = a0; best.v = float2(0.0);
+        bool lowOverhead = P.lowOverhead != 0;
         int start = anime ? 2 : 0;
         int localCount = 2 + gc;
-        int count = isStatic ? 2 : (anime ? localCount + 1 : localCount + (P.lowOverhead != 0 ? 8 : 24));
+        int count = isStatic ? 2 : (anime ? localCount + 1 : localCount + (lowOverhead ? 16 : 24));
         for (int i = start; i < count; i++) {
             if (!isStatic && !anime) {
                 // Stop as soon as a good explanation is found.
@@ -514,7 +550,7 @@ final class Renderer {
                 }
             }
             float2 v = (anime && i == 2 + gc) ? float2(0.0)
-                                             : candidate(i, in.uv, fsize, P.flowScale, gc, globals, FA, FB, s);
+                                             : candidate(i, in.uv, fsize, P.flowScale, gc, globals, FA, FB, s, lowOverhead);
             if (isStatic) {
                 if (length(v) < 1.0) continue;
                 bool dominant = false;
@@ -522,7 +558,8 @@ final class Renderer {
                     dominant = dominant || (length(globals[g]) >= 0.5 && length(v - globals[g]) < 6.0);
                 if (dominant) continue;
             }
-            Cand c = evalCand(v, in.uv, t, px, P.flowScale, tol, A, B, FA, FB, s);
+            Cand c = evalCand(v, in.uv, t, px, P.flowScale, tol, A, B, FA, FB, s,
+                              false, 100.0f, false, globalRank(v, gc, globals));
             if (isStatic) {
                 if (c.kind == 3 && c.score < 0.03h * tol && cdiff(c.c, a0) > 0.05h) { best = c; break; }
                 continue;
@@ -557,6 +594,14 @@ final class Renderer {
         if (debug == 2) {
             const half3 k[4] = { half3(1, 0, 0), half3(1, 0, 1), half3(0.2, 0.4, 1), half3(0, 0.6, 0) };
             return half4(k[max(best.kind, 0)], 1.0);
+        }
+        // Avoid warping with badly mismatched unvalidated flow or cross-fading mismatched silhouettes.
+        if (!anime && (best.kind == 0 || (best.kind == 3 && best.score >= 1.5f))) {
+            half mismatch = half(best.score - (best.kind == 0 ? 2.0f : 1.5f));
+            if (mismatch > 0.16h * tol) {
+                half3 fallback = compensatedNearest(in.uv, t, px, best.v, gc, globals, A, B, s, a0, b0);
+                c = mix(best.c, fallback, smoothstep(0.16h * tol, 0.30h * tol, mismatch));
+            }
         }
         if (debug == 1) {
             float2 v = best.v;
@@ -608,17 +653,23 @@ final class Renderer {
 
         half agree = 0.0h;
         half m = 0.0h;
+        half minWeight = 0.0h;
         half learnedConf = 1.0h;
         half3 c = half3(0.0h);
         int branch = 0;
         int refinedCorner = -1;
         half4 activeN = half4(0.0h);
         float2 v = float2(0.0);
+        float flowDiv = 0.0;
+        float fpErrPx = 0.0;
         if (!isStatic) {
             float2 q;
             activeN = midpointFlow(in.uv, t, px, P.scale, N, s, q);
             float2 fa = float2(activeN.xy) * P.scale, fb = float2(activeN.zw) * P.scale;
             v = fb - fa;
+            if (abs(t - 0.5) > 0.01) {
+                fpErrPx = length(((q + (t - 0.5) * v * px) - in.uv) / px);
+            }
             float2 xa = q + fa * px, xb = q + fb * px;
             bool validA = inFrame(xa, px), validB = inFrame(xb, px);
             if (!validA || !validB) {
@@ -646,6 +697,7 @@ final class Renderer {
                 float2 v11 = (float2(n11.zw) - float2(n11.xy)) * P.scale;
                 float div = max(max(length(v00 - v10), length(v00 - v01)),
                                 max(length(v11 - v10), length(v11 - v01)));
+                flowDiv = div;
                 if (div > 2.0) {
                     const half4 corners[4] = { n00, n10, n01, n11 };
                     half bestDiff = agree * 0.75h;
@@ -674,6 +726,7 @@ final class Renderer {
                     if (refinedCorner >= 0) {
                         q = bestQ;
                         agree = bestDiff;
+                        fpErrPx = 0.0;
                     }
                 }
             }
@@ -682,7 +735,9 @@ final class Renderer {
             m = mk.r;
             learnedConf = P.hasLearnedConf != 0 ? clamp(mk.g, 0.0h, 1.0h) : 1.0h;
             half wa = m * half(1.0 - t), wb = (1.0h - m) * half(t);
-            c = (a * wa + b * wb) / max(wa + wb, 1e-4h);
+            half wsum = max(wa + wb, 1e-4h);
+            minWeight = min(wa, wb) / wsum;
+            c = (a * wa + b * wb) / wsum;
             // A sample on a static overlay is occluded. Use the other side alone.
             if (agree >= 0.03h * tol && length(v) > 1.0) {
                 float2 d1 = float2(1.5, 1.5) * px, d2 = float2(-1.5, 1.5) * px;
@@ -703,8 +758,9 @@ final class Renderer {
         // no clean answer (deforming, blurred, noisy real content) the model decides.
         bool fullSearch = agree >= 0.04h * tol;
         bool optimized = debug == 0;
+        bool lowOverhead = P.lowOverhead != 0;
         int localCount = 2 + gc;
-        int neighborCount = P.lowOverhead != 0 ? 8 : 24;
+        int neighborCount = lowOverhead ? 16 : 24;
         int count = isStatic ? 2 : localCount + (fullSearch ? neighborCount : 0);
         float2 fsize = float2(FA.get_width(), FA.get_height());
         Cand best = { 100.0f, half3(0.0h), -1, float2(0.0) };
@@ -718,7 +774,7 @@ final class Renderer {
                 if (fullSearch && i >= 2 && i < localCount && best.score < exactScore) i = localCount;
                 if (fullSearch && i >= localCount && ((i - localCount) % 8) == 0 && best.score <= 0.08h * tol) break;
             }
-            float2 cv = candidate(i, in.uv, fsize, P.fscale, gc, globals, FA, FB, s);
+            float2 cv = candidate(i, in.uv, fsize, P.fscale, gc, globals, FA, FB, s, lowOverhead);
             if (isStatic) {
                 if (length(cv) < 1.0) continue;
                 bool dominant = false;
@@ -734,7 +790,7 @@ final class Renderer {
             }
             bool requireBoth = isStatic || (optimized && (!fullSearch || best.score < 1.0f));
             Cand cc = evalCand(cv, in.uv, t, px, P.fscale, tol, A, B, FA, FB, s,
-                               requireBoth, optimized ? best.score : 100.0f);
+                               requireBoth, optimized ? best.score : 100.0f, false, globalRank(cv, gc, globals));
             if (isStatic) {
                 if (cc.kind == 3 && cc.score < cleanScore && cdiff(cc.c, A.sample(s, in.uv).rgb) > 0.05h) {
                     if (debug == 2) return half4(0.2, 0.4, 1.0, 1.0);
@@ -805,30 +861,23 @@ final class Renderer {
         if (branch == 0 && (agree > 0.14h * tol || lowLearnedConf)) {
             float bidirErr = length(float2(activeN.xy) + float2(activeN.zw));
             half bidirBad = clamp(half((bidirErr - 1.5) / 3.5), 0.0h, 1.0h);
+            // Suppress blurred silhouette halos and non-0.5 fixed-point oscillation when the
+            // model blends two disagreeing surfaces using a non-dominant (blurred) motion vector.
+            half blendMix = smoothstep(0.15h, 0.38h, minWeight);
+            bool nonGlobal = globalRank(v, gc, globals, 6.0) == 2;
+            half divBad = nonGlobal ? clamp(half((flowDiv - 8.0) / 14.0), 0.0h, 1.0h) * blendMix : 0.0h;
+            half fpBad = clamp(half((fpErrPx - 3.5) / 8.0), 0.0h, 1.0h) * blendMix;
+            half ghostBad = (nonGlobal && length(v) > 4.0 && agree > 0.22h * tol) ? blendMix : 0.0h;
+            half geomBad = max(max(bidirBad, ghostBad), max(divBad, fpBad));
             half agreeBad = clamp((agree - 0.14h * tol) / (0.22h * tol), 0.0h, 1.0h);
-            half conf = 1.0h - (bidirBad * agreeBad);
+            half conf = 1.0h - (geomBad * agreeBad);
             if (lowLearnedConf) {
                 half learnedGate = smoothstep(0.45h, cleanConfidenceThreshold, learnedConf);
                 conf = min(conf, learnedGate);
             }
             if (debug == 2 && conf < 0.5h) return half4(1.0h, 0.25h, 0.75h, 1.0h);
             if (conf < 0.999h) {
-                half3 nearest = t < 0.5 ? a0 : b0;
-                float2 g = float2(0.0);
-                float bd = 12.0;
-                for (int k = 0; k < gc; k++) {
-                    float2 motion = globals[k];
-                    if (length(motion) < 0.5) continue;
-                    float d = length(v - motion);
-                    if (d < bd || length(g) < 0.5) {
-                        bd = min(bd, d);
-                        g = motion;
-                    }
-                }
-                if (length(g) >= 0.5) {
-                    float2 fbUV = t < 0.5 ? in.uv - t * g * px : in.uv + (1.0 - t) * g * px;
-                    if (inFrame(fbUV, px)) nearest = t < 0.5 ? A.sample(s, fbUV).rgb : B.sample(s, fbUV).rgb;
-                }
+                half3 nearest = compensatedNearest(in.uv, t, px, v, gc, globals, A, B, s, a0, b0);
                 c = mix(nearest, c, conf);
             }
         }
