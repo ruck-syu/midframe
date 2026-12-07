@@ -11,8 +11,13 @@ final class Session: NSObject {
     private let device: MTLDevice
     private let store = FrameStore()
     private let stats = Stats()
-    private let renderer: Renderer
-    private let useHDR: Bool
+    private var renderer: Renderer
+    private var sdrRenderer: Renderer?
+    private var hdrRenderer: Renderer?
+    private var pendingHDRRendererTask: Task<Void, Never>?
+    private var useHDR: Bool
+    private var currentScreenID: CGDirectDisplayID?
+    private var pendingHDRToggle: (target: Bool, count: Int)?
     private var dumpDir: URL?
     private var dumpPlaybackStartedAt: CFTimeInterval?
     private struct DumpRequest: Sendable {
@@ -35,6 +40,13 @@ final class Session: NSObject {
 
     private var pointPixelScale: CGFloat = 2
     private var displayLink: CADisplayLink?
+    private final class DisplayLinkTarget: NSObject {
+        private weak var session: Session?
+
+        init(session: Session) { self.session = session }
+
+        @MainActor @objc func tick(_ link: CADisplayLink) { session?.tick(link) }
+    }
     private struct LateLatch {
         let id: UInt64
         let target: CFTimeInterval
@@ -79,6 +91,7 @@ final class Session: NSObject {
     private var lastJob = ""
     private var ended = false
     private var spaceObserver: NSObjectProtocol?
+    private var screenObserver: NSObjectProtocol?
     private var engine: Engine
     private var engineNote = ""
     private var powerMonitor: PowerMonitor?
@@ -117,6 +130,7 @@ final class Session: NSObject {
             frame = targetScreen.frame
             level = .screenSaver
         }
+        currentScreenID = Self.screenID(for: screen)
         maxFPS = screen?.maximumFramesPerSecond ?? 60
         effectiveCaptureFPS = maxFPS
         effectiveDisplayFPS = maxFPS
@@ -130,6 +144,11 @@ final class Session: NSObject {
         self.useHDR = useHDR
         renderer = try Renderer(device: device, pixelFormat: useHDR ? .rgba16Float : .bgra8Unorm)
         renderer.content = options.content
+        if useHDR {
+            hdrRenderer = renderer
+        } else {
+            sdrRenderer = renderer
+        }
 
         let allSpaces: Bool
         if case .display = target { allSpaces = true } else { allSpaces = false }
@@ -141,7 +160,15 @@ final class Session: NSObject {
         super.init()
     }
 
-    deinit { powerMonitor?.stop() }
+    deinit {
+        pendingHDRRendererTask?.cancel()
+        powerMonitor?.stop()
+        displayLink?.invalidate()
+        trackTimer?.invalidate()
+        hudTimer?.invalidate()
+        if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+    }
 
     func start() async throws {
         guard !ended else { return }
@@ -301,6 +328,10 @@ final class Session: NSObject {
         spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.spaceChanged() }
+        }
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateDisplayConfiguration() }
         }
     }
 
@@ -476,6 +507,7 @@ final class Session: NSObject {
     func stop() async {
         guard !ended else { return }
         ended = true
+        cancelPendingHDRSwitch()
         powerMonitor?.stop()
         powerMonitor = nil
         let pendingDumps = dumpRequests
@@ -487,13 +519,21 @@ final class Session: NSObject {
         }
         cancelLateLatch()
         displayLink?.invalidate()
+        displayLink = nil
         capture?.onNewFrame = nil
         trackTimer?.invalidate()
         refreshWork?.cancel()
         displaySpaceRefresh?.cancel()
         displaySpaceRefresh = nil
         hudTimer?.invalidate()
-        if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
+        if let spaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
+            self.spaceObserver = nil
+        }
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
         hideOverlay()
         await capture?.stop()
         store.clear()
@@ -592,7 +632,7 @@ final class Session: NSObject {
 
     // MARK: Per-vsync
 
-    @objc private func tick(_ link: CADisplayLink) {
+    private func tick(_ link: CADisplayLink) {
         guard link === displayLink else { return }
         if let pending = lateLatch {
             cancelLateLatch()
@@ -878,9 +918,10 @@ final class Session: NSObject {
     private func installDisplayLink(on screen: NSScreen? = nil) {
         cancelLateLatch()
         displayLink?.invalidate()
-        let selector = #selector(tick(_:))
-        let link = screen?.displayLink(target: self, selector: selector)
-            ?? window.metalView.displayLink(target: self, selector: selector)
+        let target = DisplayLinkTarget(session: self)
+        let selector = #selector(DisplayLinkTarget.tick(_:))
+        let link = screen?.displayLink(target: target, selector: selector)
+            ?? window.metalView.displayLink(target: target, selector: selector)
         displayLink = link
         link.isPaused = pipelinePaused || displayLinkIdle
         updateDisplayLinkRate()
@@ -969,6 +1010,9 @@ final class Session: NSObject {
             }
             setOverlayFrame(newFrame)
         }
+        if let screenID = Self.screenID(for: currentScreen()), screenID != currentScreenID {
+            updateDisplayConfiguration()
+        }
         setPipelinePaused(false)
         if window.isVisible {
             updateHUDVisibility()
@@ -982,17 +1026,112 @@ final class Session: NSObject {
         hudWindow.position(relativeTo: window.frame, corner: hudCorner)
     }
 
+    private func currentScreen() -> NSScreen? {
+        switch target {
+        case .window: return window.screen ?? NSScreen.screens.first { $0.frame.intersects(window.frame) }
+        case .display(let display, let fallbackScreen): return Targeting.screen(for: display) ?? fallbackScreen
+        }
+    }
+
+    private static func screenID(for screen: NSScreen?) -> CGDirectDisplayID? {
+        (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+
+    nonisolated static func nextHDRState(current: Bool, desired: Bool, screenChanged: Bool,
+                                        pending: inout (target: Bool, count: Int)?) -> Bool {
+        guard !screenChanged, desired != current else {
+            pending = nil
+            return desired
+        }
+        let previousCount = pending?.target == desired ? pending?.count : nil
+        let count = (previousCount ?? 0) + 1
+        if count >= 6 {
+            pending = nil
+            return desired
+        }
+        pending = (target: desired, count: count)
+        return current
+    }
+
+    private func updateDisplayConfiguration(pollHDR: Bool = false) {
+        guard !ended else { return }
+        guard let screen = currentScreen(), let screenID = Self.screenID(for: screen) else {
+            cancelPendingHDRSwitch()
+            return
+        }
+        let screenChanged = currentScreenID != nil && currentScreenID != screenID
+        currentScreenID = screenID
+        guard options.hdrMode == .auto else { return }
+        let desired = OverlayWindow.screenSupportsHDR(screen, currentlyHDR: useHDR)
+        guard desired != useHDR else {
+            cancelPendingHDRSwitch()
+            return
+        }
+        // Only timed polls advance same-display hysteresis. Screen changes can switch immediately.
+        guard pendingHDRRendererTask == nil, screenChanged || pollHDR else { return }
+        let newHDR = Self.nextHDRState(current: useHDR, desired: desired, screenChanged: screenChanged,
+                                      pending: &pendingHDRToggle)
+        guard newHDR != useHDR else { return }
+        if let cached = newHDR ? hdrRenderer : sdrRenderer {
+            applyHDRSwitch(newHDR, renderer: cached)
+            return
+        }
+
+        let device = self.device
+        pendingHDRRendererTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let result = Result {
+                try Renderer(device: device, pixelFormat: newHDR ? .rgba16Float : .bgra8Unorm)
+            }
+            await self?.finishHDRRendererCompilation(result, hdr: newHDR)
+        }
+    }
+
+    private func cancelPendingHDRSwitch() {
+        pendingHDRToggle = nil
+        pendingHDRRendererTask?.cancel()
+        pendingHDRRendererTask = nil
+    }
+
+    private func finishHDRRendererCompilation(_ result: sending Result<Renderer, Error>, hdr: Bool) {
+        guard !Task.isCancelled, !ended else { return }
+        pendingHDRRendererTask = nil
+        guard useHDR != hdr, let screen = currentScreen(),
+              OverlayWindow.screenSupportsHDR(screen, currentlyHDR: useHDR) == hdr else { return }
+        switch result {
+        case .success(let compiled):
+            if hdr {
+                hdrRenderer = compiled
+            } else {
+                sdrRenderer = compiled
+            }
+            applyHDRSwitch(hdr, renderer: compiled)
+        case .failure(let error):
+            fputs("warning: could not switch the overlay to \(hdr ? "HDR" : "SDR"): \(error)\n", stderr)
+        }
+    }
+
+    private func applyHDRSwitch(_ hdr: Bool, renderer newRenderer: Renderer) {
+        newRenderer.content = renderer.content
+        newRenderer.engine = renderer.engine
+        newRenderer.neuralForAnime = renderer.neuralForAnime
+
+        useHDR = hdr
+        renderer = newRenderer
+        window.configureHDR(hdr)
+        capture?.setPixelFormats(useNV12: !hdr && options.content != .games && options.multiplier != 1,
+                                 useHDR: hdr)
+        resetTimeline()
+    }
+
     /// Follow refresh-rate changes (System Settings → Displays, or the overlay moving to another
     /// monitor): the display link's range and the capture rate are both set from it.
     private func updateRefreshRate() {
-        let screen: NSScreen?
-        switch target {
-        case .window: screen = window.screen ?? NSScreen.screens.first { $0.frame.intersects(window.frame) }
-        case .display(_, let s): screen = NSScreen.screens.first { $0.frame == s.frame } ?? s
+        if let hz = currentScreen()?.maximumFramesPerSecond, hz > 0, hz != maxFPS {
+            maxFPS = hz
+            resetCaptureFPS()
         }
-        guard let hz = screen?.maximumFramesPerSecond, hz > 0, hz != maxFPS else { return }
-        maxFPS = hz
-        resetCaptureFPS()
+        updateDisplayConfiguration(pollHDR: true)
     }
 
     private func setCaptureFPS(_ fps: Int) {

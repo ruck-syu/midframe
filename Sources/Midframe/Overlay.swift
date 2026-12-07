@@ -39,9 +39,18 @@ final class OverlayWindow: NSWindow {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    static func screenSupportsHDR(_ screen: NSScreen?) -> Bool {
+    nonisolated static func hdrActive(headroom: CGFloat, currentlyHDR: Bool) -> Bool {
+        headroom > (currentlyHDR ? 1.02 : 1.15)
+    }
+
+    static func screenSupportsHDR(_ screen: NSScreen?, currentlyHDR: Bool = false) -> Bool {
         guard #available(macOS 15.0, *) else { return false }
-        return (screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0) > 1.05
+        let headroom = screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0
+        return Self.hdrActive(headroom: headroom, currentlyHDR: currentlyHDR)
+    }
+
+    func configureHDR(_ hdr: Bool) {
+        if metalView.isHDR != hdr { metalView.configureColor(hdr: hdr) }
     }
 
     /// `allSpaces`: display overlays cover every Space; window overlays belong to the target's Space
@@ -69,7 +78,7 @@ final class OverlayWindow: NSWindow {
 /// Layer-backed view whose backing layer is a CAMetalLayer.
 final class MetalView: NSView {
     let metalLayer = CAMetalLayer()
-    private(set) var isHDR = false
+    private(set) var isHDR: Bool
 
     override var isOpaque: Bool { true }
 

@@ -16,8 +16,6 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private let neural: NeuralFlow?
     private let qualityGate: QualityGate?
     private let hudTracker: HUDMaskTracker?
-    private let useNV12: Bool
-    private let useHDR: Bool
     private let content: ContentType
     private let neuralQueue = DispatchQueue(label: "midframe.neural", qos: .userInteractive)
     private let warmUpQueue = DispatchQueue(label: "midframe.warmup", qos: .utility)
@@ -31,6 +29,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var updatingConfiguration = false
     private var activeMaxFPS: Int
     private var pixelSize: CGSize
+    private var useNV12: Bool
+    private var useHDR: Bool
     private var paused = false
     private var generation: UInt64 = 0
     private var frameIndex: UInt64 = 0
@@ -115,26 +115,31 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let pixelSize: CGSize
         let maxFPS: Int
         let crop: CGRect?
+        let useNV12: Bool
+        let useHDR: Bool
     }
 
     /// Called with stateLock held.
     private var configuration: Configuration {
-        Configuration(pixelSize: pixelSize, maxFPS: paused ? 1 : activeMaxFPS, crop: sourceCrop)
+        Configuration(pixelSize: pixelSize, maxFPS: paused ? 1 : activeMaxFPS, crop: sourceCrop,
+                      useNV12: useNV12, useHDR: useHDR)
+    }
+
+    private static func pixelFormat(useNV12: Bool, useHDR: Bool) -> OSType {
+        if useHDR { return kCVPixelFormatType_64RGBAHalf }
+        return useNV12 ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_32BGRA
     }
 
     private func makeConfiguration(_ settings: Configuration) -> SCStreamConfiguration {
         let c = SCStreamConfiguration()
         c.width = Int(settings.pixelSize.width)
         c.height = Int(settings.pixelSize.height)
-        if useHDR {
+        c.pixelFormat = Self.pixelFormat(useNV12: settings.useNV12, useHDR: settings.useHDR)
+        if settings.useHDR {
             if #available(macOS 15, *) { c.captureDynamicRange = .hdrLocalDisplay }
-            c.pixelFormat = kCVPixelFormatType_64RGBAHalf
             c.colorSpaceName = CGColorSpace.extendedLinearDisplayP3
-        } else if useNV12 {
-            c.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        } else if settings.useNV12 {
             c.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
-        } else {
-            c.pixelFormat = kCVPixelFormatType_32BGRA
         }
         // SDR formats leave colorSpaceName unset so they use the same capture color space.
         c.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(settings.maxFPS))
@@ -251,6 +256,18 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         updateConfiguration()
     }
 
+    func setPixelFormats(useNV12: Bool, useHDR: Bool) {
+        let changed = stateLock.withLock {
+            guard self.useNV12 != useNV12 || self.useHDR != useHDR else { return false }
+            self.useNV12 = useNV12
+            self.useHDR = useHDR
+            resetHistory()
+            configurationPending = true
+            return true
+        }
+        if changed { updateConfiguration() }
+    }
+
     func setNeuralDeadlineBudget(_ seconds: Double?) {
         stateLock.withLock {
             neuralBudgetSeconds = seconds
@@ -359,10 +376,6 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     // MARK: SCStreamOutput
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard let (generation, prev) = stateLock.withLock({ () -> (UInt64, CapturedFrame?)? in
-            guard !paused, self.stream === stream else { return nil }
-            return (self.generation, last)
-        }) else { return }
         guard type == .screen, sampleBuffer.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],
@@ -373,6 +386,14 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
               let pixelBuffer = sampleBuffer.imageBuffer
         else { return }
 
+        let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        guard let (generation, prev) = stateLock.withLock({ () -> (UInt64, CapturedFrame?)? in
+            // ScreenCaptureKit can deliver samples from the old configuration during an update.
+            guard !paused, self.stream === stream,
+                  pixelFormat == Self.pixelFormat(useNV12: useNV12, useHDR: useHDR) else { return nil }
+            return (self.generation, last)
+        }) else { return }
+
         let arrival = CACurrentMediaTime()
         var displayTime = arrival
         if let ticks = (info[.displayTime] as? NSNumber)?.uint64Value {
@@ -382,7 +403,6 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let input: FlowInput
         let cvTexture: CVMetalTexture
         let cvChroma: CVMetalTexture?
-        let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
         switch pixelFormat {
         case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
             guard flow != nil, CVPixelBufferGetPlaneCount(pixelBuffer) >= 2,
