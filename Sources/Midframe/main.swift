@@ -58,8 +58,12 @@ struct Options {
     var engine: Engine = .neural
     var hdrMode: HDRMode = .auto
     var dumpDir: URL? = nil
-    var debugFlow = false
-    var debugView: Int32 = 0
+    var debugView: DebugView = .off
+    var keepANEWarm = false
+    var debugFlow: Bool {
+        get { debugView != .off }
+        set { debugView = newValue ? .flow : .off }
+    }
     /// 1 = native resolution, 0.5 = half (¼ of the pixels; much less GPU, softer image).
     var renderScale = 1.0
     var modeName: String { multiplier == 0 ? "auto" : "\(multiplier)x" }
@@ -82,6 +86,9 @@ USAGE:
   midframe selftest                 Offscreen accuracy + timing test of the interpolator
   midframe eval <triplet-dir>       Score both engines on real footage (see ml/scripts/compare_clip.sh)
   midframe replay <dir>             Replay a dumped frame pair
+  midframe record <target>          Record native PNGs, training JPEGs, and triplet manifests
+                                    <target> is an app name, window <id>, or display [index]
+                                    [--seconds N] --out <dir>
 
 OPTIONS:
   --content <anime|games|video>     anime: smooth camera pans, never morph drawings
@@ -93,8 +100,10 @@ OPTIONS:
                                     classic: GPU block matching
   --hdr <auto|on|off>               HDR capture and overlay (default: auto)
   --dump <dir>                      Save an interpolated frame pair for replay
-  --debug-view <branch|kind|flow>    Show hybrid branch, classic candidate kind, or flow
+  --debug-view <off|flow|branch|kind>
+                                    Pick a diagnostic view (default: off)
   --show-flow                       Tint generated frames by motion direction/magnitude
+  --keep-warm                       Keep the Neural Engine warm during Games capture when power allows
   --half-res                        Process at half resolution (~4x less GPU, softer image;
                                     not available for games)
   --hud-style <compact|detailed>    Stats overlay style (default: compact)
@@ -152,13 +161,15 @@ func parseArgs(_ args: [String]) throws -> Options {
             args.removeFirst()
             opts.dumpDir = URL(fileURLWithPath: dir, isDirectory: true)
         case "--show-flow":
-            opts.debugFlow = true
+            opts.debugView = .flow
         case "--debug-view":
-            guard let a = args.first, let mode = ["flow": Int32(1), "branch": 2, "kind": 3][a] else {
-                throw FGError("--debug-view expects branch, kind or flow")
+            guard let a = args.first, let view = DebugView(rawValue: a) else {
+                throw FGError("--debug-view expects off, flow, branch or kind")
             }
             args.removeFirst()
-            opts.debugView = mode
+            opts.debugView = view
+        case "--keep-warm":
+            opts.keepANEWarm = true
         case "--half-res":
             opts.renderScale = 0.5
         case "--content":
@@ -223,6 +234,18 @@ if cliArgs.first == "eval" {
 if cliArgs.first == "replay" {
     guard let o = Eval.parseReplay(Array(cliArgs.dropFirst())) else { print(Eval.replayUsage); exit(2) }
     do { exit(try Eval.runReplay(o) ? 0 : 1) } catch { fputs("error: \(error)\n", stderr); exit(1) }
+}
+if cliArgs.first == "record" {
+    guard let o = Recorder.parse(Array(cliArgs.dropFirst())) else { print(Recorder.usage); exit(2) }
+    MainActor.assumeIsolated {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            do { exit(try await Recorder.run(o) ? 0 : 1) } catch { fputs("error: \(error)\n", stderr); exit(1) }
+        }
+        app.run()
+    }
+    exit(1)
 }
 
 MainActor.assumeIsolated {

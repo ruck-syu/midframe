@@ -15,6 +15,14 @@ final class Session: NSObject {
     private let useHDR: Bool
     private var dumpDir: URL?
     private var dumpPlaybackStartedAt: CFTimeInterval?
+    private struct DumpRequest: Sendable {
+        let id: UInt64
+        let directory: URL
+        let completion: (@Sendable (Result<URL, Error>) -> Void)?
+    }
+    private var dumpRequestID: UInt64 = 0
+    private var dumpRequests: [DumpRequest] = []
+    private var dumpTimeouts: [UInt64: DispatchWorkItem] = [:]
     private var capture: Capture?
     private var displayFilter: SCContentFilter?
     private let window: OverlayWindow
@@ -63,7 +71,7 @@ final class Session: NSObject {
     private var hudCorner: HUDCorner
     private var latestHUD: (snapshot: Stats.Snapshot, summary: String, details: String)?
     private var hasSeenFrame = false
-    private var debugFlow: Bool
+    private var debugView: DebugView
     private var phase: Double = 0
     private var pacerGeneration: UInt64 = 0
     private var pacer: Pacer
@@ -73,6 +81,8 @@ final class Session: NSObject {
     private var spaceObserver: NSObjectProtocol?
     private var engine: Engine
     private var engineNote = ""
+    private var powerMonitor: PowerMonitor?
+    private var keepANEWarmRequested: Bool
 
     /// Called once when the session ends on its own (target closed, capture failed). nil = normal.
     var onEnded: ((String?) -> Void)?
@@ -86,7 +96,8 @@ final class Session: NSObject {
         hudVisible = options.showHUD
         hudStyle = options.hudStyle
         hudCorner = options.hudCorner
-        debugFlow = options.debugFlow
+        debugView = options.debugView
+        keepANEWarmRequested = options.keepANEWarm
         pacer = Pacer(multiplier: options.multiplier, steady: options.content.steadyPacing)
         engine = options.multiplier == 1 ? .classic : options.engine
 
@@ -129,6 +140,8 @@ final class Session: NSObject {
 
         super.init()
     }
+
+    deinit { powerMonitor?.stop() }
 
     func start() async throws {
         guard !ended else { return }
@@ -241,13 +254,26 @@ final class Session: NSObject {
                 }
             }
         }
-        try await capture.start()
+        let powerMonitor = PowerMonitor()
+        self.powerMonitor = powerMonitor
+        self.capture = capture
+        powerMonitor.onChange = { [weak self] state in
+            MainActor.assumeIsolated { self?.applyPowerState(state) }
+        }
+        applyPowerState(powerMonitor.current)
+        do {
+            try await capture.start()
+        } catch {
+            powerMonitor.stop()
+            self.powerMonitor = nil
+            self.capture = nil
+            throw error
+        }
         guard !ended else {
             await capture.stop()
             hideOverlay()
             return
         }
-        self.capture = capture
         capture.onNewFrame = { [weak self] in
             Task { @MainActor in
                 guard let self, !self.ended, !self.pipelinePaused else { return }
@@ -342,6 +368,7 @@ final class Session: NSObject {
         phase = 0
         emptyStoreSince = nil
         pacer.reset()
+        capture?.setNeuralDeadlineBudget(nil)
         setDisplayLinkIdle(false)
     }
 
@@ -449,6 +476,15 @@ final class Session: NSObject {
     func stop() async {
         guard !ended else { return }
         ended = true
+        powerMonitor?.stop()
+        powerMonitor = nil
+        let pendingDumps = dumpRequests
+        dumpRequests.removeAll()
+        for timeout in dumpTimeouts.values { timeout.cancel() }
+        dumpTimeouts.removeAll()
+        for request in pendingDumps {
+            request.completion?(.failure(FGError("session stopped before an interpolated frame was available")))
+        }
         cancelLateLatch()
         displayLink?.invalidate()
         capture?.onNewFrame = nil
@@ -510,10 +546,48 @@ final class Session: NSObject {
         }
     }
 
-    func setDebugFlow(_ on: Bool) {
-        debugFlow = on
+    func setDebugView(_ view: DebugView) {
+        guard debugView != view else { return }
+        debugView = view
         lastJob = ""
         setDisplayLinkIdle(false)
+    }
+
+    func setDebugFlow(_ on: Bool) { setDebugView(on ? .flow : .off) }
+
+    func setKeepANEWarm(_ on: Bool) {
+        keepANEWarmRequested = on
+        if let powerMonitor { applyPowerState(powerMonitor.current) }
+    }
+
+    private func applyPowerState(_ state: PowerState) {
+        stats.setPowerThrottle(state.statusBadge)
+        guard let capture else { return }
+        if engine == .neural {
+            capture.neuralEnabled = !state.preferClassicForEfficiency
+        }
+        capture.setKeepANEWarm(keepANEWarmRequested && state.allowANEKeepWarm)
+    }
+
+    func requestDump(to directory: URL, completion: (@Sendable (Result<URL, Error>) -> Void)? = nil) {
+        guard !ended, options.multiplier != 1 else {
+            completion?(.failure(FGError("an active interpolation session is required to dump a frame pair")))
+            return
+        }
+        dumpRequestID &+= 1
+        let id = dumpRequestID
+        dumpRequests.append(DumpRequest(id: id, directory: directory, completion: completion))
+        setDisplayLinkIdle(false)
+        let timeout = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let index = self.dumpRequests.firstIndex(where: { $0.id == id }) else { return }
+                let request = self.dumpRequests.remove(at: index)
+                self.dumpTimeouts.removeValue(forKey: id)
+                request.completion?(.failure(FGError("no interpolated frame within 3 s")))
+            }
+        }
+        dumpTimeouts[id] = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: timeout)
     }
 
     // MARK: Per-vsync
@@ -565,6 +639,9 @@ final class Session: NSObject {
         pacer.updateDelay(interval: period,
                           readyLatency: cadence.readyLatency, now: CACurrentMediaTime(), target: target,
                           refresh: target - link.timestamp, times: times)
+        if engine == .neural, options.content == .games {
+            capture?.setNeuralDeadlineBudget(max(0.012, period - 0.008))
+        }
         let r = target - pacer.delay
         guard let decision = pacer.decide(times: times, contentTime: r) else { return }
         if !options.content.steadyPacing, case .single(let i, .held) = decision,
@@ -706,7 +783,7 @@ final class Session: NSObject {
         }
         // Same frames at the same phase as last vsync (source slower than the output steps, or static):
         // the layer still shows that image, so skip the GPU work entirely.
-        let debugMode = options.debugView != 0 ? options.debugView : (debugFlow ? 1 : 0)
+        let debugMode = debugView.mode
         let identity = job.identity + "d\(debugMode)"
         let drew = identity != lastJob
         if drew {
@@ -714,10 +791,10 @@ final class Session: NSObject {
             else { return false }
             lastJob = identity
             showOverlayAfterFreshDraw()
-            dumpPairIfRequested(job)
         } else {
             idleIfStatic(since: frames.last)
         }
+        dumpPairIfRequested(job, drew: drew)
         stats.recordPresent(kind, drew: drew, glassLatency: contentTime.map { target - $0 })
         return true
     }
@@ -730,29 +807,48 @@ final class Session: NSObject {
         let t: Float
     }
 
-    private func dumpPairIfRequested(_ job: Renderer.Job) {
-        guard let directory = dumpDir else { return }
-        let now = CACurrentMediaTime()
-        if dumpPlaybackStartedAt == nil { dumpPlaybackStartedAt = now }
-        guard hasSeenFrame, let started = dumpPlaybackStartedAt, now - started >= 0.5,
-              var snapshot = latestHUD?.snapshot, snapshot.presentFPS > 0,
+    private func dumpPairIfRequested(_ job: Renderer.Job, drew: Bool) {
+        var cliDirectory: URL?
+        if drew, let dumpDir {
+            let now = CACurrentMediaTime()
+            let started = dumpPlaybackStartedAt ?? now
+            dumpPlaybackStartedAt = started
+            if hasSeenFrame, now - started >= 0.5, let snapshot = latestHUD?.snapshot, snapshot.presentFPS > 0 {
+                cliDirectory = dumpDir
+            }
+        }
+        guard cliDirectory != nil || !dumpRequests.isEmpty,
               case .interpolate(let a, let b, let flow, let t) = job else { return }
-        dumpDir = nil
-
+        var requests = dumpRequests
+        dumpRequests.removeAll()
+        for request in requests {
+            dumpTimeouts.removeValue(forKey: request.id)?.cancel()
+        }
+        if let cliDirectory {
+            dumpDir = nil
+            requests.append(DumpRequest(id: 0, directory: cliDirectory, completion: nil))
+        }
+        var snapshot = latestHUD?.snapshot ?? Stats.Snapshot()
         snapshot.delayMs = pacer.delay * 1000
         let line = statsLine(snapshot, summary: statsSummary(snapshot))
         let content = options.content
         let engine = engine
         let neuralForAnime = renderer.neuralForAnime
         let pair = DumpPair(a: a, b: b, flow: flow, t: t)
-        DispatchQueue.global(qos: .utility).async { [device] in
-            do {
-                let path = try FrameDump.write(device: device, a: pair.a, b: pair.b,
-                                               flow: pair.flow, t: pair.t, content: content, engine: engine,
-                                               neuralForAnime: neuralForAnime, statsLine: line, to: directory)
-                fputs("dumped frame pair to \(path.path)\n", stderr)
-            } catch {
-                fputs("error: could not dump frame pair: \(error)\n", stderr)
+        DispatchQueue.global(qos: .utility).async { [device, requests] in
+            for request in requests {
+                let result = Result {
+                    try FrameDump.write(device: device, a: pair.a, b: pair.b, flow: pair.flow, t: pair.t,
+                                        content: content, engine: engine, neuralForAnime: neuralForAnime,
+                                        statsLine: line, to: request.directory)
+                }
+                switch result {
+                case .success(let path): fputs("dumped frame pair to \(path.path)\n", stderr)
+                case .failure(let error): fputs("error: could not dump frame pair: \(error)\n", stderr)
+                }
+                if let completion = request.completion {
+                    DispatchQueue.main.async { completion(result) }
+                }
             }
         }
     }
@@ -1019,7 +1115,8 @@ final class Session: NSObject {
     }
 
     private func detailedHUDTiming(_ s: Stats.Snapshot) -> String {
-        let mode = "\(options.content.label)·\(options.modeName)·\(engine.label)\(engineNote)"
+        var mode = "\(options.content.label)·\(options.modeName)·\(engine.label)\(engineNote)"
+        if let throttle = s.powerThrottle { mode += " │ throttle \(throttle)" }
         let present = String(format: "present%+5.1f wait%5.1f miss%2d", s.presentOffsetMs, s.drawableWaitMs, s.drawableMisses)
         guard options.multiplier != 1 else { return "\(present) │ \(mode)" }
 
@@ -1027,6 +1124,7 @@ final class Session: NSObject {
         if engine == .neural { compute += String(format: " │ model %5.1f/%3.0f%%", s.neuralMs, s.neuralCoverage * 100) }
         compute += String(format: " │ gate %.0f%%", s.gateFraction * 100)
         if !options.content.steadyPacing { compute += " · latch \(s.lateLatchSaves)" }
+        if s.neuralDeadlineSkips > 0 { compute += " · skip \(s.neuralDeadlineSkips)" }
         let delay = delayTiming(s, format: "delay %5.1f [src%5.1f ready%5.1f lead%5.1f m%5.1f Δ%+5.1f] ms t%4.2f")
         return "\(compute) │ \(delay) │ \(present) │ \(mode)"
     }

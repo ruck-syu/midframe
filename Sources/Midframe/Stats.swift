@@ -25,6 +25,9 @@ final class Stats {
         var neuralCoverage = 0.0         // fraction of interpolatable frames that got the model
         var gateFraction: Double = 0    // fraction of interpolatable frames gated this window
         var lateLatchSaves: Int = 0      // holds avoided by late latch this window
+        var neuralDeadlineSkips: Int = 0
+        var aneWarmTicks: Int = 0
+        var powerThrottle: String? = nil
     }
 
     private let lock = NSLock()
@@ -48,6 +51,9 @@ final class Stats {
     private var gateSamples = 0
     private var gatedFrames = 0
     private var lateLatchSaves = 0
+    private var neuralDeadlineSkips = 0
+    private var aneWarmTicks = 0
+    private var powerThrottle: String?
     private var presentedCount = 0
     private var presentedSum = 0.0
     private var drawableWait = 0.0
@@ -112,6 +118,18 @@ final class Stats {
         lock.withLock { lateLatchSaves += 1 }
     }
 
+    func recordNeuralDeadlineSkip() {
+        lock.withLock { neuralDeadlineSkips += 1 }
+    }
+
+    func recordANEWarmTick() {
+        lock.withLock { aneWarmTicks += 1 }
+    }
+
+    func setPowerThrottle(_ reason: String?) {
+        lock.withLock { powerThrottle = reason }
+    }
+
     /// `glassLatency` is nil when the content is static (nothing new to be late for).
     func recordPresent(_ kind: PresentKind, drew: Bool = true, glassLatency: Double?) {
         lock.lock(); defer { lock.unlock() }
@@ -155,9 +173,14 @@ final class Stats {
         neurals = 0; neuralSum = 0; neuralFailures = 0; neuralSkips = 0
         s.gateFraction = gateSamples > 0 ? Double(gatedFrames) / Double(gateSamples) : 0
         s.lateLatchSaves = lateLatchSaves
+        s.neuralDeadlineSkips = neuralDeadlineSkips
+        s.aneWarmTicks = aneWarmTicks
+        s.powerThrottle = powerThrottle
         gateSamples = 0
         gatedFrames = 0
         lateLatchSaves = 0
+        neuralDeadlineSkips = 0
+        aneWarmTicks = 0
         windowStart = now
         deliveries = 0; captures = 0; presents = 0; generated = 0; held = 0; flows = 0; latencySamples = 0
         drawn = 0; drawnGenerated = 0
