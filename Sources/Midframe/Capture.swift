@@ -14,7 +14,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private let detector: ChangeDetector
     private let flow: FlowEstimator?
     private let neural: NeuralFlow?
+    private let qualityGate: QualityGate?
+    private let hudTracker: HUDMaskTracker?
     private let useNV12: Bool
+    private let useHDR: Bool
+    private let content: ContentType
     private let neuralQueue = DispatchQueue(label: "midframe.neural", qos: .userInteractive)
     private let publicationQueue = DispatchQueue(label: "midframe.publish", qos: .userInteractive)
     private let queue = DispatchQueue(label: "midframe.capture", qos: .userInteractive)
@@ -51,10 +55,13 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }()
 
     init(device: MTLDevice, filter: SCContentFilter, pixelSize: CGSize, maxFPS: Int,
-         store: FrameStore, stats: Stats, flow: FlowEstimator?, neural: NeuralFlow? = nil, useNV12: Bool = false) throws {
+         store: FrameStore, stats: Stats, flow: FlowEstimator?, neural: NeuralFlow? = nil,
+         useNV12: Bool = false, useHDR: Bool = false, content: ContentType = .games) throws {
         self.flow = flow
         self.neural = neural
         self.useNV12 = useNV12
+        self.useHDR = useHDR
+        self.content = content
         self.filter = filter
         self.store = store
         self.stats = stats
@@ -67,6 +74,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         textureCache = cache
         detector = try ChangeDetector(device: device, pool: flow?.pool ?? TexturePool(device: device), queue: flow?.queue)
+        qualityGate = try flow.map { _ in try QualityGate(device: device) }
+        hudTracker = try flow.map { try HUDMaskTracker(device: device, pool: $0.pool) }
         super.init()
     }
 
@@ -90,13 +99,17 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let c = SCStreamConfiguration()
         c.width = Int(settings.pixelSize.width)
         c.height = Int(settings.pixelSize.height)
-        if useNV12 {
+        if useHDR {
+            if #available(macOS 15, *) { c.captureDynamicRange = .hdrLocalDisplay }
+            c.pixelFormat = kCVPixelFormatType_64RGBAHalf
+            c.colorSpaceName = CGColorSpace.extendedLinearDisplayP3
+        } else if useNV12 {
             c.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             c.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         } else {
             c.pixelFormat = kCVPixelFormatType_32BGRA
         }
-        // Leave colorSpaceName unset for both formats so they use the same capture color space.
+        // SDR formats leave colorSpaceName unset so they use the same capture color space.
         c.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(settings.maxFPS))
         c.queueDepth = flow == nil ? 8 : 5
         c.showsCursor = false      // the real cursor is drawn above our overlay by the system
@@ -187,6 +200,13 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         last?.aux?.releaseAnalysisInputs()
         last = nil
         store.clear()
+        // Order the tracking reset between publications from the old and new generations.
+        if flow != nil {
+            publicationQueue.async { [qualityGate, hudTracker] in
+                qualityGate?.reset()
+                hudTracker?.reset()
+            }
+        }
     }
 
     func setPaused(_ paused: Bool) {
@@ -268,7 +288,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let input: FlowInput
         let cvTexture: CVMetalTexture
         let cvChroma: CVMetalTexture?
-        switch CVPixelBufferGetPixelFormatType(pixelBuffer) {
+        let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        switch pixelFormat {
         case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
             guard flow != nil, CVPixelBufferGetPlaneCount(pixelBuffer) >= 2,
                   let (y, yWrapper) = wrap(pixelBuffer, as: .r8Unorm, plane: 0),
@@ -285,8 +306,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                           chromaLocation: isLeft ? .left : .center)
             cvTexture = yWrapper
             cvChroma = chromaWrapper
-        case kCVPixelFormatType_32BGRA:
-            guard let (texture, wrapper) = wrap(pixelBuffer, as: .bgra8Unorm) else { return }
+        case kCVPixelFormatType_32BGRA, kCVPixelFormatType_64RGBAHalf:
+            let format: MTLPixelFormat = pixelFormat == kCVPixelFormatType_64RGBAHalf ? .rgba16Float : .bgra8Unorm
+            guard let (texture, wrapper) = wrap(pixelBuffer, as: format) else { return }
             input = .bgra(texture)
             cvTexture = wrapper
             cvChroma = nil
@@ -313,6 +335,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
         var aux: FrameAux?
         var flowGroup: DispatchGroup?
+        var hasDominantMotion = false
         let neural = neuralEnabled ? self.neural : nil
         let prevSmall = neural == nil ? nil : previousAux?.small
         var reservedInference = false
@@ -339,7 +362,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 stats.recordFlow(gpuSeconds: gpuSeconds)
             }
             changeMask = nil   // now owned by the aux
-            let hasDominantMotion = a.globalMotion.contains { simd_length($0) >= 0.5 }
+            hasDominantMotion = a.globalMotion.contains { simd_length($0) >= 0.5 }
             a.isCut = a.isCut || (changedFraction > 0.5 && !hasDominantMotion)
             aux = a
         }
@@ -363,11 +386,42 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             last = frame
             return true
         }) else { return }
-        // Diff and analysis have consumed these planes. In-flight classic flow retains its inputs.
+        // Retain both pyramids across deferred publication, even if the next capture or a reset
+        // releases analysis inputs while flow or inference is still in flight.
+        let prevLuma = previousAux?.retainLumaLevel0()
+        let curLuma = aux?.retainLumaLevel0()
         prev?.aux?.releaseAnalysisInputs()
 
-        guard self.neural != nil, let a = aux else {
+        guard let a = aux else {
             publish(frame, generation: generation)
+            return
+        }
+        let finish = { [self, changedFraction, hasDominantMotion] in
+            guard stateLock.withLock({ self.generation == generation }) else { return }
+            var gated: Bool?
+            if a.isCut { qualityGate?.reset() }
+            if let prevLuma, let curLuma {
+                withExtendedLifetime((prevLuma.token, curLuma.token)) {
+                    if !a.isCut, let field = a.flowFromPrev, let qualityGate {
+                        let assessment = qualityGate.evaluate(
+                            prevLuma: prevLuma.texture, curLuma: curLuma.texture, flowA: field.a, flowB: field.b,
+                            neuralFlow: a.neural?.flow, changeMask: a.changeMask, changedFraction: changedFraction,
+                            hasDominantMotion: hasDominantMotion, content: content)
+                        gated = assessment.shouldGate
+                        if assessment.shouldGate {
+                            a.qualityGated = true
+                            a.isCut = true
+                        }
+                    }
+                    a.hudMask = hudTracker?.update(
+                        prevLuma: prevLuma.texture, curLuma: curLuma.texture, changeMask: a.changeMask,
+                        changedFraction: changedFraction, hasDominantMotion: hasDominantMotion)
+                }
+            }
+            publish(frame, generation: generation, gated: gated)
+        }
+        guard self.neural != nil else {
+            publicationQueue.sync(execute: finish)
             return
         }
         let pendingFlow = flowGroup
@@ -399,7 +453,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         publicationQueue.async {
             inference.wait()
             pendingFlow?.wait()
-            self.publish(frame, generation: generation)
+            finish()
         }
     }
 
@@ -428,13 +482,14 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private func publish(_ frame: CapturedFrame, generation: UInt64) {
+    private func publish(_ frame: CapturedFrame, generation: UInt64, gated: Bool? = nil) {
         let (published, handler) = stateLock.withLock { () -> (Bool, (() -> Void)?) in
             guard self.generation == generation else { return (false, nil) }
             store.push(frame, readyTime: CACurrentMediaTime())
             return (true, newFrameHandler)
         }
         guard published else { return }
+        if let gated { stats.recordGate(gated: gated) }
         stats.recordCapture(latency: frame.arrivalTime - frame.displayTime)
         handler?()
     }
