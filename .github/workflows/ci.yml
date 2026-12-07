@@ -32,4 +32,11 @@ jobs:
       - run: swift build
       - run: swift test
       - run: swift build -c release
+      - name: Package app (ad-hoc)
+        env:
+          SIGN_IDENTITY: "-"
+        run: |
+          ./scripts/build-app.sh
+          build/Midframe.app/Contents/MacOS/Midframe --help
+          test -d build/Midframe.app/Contents/Resources/MidNet.mlmodelc
       # Midframe selftest requires a GPU-equipped macOS host and is verified locally.
