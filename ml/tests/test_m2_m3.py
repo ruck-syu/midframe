@@ -1,12 +1,14 @@
 import io
+import json
 import math
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
+from PIL import Image
 
 from midframe_ml import train
 from midframe_ml.export import _Wrapped
@@ -157,6 +159,87 @@ class TrainingConfidenceTests(unittest.TestCase):
                 torch.testing.assert_close(new["exp_avg"][5], torch.zeros_like(old["exp_avg"][0]), rtol=0, atol=0)
                 torch.testing.assert_close(new["exp_avg_sq"][5], old["exp_avg_sq"].mean(dim=0), rtol=0, atol=0)
                 self.assertTrue((new["exp_avg_sq"][5] > 0).all())
+
+
+class TrainingDataTests(unittest.TestCase):
+    @staticmethod
+    def _teacher(a, c, t):
+        mask = (1 - t).expand_as(a[:, :1])
+        flow = torch.cat((a[:, :2] - c[:, :2], c[:, :2] - a[:, :2]), dim=1)
+        return flow, mask, a * mask + c * (1 - mask)
+
+    def test_masked_teacher_preserves_full_batch_losses_and_gradients(self):
+        t = torch.tensor([0.25, 0.5, 0.75, 0.5]).view(4, 1, 1, 1)
+        x0 = t.expand(4, 3, 16, 16)
+        xm, x1 = x0 * 0.5, 1 - x0
+        full_flow, full_mask, full_image = self._teacher(x0, x1, t)
+        flow_up = (full_flow + t).requires_grad_()
+        mask_up = (full_mask - t * 0.5).requires_grad_()
+        out = flow_up[:, :3] * mask_up
+        distill = 0.5
+
+        for synthetic in ([False, True, False, True], [True] * 4, [False] * 4):
+            with self.subTest(synthetic=synthetic):
+                is_syn = torch.tensor(synthetic)
+                real = torch.tensor([False, False, True, False]) | is_syn
+                teacher_rows = (~is_syn).nonzero(as_tuple=True)[0] if any(synthetic) else slice(None)
+                teacher = Mock(side_effect=self._teacher)
+                target, fields = train._teacher_targets(teacher, x0, xm, x1, t, real, teacher_rows,
+                                                        amp=False, amp_dtype=torch.float16)
+                if all(synthetic):
+                    teacher.assert_not_called()
+                else:
+                    teacher.assert_called_once()
+                    for actual, values in zip(teacher.call_args.args, (x0, x1, t)):
+                        torch.testing.assert_close(actual, values[~is_syn], rtol=0, atol=0)
+
+                expected_target = torch.where(real.view(4, 1, 1, 1), xm, full_image)
+                torch.testing.assert_close(target, expected_target, rtol=0, atol=0)
+                actual_losses = train._teacher_matching_losses(fields, flow_up, mask_up, teacher_rows, distill)
+                keep = (~is_syn).float()
+                expected_losses = [
+                    ((pred - truth).abs().mean((1, 2, 3)) * keep).sum() / keep.sum().clamp(min=1) * 0.01 * distill
+                    for pred, truth in ((flow_up, full_flow), (mask_up, full_mask))
+                ]
+                for actual, expected in zip(actual_losses, expected_losses):
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                actual = train.charbonnier(out, target) + 0.5 * train.laplacian_loss(out, target) + sum(actual_losses)
+                expected = (train.charbonnier(out, expected_target)
+                            + 0.5 * train.laplacian_loss(out, expected_target) + sum(expected_losses))
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                actual_grads = torch.autograd.grad(actual, (flow_up, mask_up), retain_graph=True)
+                expected_grads = torch.autograd.grad(expected, (flow_up, mask_up), retain_graph=True)
+                for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+                    torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+    def test_cli_trains_from_recorder_manifest(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "train").mkdir()
+            rows = []
+            for i, split in enumerate(("train", "val")):
+                frames = [f"train/{j:06d}.jpg" for j in range(i * 3 + 1, i * 3 + 4)]
+                for j, frame in enumerate(frames):
+                    Image.new("RGB", (32, 32), (j * 60, 0, 0)).save(root / frame)
+                rows.append(dict(video="recording", content="games", split=split, fps=60, frames=frames,
+                                 a=frames[0], b=frames[1], c=frames[2], gap=1, t=0.375))
+            (root / "train_manifest.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+            (root / "manifest.jsonl").write_text(json.dumps(dict(rows[1], content="game")) + "\n")
+            self.assertEqual(train.Triplets(root, "val", {"games"})[0][1], 0.375)
+
+            run = root / "run"
+            args = ["train", "--data", str(root), "--manifest", "train_manifest.jsonl", "--contents", "game",
+                    "--run", str(run), "--device", "cpu", "--steps", "1", "--batch", "1", "--crop", "32",
+                    "--widths", ",".join(map(str, WIDTHS))]
+            teacher = Mock(side_effect=self._teacher)
+            teacher.to.return_value = teacher
+            with (patch("sys.argv", args), patch.object(train, "RIFETeacher", return_value=teacher),
+                  redirect_stdout(io.StringIO())):
+                train.main()
+            checkpoint = torch.load(run / "last.pt", map_location="cpu", weights_only=True)
+            self.assertEqual(checkpoint["step"], 1)
+            self.assertEqual(teacher.call_count, 2)
+            self.assertEqual(teacher.call_args.args[2].item(), 0.375)
 
 
 class SyntheticTests(unittest.TestCase):

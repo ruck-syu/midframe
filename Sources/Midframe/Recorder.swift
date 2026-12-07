@@ -101,10 +101,36 @@ enum Recorder {
         return triplets
     }
 
+    static func assignTrainValSplits(_ triplets: [Triplet], valFraction: Double = 0.1)
+        -> [(triplet: Triplet, split: String)] {
+        guard !triplets.isEmpty, valFraction > 0 else { return triplets.map { ($0, "train") } }
+        guard valFraction < 1 else { return triplets.map { ($0, "val") } }
+
+        let valCount = Int((Double(triplets.count) * valFraction).rounded(.up))
+        let valStart = triplets.count - valCount
+        let val = triplets[valStart...]
+        let valFrames = Set(val.flatMap(\.frames))
+        let train = triplets[..<valStart].filter { valFrames.isDisjoint(with: $0.frames) }
+        if !train.isEmpty { return train.map { ($0, "train") } + val.map { ($0, "val") } }
+
+        // For short recordings, hold out the latest single triplet that leaves some training data.
+        for i in triplets.indices.reversed() {
+            let frames = Set(triplets[i].frames)
+            let train = triplets[..<i].filter { frames.isDisjoint(with: $0.frames) }
+            if !train.isEmpty { return train.map { ($0, "train") } + [(triplets[i], "val")] }
+        }
+        return triplets.map { ($0, "train") }
+    }
+
     static func encodeJSONL(_ triplets: [Triplet], video: String = "recording", content: String = "games",
                             split: String = "val", fps: Double = 0) throws -> Data {
+        try encodeJSONL(triplets.map { ($0, split) }, video: video, content: content, fps: fps)
+    }
+
+    private static func encodeJSONL(_ assignments: [(triplet: Triplet, split: String)], video: String,
+                                    content: String = "games", fps: Double) throws -> Data {
         var jsonl = Data()
-        for triplet in triplets {
+        for (triplet, split) in assignments {
             let row: [String: Any] = [
                 "video": video, "content": content, "split": split, "fps": fps,
                 "frames": triplet.frames, "a": triplet.a, "b": triplet.b, "c": triplet.c,
@@ -134,11 +160,13 @@ enum Recorder {
     static func run(_ options: Options) async throws -> Bool {
         let target = try await Targeting.resolve(options.target)
         let filter: SCContentFilter
+        let crop: CGRect?
         let screen: NSScreen?
         let description: String
         switch target {
         case .window(let window):
-            filter = SCContentFilter(desktopIndependentWindow: window)
+            let content = try await Targeting.content(onScreenOnly: false)
+            (filter, crop) = Session.windowFilter(window, content: content)
             let bounds = Targeting.cocoaRect(fromCG: window.frame)
             screen = NSScreen.screens.first { $0.frame.intersects(bounds) } ?? NSScreen.main
             let name = window.owningApplication.map(Targeting.appName) ?? "Window"
@@ -146,18 +174,21 @@ enum Recorder {
             description = "\(name)\(label) (window \(window.windowID))"
         case .display(let display, let displayScreen):
             filter = SCContentFilter(display: display, excludingWindows: [])
+            crop = nil
             screen = displayScreen
             description = "\(displayScreen.localizedName) (display \(display.displayID))"
         }
         let scale = CGFloat(filter.pointPixelScale)
-        let width = max(2, Int((filter.contentRect.width * scale).rounded()))
-        let height = max(2, Int((filter.contentRect.height * scale).rounded()))
+        let size = crop?.size ?? filter.contentRect.size
+        let width = max(2, Int((size.width * scale).rounded()))
+        let height = max(2, Int((size.height * scale).rounded()))
         let pixelSize = CGSize(width: width, height: height)
         guard let device = MTLCreateSystemDefaultDevice() else { throw FGError("no Metal device") }
         let store = FrameStore(capacity: 1)
         let capture = try Capture(device: device, filter: filter, pixelSize: pixelSize,
                                   maxFPS: screen?.maximumFramesPerSecond ?? 60, store: store, stats: Stats(),
                                   flow: nil, neural: nil, useNV12: false, useHDR: false)
+        capture.crop = crop
 
         let out = options.out
         let files = FileManager.default
@@ -208,7 +239,8 @@ enum Recorder {
         }
         try encodeJSONL(buildTriplets(frames: nativeFrames, gaps: [1, 2]), video: video, fps: fps)
             .write(to: manifest, options: .atomic)
-        try encodeJSONL(buildTriplets(frames: trainingFrames, gaps: [1, 2]), video: video, split: "train", fps: fps)
+        let trainingTriplets = buildTriplets(frames: trainingFrames, gaps: [1, 2])
+        try encodeJSONL(assignTrainValSplits(trainingTriplets), video: video, fps: fps)
             .write(to: trainManifest, options: .atomic)
         let summary = Metadata(target: description, width: width, height: height, recordedFrames: result.frames.count,
                                droppedFrames: result.droppedFrames, durationSeconds: duration, avgSourceFPS: fps,

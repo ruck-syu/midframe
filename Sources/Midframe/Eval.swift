@@ -140,15 +140,16 @@ enum Eval {
             var branches = BranchCounts()
         }
         var byGroup: [String: Score] = [:]
-        var results: [(gain: Double, row: Row, images: [[UInt8]], w: Int, h: Int, p: (Double, Double))] = []
-        print("\(rows.count) triplets from \(o.dir.path) (split \(o.split)); model \(neural.modelURL.lastPathComponent)")
+        var candidates: [(index: Int, gain: Double, row: Row, classicPSNR: Double, neuralPSNR: Double)] = []
 
-        for (k, row) in rows.enumerated() {
+        func renderTriplet(_ row: Row) throws
+            -> (frames: [(data: [UInt8], w: Int, h: Int)], classic: [UInt8], neural: [UInt8],
+                job: Renderer.Job, t: Float, usesNeural: Bool)? {
             let px = try row.frames.map { try loadBGRA(o.dir.appendingPathComponent($0)) }
             let (w, h) = (px[0].w, px[0].h)
-            guard px.allSatisfy({ $0.w == w && $0.h == h }) else { continue }
+            guard px.allSatisfy({ $0.w == w && $0.h == h }) else { return nil }
             let (fa, fc) = try makePair(px[0].data, px[2].data, w, h, cache: cache, flow: flow, detector: detector)
-            guard let field = fc.aux?.flowFromPrev else { continue }
+            guard let field = fc.aux?.flowFromPrev else { return nil }
             let attachedNeural = try attachNeural(neural, to: fa, fc)
             renderer.content = o.content ?? ContentType(rawValue: row.content == "animation" ? "video" : row.content) ?? .video
             let t = Float(row.t.map { min(max($0, 0.05), 0.95) } ?? 0.5)
@@ -158,23 +159,34 @@ enum Eval {
             renderer.engine = .neural
             let gn = try render(device, renderer, job, w, h)
             let usesNeural = attachedNeural && (renderer.content != .anime || renderer.neuralForAnime)
-            let branchImage = try render(device, renderer, job, w, h, debugMode: 2)
-            let branches = BranchCounts(branchImage, usesNeural: usesNeural)
-            let fade = SelfTest.crossfade(a: px[0].data, b: px[2].data, t: Double(t))
-            let gt = px[1].data
-            let pc = psnr(gc, gt), pn = psnr(gn, gt), pf = psnr(fade, gt)
-            let artifacts = artifactScores(a: px[0].data, b: gt, c: px[2].data,
-                                           classic: gc, neural: gn, fade: fade, width: w, height: h)
-            for key in [row.video, "all"] {
-                var s = byGroup[key] ?? Score()
-                s.classic += pc; s.neural += pn; s.fade += pf; s.n += 1; s.wins += pn > pc ? 1 : 0
-                s.classicArtifacts.merge(artifacts.classic)
-                s.neuralArtifacts.merge(artifacts.neural)
-                s.branches.merge(branches)
-                byGroup[key] = s
+            return (px, gc, gn, job, t, usesNeural)
+        }
+
+        print("\(rows.count) triplets from \(o.dir.path) (split \(o.split)); model \(neural.modelURL.lastPathComponent)")
+        for (k, row) in rows.enumerated() {
+            try autoreleasepool {
+                guard let triplet = try renderTriplet(row) else { return }
+                let px = triplet.frames
+                let (w, h) = (px[0].w, px[0].h)
+                let branchImage = try render(device, renderer, triplet.job, w, h, debugMode: 2)
+                let branches = BranchCounts(branchImage, usesNeural: triplet.usesNeural)
+                let fade = SelfTest.crossfade(a: px[0].data, b: px[2].data, t: Double(triplet.t))
+                let gt = px[1].data
+                let pc = psnr(triplet.classic, gt), pn = psnr(triplet.neural, gt), pf = psnr(fade, gt)
+                let artifacts = artifactScores(a: px[0].data, b: gt, c: px[2].data,
+                                               classic: triplet.classic, neural: triplet.neural, fade: fade,
+                                               width: w, height: h)
+                for key in [row.video, "all"] {
+                    var s = byGroup[key] ?? Score()
+                    s.classic += pc; s.neural += pn; s.fade += pf; s.n += 1; s.wins += pn > pc ? 1 : 0
+                    s.classicArtifacts.merge(artifacts.classic)
+                    s.neuralArtifacts.merge(artifacts.neural)
+                    s.branches.merge(branches)
+                    byGroup[key] = s
+                }
+                if o.out != nil { candidates.append((k, pn - pc, row, pc, pn)) }
+                if (k + 1) % 25 == 0 { print("  \(k + 1)/\(rows.count)"); fflush(stdout) }
             }
-            if o.out != nil { results.append((pn - pc, row, [px[0].data, gt, gc, gn], w, h, (pc, pn))) }
-            if (k + 1) % 25 == 0 { print("  \(k + 1)/\(rows.count)"); fflush(stdout) }
         }
 
         print("\nPSNR dB vs the real middle frame (higher is better)")
@@ -198,17 +210,27 @@ enum Eval {
         printBranchHeader()
         for key in groups { byGroup[key]!.branches.printRow(key) }
 
-        if let out = o.out, !results.isEmpty {
-            results.sort { $0.gain < $1.gain }
+        if let out = o.out, !candidates.isEmpty {
+            candidates.sort { lhs, rhs in
+                if lhs.gain != rhs.gain { return lhs.gain < rhs.gain }
+                return lhs.index < rhs.index
+            }
             let half = max(1, o.sheets / 2)
-            let picks = Array(results.prefix(half)) + Array(results.suffix(half)).reversed()
+            let picks = Array(candidates.prefix(half)) + candidates.suffix(half).reversed()
             for (i, r) in picks.enumerated() {
-                let tag = i < half ? "neural_worse" : "neural_better"
-                let name = String(format: "%@_%02d_%@_%@.png", tag, i % half, r.row.video,
-                                  (r.row.frames[0] as NSString).lastPathComponent.replacingOccurrences(of: "_a.jpg", with: ""))
-                try writeSheet(r.images, r.w, r.h, labels: ["A", "real middle", String(format: "classic %.1f dB", r.p.0),
-                                                            String(format: "neural %.1f dB", r.p.1)],
-                               to: out.appendingPathComponent(name))
+                try autoreleasepool {
+                    guard let triplet = try renderTriplet(r.row) else {
+                        throw FGError("cannot re-render sheet for \(r.row.frames[0])")
+                    }
+                    let a = triplet.frames[0], gt = triplet.frames[1]
+                    let tag = i < half ? "neural_worse" : "neural_better"
+                    let name = String(format: "%@_%02d_%@_%@.png", tag, i % half, r.row.video,
+                                      (r.row.frames[0] as NSString).lastPathComponent.replacingOccurrences(of: "_a.jpg", with: ""))
+                    try writeSheet([a.data, gt.data, triplet.classic, triplet.neural], a.w, a.h,
+                                   labels: ["A", "real middle", String(format: "classic %.1f dB", r.classicPSNR),
+                                            String(format: "neural %.1f dB", r.neuralPSNR)],
+                                   to: out.appendingPathComponent(name))
+                }
             }
             print("\nsheets (A | real middle | classic | neural) in \(out.path)")
         }
