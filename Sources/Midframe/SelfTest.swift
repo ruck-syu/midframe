@@ -223,7 +223,8 @@ enum SelfTest {
                         : "  neural HDR shrink: FAILED to initialize the available MidNet model")
         }
         let fallbackOK = try testNeuralConfidenceFallback(device, flow)
-        return hdrOK && fallbackOK
+        let learnedFallbackOK = try testLearnedConfidenceFallback(device, flow)
+        return hdrOK && fallbackOK && learnedFallbackOK
     }
 
     private static func testFusedQualityGate(_ device: MTLDevice, _ flow: FlowEstimator) throws {
@@ -396,6 +397,74 @@ enum SelfTest {
         let stationaryOK = try check("stationary", globals: [], expectedOffset: 0)
         let panOK = try check("pan", globals: [SIMD2(-16, 0), SIMD2(8, 0)], expectedOffset: 4)
         return stationaryOK && panOK
+    }
+
+    private static func testLearnedConfidenceFallback(_ device: MTLDevice, _ flow: FlowEstimator) throws -> Bool {
+        let w = 48, h = 32
+        // The left half favors the model. The right half has a clean classic match that qualifies for tier 1.
+        let aRow = [SIMD4<UInt8>](repeating: SIMD4(0, 0, 204, 255), count: w / 2)
+                 + [SIMD4<UInt8>](repeating: SIMD4(64, 64, 64, 255), count: w / 2)
+        let bRow = [SIMD4<UInt8>](repeating: SIMD4(240, 40, 0, 255), count: w / 2)
+                 + [SIMD4<UInt8>](repeating: SIMD4(70, 70, 70, 255), count: w / 2)
+        let aTexture = try makeWave3Texture(device, .bgra8Unorm, w, h, (0..<h).flatMap { _ in aRow })
+        let bTexture = try makeWave3Texture(device, .bgra8Unorm, w, h, (0..<h).flatMap { _ in bRow })
+        let a = CapturedFrame(index: 0, texture: aTexture, displayTime: 0, arrivalTime: 0, aux: nil)
+        let nw = w / 4, nh = h / 4
+        let zeroFlow = try makeWave3Texture(device, .rgba16Float, nw, nh,
+                                            [SIMD4<Float16>](repeating: .zero, count: nw * nh))
+        let renderer = try Renderer(device: device, pixelFormat: .bgra8Unorm)
+        renderer.engine = .neural
+        renderer.content = .games
+
+        func render(confidence: Float16?) throws -> (branch: [UInt8], normal: [UInt8]) {
+            let mask: MTLTexture
+            if let confidence {
+                let values = [SIMD2<Float16>](repeating: SIMD2(Float16(128.0 / 255.0), confidence), count: nw * nh)
+                mask = try makeWave3Texture(device, .rg16Float, nw, nh, values)
+            } else {
+                mask = try makeWave3Texture(device, .r8Unorm, nw, nh, [UInt8](repeating: 128, count: nw * nh))
+            }
+            let aux = FrameAux(pyramid: [], flowFromPrev: nil, tiles: nil, tileCount: 0, tileSetID: 0,
+                               globalMotion: [], pool: flow.pool)
+            aux.neural = (zeroFlow, mask)
+            let b = CapturedFrame(index: 1, texture: bTexture, displayTime: 1.0 / 60, arrivalTime: 0, aux: aux)
+            let job = Renderer.Job.interpolate(a, b, flow: (zeroFlow, zeroFlow), t: 0.5)
+            return (try Eval.render(device, renderer, job, w, h, debugMode: DebugView.branch.mode),
+                    try Eval.render(device, renderer, job, w, h, debugMode: DebugView.off.mode))
+        }
+
+        func maxError(_ pixels: [UInt8], x: Int, rgb: SIMD3<UInt8>) -> Int {
+            var error = 0
+            for y in (h / 2 - 4)..<(h / 2 + 4) {
+                for x in (x - 4)..<(x + 4) {
+                    let i = (y * w + x) * 4
+                    for c in 0..<3 {
+                        error = max(error, abs(Int(pixels[i + 2 - c]) - Int(rgb[c])))
+                    }
+                }
+            }
+            return error
+        }
+
+        let low = try render(confidence: 0.05)
+        let upgraded = try render(confidence: 0.88)
+        let high = try render(confidence: 1)
+        let legacy = try render(confidence: nil)
+        let left = w / 4, right = 3 * w / 4
+        let modelPinkError = maxError(low.branch, x: left, rgb: SIMD3(255, 64, 191))
+        let modelFallbackError = maxError(low.normal, x: left, rgb: SIMD3(0, 40, 240))
+        let modelBranchError = maxError(upgraded.branch, x: left, rgb: SIMD3(0, 153, 0))
+        let upgradedMatches = upgraded.normal == high.normal
+        let classicBranchError = maxError(low.branch, x: right, rgb: SIMD3(51, 102, 255))
+        let classicBlendError = maxError(low.normal, x: right, rgb: SIMD3(repeating: 67))
+        let legacyMatches = legacy.normal == high.normal && legacy.branch == high.branch
+        let ok = modelPinkError == 0 && modelFallbackError == 0 && modelBranchError == 0 && upgradedMatches
+            && classicBranchError == 0 && classicBlendError == 0 && legacyMatches
+        print("  learned confidence fallback: model pink / frame B errors \(modelPinkError)/\(modelFallbackError), "
+              + "0.88 model branch error \(modelBranchError), bit-exact at 0.88: \(upgradedMatches), "
+              + "classic blue / blend errors \(classicBranchError)/\(classicBlendError), "
+              + "legacy bit-exact: \(legacyMatches) (\(ok ? "ok" : "FAILED"))")
+        return ok
     }
 
     private static func makeWave3Texture<Pixel>(_ device: MTLDevice, _ format: MTLPixelFormat,

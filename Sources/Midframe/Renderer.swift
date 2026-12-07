@@ -37,6 +37,7 @@ final class Renderer {
     private let interpFastPipeline: MTLRenderPipelineState
     private let interpComplexPipeline: MTLRenderPipelineState
     private let neuralFastPipeline: MTLRenderPipelineState
+    private let neuralFastConfidencePipeline: MTLRenderPipelineState
     private let neuralComplexPipeline: MTLRenderPipelineState
     private let fastStencilState: MTLDepthStencilState
     private let complexStencilState: MTLDepthStencilState
@@ -65,6 +66,7 @@ final class Renderer {
         var tol: Float
         var fscale: SIMD2<Float>      // full-res px per classic flow px
         var hasHUDMask: Int32
+        var hasLearnedConf: Int32
     }
 
     static let shaderSource = """
@@ -89,9 +91,11 @@ final class Renderer {
     }
 
     struct InterpParams { float t; int debugFlow; float2 flowScale; int globalCount; int hasMask; int content; float tol; int hasHUDMask; };
-    struct NeuralParams { float t; int debugFlow; float2 scale; int globalCount; int hasMask; int content; float tol; float2 fscale; int hasHUDMask; };
+    struct NeuralParams { float t; int debugFlow; float2 scale; int globalCount; int hasMask; int content; float tol; float2 fscale; int hasHUDMask; int hasLearnedConf; };
     constant bool diagnostics [[function_constant(0)]];
     constant bool hdr [[function_constant(1)]];
+    constant bool fastLearnedConfidence [[function_constant(2)]];
+    constant half cleanConfidenceThreshold = 0.80h;
 
     inline half cdiff(half3 x, half3 y) {
         half3 d = abs(x - y);
@@ -279,8 +283,15 @@ final class Renderer {
                           half tol, int gc, constant float2* globals, texture2d<half> A,
                           texture2d<half> B, texture2d<half> FA, texture2d<half> FB,
                           texture2d<half> M, texture2d<half> HUD, int hasHUDMask,
-                          sampler s, bool neural, texture2d<half> N, float2 scale) {
+                          sampler s, bool neural, texture2d<half> N, float2 scale,
+                          bool hasLearnedConf, texture2d<half> K) {
         constexpr sampler ns(coord::normalized, filter::nearest, address::clamp_to_edge);
+        float2 q;
+        half4 n;
+        if (hasLearnedConf) {
+            n = midpointFlow(uv, t, px, scale, N, s, q);
+            if (K.sample(s, q).g < cleanConfidenceThreshold) discard_fragment();
+        }
         half3 hud;
         if (hudColor(uv, t, hasHUDMask, tol, HUD, A, B, s, hud)) return half4(hud, 1.0h);
         if (hasMask != 0 && M.sample(ns, uv).r == 0.0h) return half4(A.sample(s, uv).rgb, 1.0h);
@@ -309,8 +320,7 @@ final class Renderer {
         // Fetch the model coordinates independently of the first classic match.
         float2 xa, xb;
         if (neural) {
-            float2 q;
-            half4 n = midpointFlow(uv, t, px, scale, N, s, q);
+            if (!hasLearnedConf) n = midpointFlow(uv, t, px, scale, N, s, q);
             xa = q + float2(n.xy) * scale * px;
             xb = q + float2(n.zw) * scale * px;
         }
@@ -338,13 +348,20 @@ final class Renderer {
         half earlyScore = 0.0h;
         if (neural) {
             if (!inFrame(xa, px) || !inFrame(xb, px)) discard_fragment();
+            bool mayRefineConfidence = hasLearnedConf && t != 0.5;
+            half agree = 0.0h;
+            if (mayRefineConfidence) {
+                agree = cdiff(A.sample(s, xa).rgb, B.sample(s, xb).rgb);
+                // Tier 2 can refine the flow and sample confidence at a different coordinate.
+                if (agree >= cleanScore) discard_fragment();
+            }
             if (best == 0.0h) return half4(color, 1.0h);
             // With no globals and identical local vectors, agreement cannot change the winner.
             if (gc == 0 && all(va == float2(FB.sample(s, uv).xy) * fscale)) {
                 if (best >= cleanScore) discard_fragment();
                 return half4(color, 1.0h);
             }
-            half agree = cdiff(A.sample(s, xa).rgb, B.sample(s, xb).rgb);
+            if (!mayRefineConfidence) agree = cdiff(A.sample(s, xa).rgb, B.sample(s, xb).rgb);
             longSearch = agree >= 0.04h * tol;
             if (longSearch) earlyScore = max(exactScore, min(cleanScore, 0.25h * agree));
             if (best < earlyScore) return half4(color, 1.0h);
@@ -381,13 +398,15 @@ final class Renderer {
                                   constant float2* globals [[buffer(1)]]) {
         float2 px = 1.0 / float2(A.get_width(), A.get_height());
         return fastWarp(in.uv, P.t, px, P.flowScale, P.hasMask, P.content, half(P.tol),
-                        P.globalCount, globals, A, B, FA, FB, M, HUD, P.hasHUDMask, s, false, FA, float2(0.0));
+                        P.globalCount, globals, A, B, FA, FB, M, HUD, P.hasHUDMask, s,
+                        false, FA, float2(0.0), false, FA);
     }
 
     fragment half4 fg_neural_fast(VOut in [[stage_in]],
                                   texture2d<half> A [[texture(0)]],
                                   texture2d<half> B [[texture(1)]],
                                   texture2d<half> N [[texture(2)]],
+                                  texture2d<half> K [[texture(3)]],
                                   texture2d<half> M [[texture(4)]],
                                   texture2d<half> FA [[texture(5)]],
                                   texture2d<half> FB [[texture(6)]],
@@ -397,7 +416,8 @@ final class Renderer {
                                   constant float2* globals [[buffer(1)]]) {
         float2 px = 1.0 / float2(A.get_width(), A.get_height());
         return fastWarp(in.uv, P.t, px, P.fscale, P.hasMask, P.content, half(P.tol),
-                        P.globalCount, globals, A, B, FA, FB, M, HUD, P.hasHUDMask, s, true, N, P.scale);
+                        P.globalCount, globals, A, B, FA, FB, M, HUD, P.hasHUDMask, s,
+                        true, N, P.scale, fastLearnedConfidence, K);
     }
 
     // Written as one candidate loop with a single evalCand call site: the shader stays small, which
@@ -575,6 +595,7 @@ final class Renderer {
 
         half agree = 0.0h;
         half m = 0.0h;
+        half learnedConf = 1.0h;
         half3 c = half3(0.0h);
         int branch = 0;
         int refinedCorner = -1;
@@ -644,7 +665,9 @@ final class Renderer {
                 }
             }
             // Finish the model blend here so the sample coordinates die before the search.
-            m = K.sample(s, q).r;
+            half2 mk = K.sample(s, q).rg;
+            m = mk.r;
+            learnedConf = P.hasLearnedConf != 0 ? clamp(mk.g, 0.0h, 1.0h) : 1.0h;
             half wa = m * half(1.0 - t), wb = (1.0h - m) * half(t);
             c = (a * wa + b * wb) / max(wa + wb, 1e-4h);
             // A sample on a static overlay is occluded. Use the other side alone.
@@ -764,11 +787,16 @@ final class Renderer {
         }
 
         // Use the same nearest frame across the output and carry it along dominant motion.
-        if (branch == 0 && agree > 0.14h * tol) {
+        bool lowLearnedConf = learnedConf < cleanConfidenceThreshold;
+        if (branch == 0 && (agree > 0.14h * tol || lowLearnedConf)) {
             float bidirErr = length(float2(activeN.xy) + float2(activeN.zw));
             half bidirBad = clamp(half((bidirErr - 1.5) / 3.5), 0.0h, 1.0h);
             half agreeBad = clamp((agree - 0.14h * tol) / (0.22h * tol), 0.0h, 1.0h);
             half conf = 1.0h - (bidirBad * agreeBad);
+            if (lowLearnedConf) {
+                half learnedGate = smoothstep(0.45h, cleanConfidenceThreshold, learnedConf);
+                conf = min(conf, learnedGate);
+            }
             if (debug == 2 && conf < 0.5h) return half4(1.0h, 0.25h, 0.75h, 1.0h);
             if (conf < 0.999h) {
                 half3 nearest = t < 0.5 ? a0 : b0;
@@ -808,7 +836,7 @@ final class Renderer {
 
         let library = try device.makeLibrary(source: Self.shaderSource, options: nil)
         func pipeline(_ frag: String, stencil: Bool = false, diagnostics: Bool? = nil,
-                      needsHDR: Bool = true) throws -> MTLRenderPipelineState {
+                      needsHDR: Bool = true, learnedConfidence: Bool? = nil) throws -> MTLRenderPipelineState {
             let desc = MTLRenderPipelineDescriptor()
             desc.vertexFunction = library.makeFunction(name: "fg_vertex")
             if needsHDR {
@@ -818,6 +846,9 @@ final class Renderer {
                 }
                 var isHDR = pixelFormat == .rgba16Float
                 constants.setConstantValue(&isHDR, type: .bool, index: 1)
+                if var learnedConfidence {
+                    constants.setConstantValue(&learnedConfidence, type: .bool, index: 2)
+                }
                 desc.fragmentFunction = try library.makeFunction(name: frag, constantValues: constants)
             } else {
                 desc.fragmentFunction = library.makeFunction(name: frag)
@@ -833,7 +864,8 @@ final class Renderer {
         neuralNoDebugPipeline = try pipeline("fg_neural", diagnostics: false)
         interpFastPipeline = try pipeline("fg_interp_fast", stencil: true)
         interpComplexPipeline = try pipeline("fg_interp", stencil: true, diagnostics: false)
-        neuralFastPipeline = try pipeline("fg_neural_fast", stencil: true)
+        neuralFastPipeline = try pipeline("fg_neural_fast", stencil: true, learnedConfidence: false)
+        neuralFastConfidencePipeline = try pipeline("fg_neural_fast", stencil: true, learnedConfidence: true)
         neuralComplexPipeline = try pipeline("fg_neural", stencil: true, diagnostics: false)
 
         func stencilState(compare: MTLCompareFunction, pass: MTLStencilOperation) throws -> MTLDepthStencilState {
@@ -981,7 +1013,8 @@ final class Renderer {
                 content: content == .games ? 0 : (content == .video ? 1 : 2),
                 tol: content.matchTolerance,
                 fscale: SIMD2(Float(a.texture.width) / Float(flow.a.width), Float(a.texture.height) / Float(flow.a.height)),
-                hasHUDMask: hudMask == nil ? 0 : 1)
+                hasHUDMask: hudMask == nil ? 0 : 1,
+                hasLearnedConf: nf.mask.pixelFormat == .rg16Float ? 1 : 0)
             if globals.isEmpty { globals = [SIMD2(0, 0)] }
             enc.setFragmentBytes(&p, length: MemoryLayout<NeuralParams>.stride, index: 0)
             enc.setFragmentBytes(&globals, length: MemoryLayout<SIMD2<Float>>.stride * globals.count, index: 1)
@@ -1013,7 +1046,12 @@ final class Renderer {
         }
         if useStencil {
             // Only pixels written by the fast shader replace stencil. Discards leave it at zero.
-            enc.setRenderPipelineState(neural != nil ? neuralFastPipeline : interpFastPipeline)
+            let fastPipeline = if let neural {
+                neural.mask.pixelFormat == .rg16Float ? neuralFastConfidencePipeline : neuralFastPipeline
+            } else {
+                interpFastPipeline
+            }
+            enc.setRenderPipelineState(fastPipeline)
             enc.setDepthStencilState(fastStencilState)
             enc.setStencilReferenceValue(1)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)

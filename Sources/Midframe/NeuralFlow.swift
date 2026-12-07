@@ -11,12 +11,15 @@ import Metal
 ///   flow.xy  where each midpoint pixel's content is in the previous frame (input px)
 ///   flow.zw  where it is in the next frame
 ///   mask     how much of the blend comes from the previous frame
+///   conf     optional learned confidence in the interpolation
 /// The renderer does the warp at full resolution (`fg_neural`), so output sharpness doesn't depend
 /// on the model's input size.
 final class NeuralFlow {
     /// The model's input size (from the model; 960x544 by default). Outputs are 1/4 of it.
     let inputWidth: Int
     let inputHeight: Int
+    let outputChannels: Int
+    var hasConfidenceChannel: Bool { outputChannels == 6 }
     var outputWidth: Int { inputWidth / 4 }
     var outputHeight: Int { inputHeight / 4 }
 
@@ -38,6 +41,7 @@ final class NeuralFlow {
     private var warmUpInput: MLDictionaryFeatureProvider?
     private let flowStaging: UnsafeMutablePointer<SIMD4<Float16>>
     private var maskStaging: UnsafeMutablePointer<Float16>?
+    private let maskConfStaging: UnsafeMutablePointer<SIMD2<Float16>>?
     private let lock = NSLock()
     private var freeOutputs: [(flow: MTLTexture, mask: MTLTexture)] = []
 
@@ -143,6 +147,12 @@ final class NeuralFlow {
         guard let img = model.modelDescription.inputDescriptionsByName["img0"]?.imageConstraint else {
             throw FGError("model has no image input img0")
         }
+        guard let feature = model.modelDescription.outputDescriptionsByName["flow_mask"],
+              let constraint = feature.multiArrayConstraint, constraint.shape.count == 4,
+              [5, 6].contains(constraint.shape[1].intValue) else {
+            throw FGError("model must have a five- or six-channel flow_mask output")
+        }
+        outputChannels = constraint.shape[1].intValue
         inputWidth = img.pixelsWide
         inputHeight = img.pixelsHigh
         self.device = device
@@ -181,10 +191,9 @@ final class NeuralFlow {
         tInput[0] = 0.5
         let w = img.pixelsWide / 4, h = img.pixelsHigh / 4
         let pixels = w * h
-        let shape: [NSNumber] = [1, 5, NSNumber(value: h), NSNumber(value: w)]
+        let shape: [NSNumber] = [1, NSNumber(value: outputChannels), NSNumber(value: h), NSNumber(value: w)]
         outputShape = shape
-        if let feature = model.modelDescription.outputDescriptionsByName["flow_mask"],
-           feature.multiArrayConstraint?.dataType == .float16,
+        if constraint.dataType == .float16,
            let backing = try? MLMultiArray(shape: shape, dataType: .float16),
            feature.isAllowedValue(MLFeatureValue(multiArray: backing)) {
             let options = MLPredictionOptions()
@@ -195,11 +204,13 @@ final class NeuralFlow {
             outputBacking = nil
         }
         flowStaging = .allocate(capacity: pixels)
+        maskConfStaging = outputChannels == 6 ? .allocate(capacity: pixels) : nil
     }
 
     deinit {
         flowStaging.deallocate()
         maskStaging?.deallocate()
+        maskConfStaging?.deallocate()
     }
 
     /// Encodes the model input downscale. Keep the returned retention object until GPU completion.
@@ -261,7 +272,8 @@ final class NeuralFlow {
     }
 
     /// Runs the model on two shrunk frames (prev, next). Returns the flow (rgba16Float) and blend
-    /// mask (r16Float) textures at 1/4 input resolution; give them back with `recycle`.
+    /// mask (r16Float, or rg16Float with confidence in G) textures at 1/4 input resolution.
+    /// Give them back with `recycle`.
     func infer(_ a: CVPixelBuffer, _ b: CVPixelBuffer) throws -> (flow: MTLTexture, mask: MTLTexture) {
         frameInferenceLock.lock()
         defer { frameInferenceLock.unlock() }
@@ -299,7 +311,29 @@ final class NeuralFlow {
         let region = MTLRegionMake2D(0, 0, w, h)
         let flow = flowStaging
 
+        func packStrided<T, MaskPixel>(_ p: UnsafePointer<T>, mask: UnsafeMutablePointer<MaskPixel>,
+                                       convert: (T) -> Float16, maskPixel: (Int) -> MaskPixel) {
+            let c1 = p + cs, c2 = c1 + cs, c3 = c2 + cs
+            for y in 0..<h {
+                let row = y * ys, dst = y * w
+                for x in 0..<w {
+                    let i = row + x * xs
+                    flow[dst + x] = SIMD4(convert(p[i]), convert(c1[i]), convert(c2[i]), convert(c3[i]))
+                    mask[dst + x] = maskPixel(i)
+                }
+            }
+        }
+
         func uploadStrided<T>(_ p: UnsafePointer<T>, convert: (T) -> Float16) {
+            let c4 = p + 4 * cs
+            if let maskConf = maskConfStaging {
+                let c5 = c4 + cs
+                packStrided(p, mask: maskConf, convert: convert) { i in
+                    SIMD2(convert(c4[i]), convert(c5[i]))
+                }
+                tex.mask.replace(region: region, mipmapLevel: 0, withBytes: maskConf, bytesPerRow: w * 4)
+                return
+            }
             let mask: UnsafeMutablePointer<Float16>
             if let maskStaging {
                 mask = maskStaging
@@ -307,15 +341,7 @@ final class NeuralFlow {
                 mask = .allocate(capacity: w * h)
                 maskStaging = mask
             }
-            let c1 = p + cs, c2 = c1 + cs, c3 = c2 + cs, c4 = c3 + cs
-            for y in 0..<h {
-                let row = y * ys, dst = y * w
-                for x in 0..<w {
-                    let i = row + x * xs
-                    flow[dst + x] = SIMD4(convert(p[i]), convert(c1[i]), convert(c2[i]), convert(c3[i]))
-                    mask[dst + x] = convert(c4[i])
-                }
-            }
+            packStrided(p, mask: mask, convert: convert) { convert(c4[$0]) }
             tex.mask.replace(region: region, mipmapLevel: 0, withBytes: mask, bytesPerRow: w * 2)
         }
 
@@ -341,7 +367,24 @@ final class NeuralFlow {
                     for i in vectorEnd..<pixels {
                         flow[i] = SIMD4(p[i], c1[i], c2[i], c3[i])
                     }
-                    tex.mask.replace(region: region, mipmapLevel: 0, withBytes: c3 + cs, bytesPerRow: w * 2)
+                    let c4 = c3 + cs
+                    if let maskConf = maskConfStaging {
+                        let c5 = c4 + cs
+                        for i in stride(from: 0, to: vectorEnd, by: 4) {
+                            let m = UnsafeRawPointer(c4 + i).loadUnaligned(as: SIMD4<Float16>.self)
+                            let conf = UnsafeRawPointer(c5 + i).loadUnaligned(as: SIMD4<Float16>.self)
+                            maskConf[i] = SIMD2(m[0], conf[0])
+                            maskConf[i + 1] = SIMD2(m[1], conf[1])
+                            maskConf[i + 2] = SIMD2(m[2], conf[2])
+                            maskConf[i + 3] = SIMD2(m[3], conf[3])
+                        }
+                        for i in vectorEnd..<pixels {
+                            maskConf[i] = SIMD2(c4[i], c5[i])
+                        }
+                        tex.mask.replace(region: region, mipmapLevel: 0, withBytes: maskConf, bytesPerRow: w * 4)
+                    } else {
+                        tex.mask.replace(region: region, mipmapLevel: 0, withBytes: c4, bytesPerRow: w * 2)
+                    }
                 } else {
                     uploadStrided(p, convert: { $0 })
                 }
@@ -362,7 +405,7 @@ final class NeuralFlow {
             d.storageMode = .shared
             return device.makeTexture(descriptor: d)!
         }
-        return (make(.rgba16Float), make(.r16Float))
+        return (make(.rgba16Float), make(hasConfidenceChannel ? .rg16Float : .r16Float))
     }
 
     func recycle(_ t: (flow: MTLTexture, mask: MTLTexture)) {
