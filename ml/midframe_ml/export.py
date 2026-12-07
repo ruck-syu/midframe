@@ -16,15 +16,15 @@ from .student import MidNet, count_params
 
 
 class _Wrapped(torch.nn.Module):
-    """Core ML-friendly signature: t as a (1,1,1,1) tensor; one output tensor (flow ‖ mask)."""
+    """Core ML-friendly signature with one tensor for flow, mask, and optional confidence."""
 
     def __init__(self, net: MidNet):
         super().__init__()
         self.net = net
 
     def forward(self, img0, img1, t):
-        flow, mask = self.net(img0, img1, t)
-        return torch.cat((flow, mask), 1)
+        flow, mask, conf = self.net(img0, img1, t, return_confidence=True)
+        return torch.cat((flow, mask, conf), 1) if conf is not None else torch.cat((flow, mask), 1)
 
 
 def export(net: MidNet, width: int, height: int, out: Path, images: bool = True):
@@ -45,7 +45,8 @@ def export(net: MidNet, width: int, height: int, out: Path, images: bool = True)
         compute_precision=ct.precision.FLOAT16,
         convert_to="mlprogram",
     )
-    model.short_description = "Midframe MidNet: flows to frame 0/1 and blend mask at 1/4 resolution"
+    fields = "flows to frame 0/1, blend mask, and confidence" if net.confidence_head else "flows to frame 0/1 and blend mask"
+    model.short_description = f"Midframe MidNet: {fields} at 1/4 resolution"
     out.parent.mkdir(parents=True, exist_ok=True)
     model.save(str(out))
     return out
@@ -72,18 +73,22 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoint", type=Path)
     ap.add_argument("--random", action="store_true", help="untrained weights (speed check)")
+    ap.add_argument("--confidence-head", action="store_true", help="include the confidence channel with --random")
     ap.add_argument("--width", type=int, default=960)
     ap.add_argument("--height", type=int, default=544)
     ap.add_argument("--out", type=Path, default=Path("exports/midnet.mlpackage"))
     ap.add_argument("--bench", action="store_true")
     ap.add_argument("--tensor-inputs", action="store_true", help="float tensor inputs instead of images")
     a = ap.parse_args()
-    net = MidNet()
     if a.checkpoint:
         state = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
-        net = MidNet(tuple(state.get("widths", (24, 48, 96, 128, 160))))
-        net.load_state_dict(state["student"] if "student" in state else state)
-    elif not a.random:
+        weights = state.get("student", state)
+        confidence_head = state.get("confidence_head", False) or weights["head.weight"].shape[0] == 6
+        net = MidNet(tuple(state.get("widths", (24, 48, 96, 128, 160))), confidence_head=confidence_head)
+        net.load_compatible_state_dict(weights)
+    elif a.random:
+        net = MidNet(confidence_head=a.confidence_head)
+    else:
         ap.error("--checkpoint or --random required")
     print(f"MidNet: {count_params(net) / 1e6:.2f} M parameters, input {a.width}x{a.height}")
     export(net, a.width, a.height, a.out, images=not a.tensor_inputs)
