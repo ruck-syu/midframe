@@ -86,6 +86,7 @@ enum SelfTest {
             ok = try testNeural(device, cache, flow, renderer, neural: neural) && ok
         }
         ok = try testNV12Pipeline(device, cache, flow, renderer, neural: neural) && ok
+        ok = try testWave1Features(device, cache, flow, renderer, neural: neural) && ok
         renderer.content = .games
         renderer.engine = .classic
 
@@ -188,6 +189,282 @@ enum SelfTest {
         print("  change detection, NV12 duplicate (wall) : \(ms(diffTimes[6]))")
 
         print(ok ? "\nPASS" : "\nFAIL")
+        return ok
+    }
+
+    // MARK: Quality gate, HUD lock, HDR and replay
+
+    static func testWave1Features(_ device: MTLDevice, _ cache: CVMetalTextureCache,
+                                  _ flow: FlowEstimator, _ renderer: Renderer, neural: NeuralFlow?) throws -> Bool {
+        print("\nquality gate, HUD lock, HDR and replay")
+        let detector = try ChangeDetector(device: device, pool: flow.pool, queue: flow.queue)
+        renderer.content = .games
+        renderer.engine = .classic
+        var ok = try testQualityGate(device, cache, flow, detector: detector, neural: neural)
+        ok = try testHUDMask(device, cache, flow, renderer, detector: detector) && ok
+        ok = try testHDR(device, flow, detector: detector) && ok
+        ok = try testDumpReplay(device, flow, renderer, detector: detector) && ok
+        return ok
+    }
+
+    private static func preparedFrame(_ device: MTLDevice, _ cache: CVMetalTextureCache, _ flow: FlowEstimator,
+                                      pixels: [UInt8], index: UInt64, prev: CapturedFrame? = nil) throws -> CapturedFrame {
+        let frame = try makeFrame(device, cache, pixels: pixels, index: index)
+        let aux = flow.process(frame: frame.texture, prev: prev?.aux).0
+        return CapturedFrame(index: index, pixelBuffer: frame.pixelBuffer, cvTexture: frame.cvTexture,
+                             texture: frame.texture, displayTime: frame.displayTime, arrivalTime: 0, aux: aux)
+    }
+
+    private static func testQualityGate(_ device: MTLDevice, _ cache: CVMetalTextureCache, _ flow: FlowEstimator,
+                                        detector: ChangeDetector, neural: NeuralFlow?) throws -> Bool {
+        let gate = try QualityGate(device: device, queue: flow.queue)
+        let a = try preparedFrame(device, cache, flow, pixels: hudScene(pan: 0), index: 0)
+        let b = try preparedFrame(device, cache, flow, pixels: hudScene(pan: 60), index: 1, prev: a)
+        if let neural { try attachNeural(neural, a, b) }
+        let white = [UInt8](repeating: 255, count: width * height * 4)
+        let flash = try preparedFrame(device, cache, flow, pixels: white, index: 2, prev: b)
+
+        func assess(_ a: CapturedFrame, _ b: CapturedFrame) throws -> QualityGate.Assessment {
+            guard let aLuma = a.aux?.retainLumaLevel0(), let aux = b.aux,
+                  let bLuma = aux.retainLumaLevel0(), let fields = aux.flowFromPrev else {
+                throw FGError("missing flow or luma for quality gate")
+            }
+            let comparison = detector.compare(a.texture, b.texture)
+            guard let mask = comparison.mask else { throw FGError("missing quality gate change mask") }
+            defer { detector.recycle(mask) }
+            return withExtendedLifetime((aLuma.token, bLuma.token)) {
+                gate.evaluate(prevLuma: aLuma.texture, curLuma: bLuma.texture, flowA: fields.a, flowB: fields.b,
+                              neuralFlow: aux.neural?.flow, changeMask: mask,
+                              changedFraction: Double(comparison.changedBlocks) / Double(mask.width * mask.height),
+                              hasDominantMotion: aux.globalMotion.contains { hypot($0.x, $0.y) >= 0.5 },
+                              content: .games)
+            }
+        }
+
+        let clean = try assess(a, b)
+        let flashed = try assess(b, flash)
+        let firstRecovery = try assess(a, b)
+        let secondRecovery = try assess(a, b)
+        let cleanOK = !clean.shouldGate && !clean.isFadeOrFlash
+        let flashOK = flashed.shouldGate && flashed.isFadeOrFlash && flashed.meanLumaDelta > 0.25
+        let recoveryOK = firstRecovery.shouldGate && !firstRecovery.isFadeOrFlash
+            && !secondRecovery.shouldGate && !secondRecovery.isFadeOrFlash
+        print("  quality gate: clean \(cleanOK ? "ok" : "FAILED"), flash \(flashOK ? "ok" : "FAILED"), "
+              + "two-pair recovery \(recoveryOK ? "ok" : "FAILED") (flash luma Δ \(flashed.meanLumaDelta))")
+        return cleanOK && flashOK && recoveryOK
+    }
+
+    private static func testHUDMask(_ device: MTLDevice, _ cache: CVMetalTextureCache, _ flow: FlowEstimator,
+                                    _ renderer: Renderer, detector: ChangeDetector) throws -> Bool {
+        let tracker = try HUDMaskTracker(device: device, pool: flow.pool, queue: flow.queue)
+        func update(_ a: CapturedFrame, _ b: CapturedFrame) throws -> MTLTexture {
+            guard let aLuma = a.aux?.retainLumaLevel0(), let aux = b.aux,
+                  let bLuma = aux.retainLumaLevel0() else { throw FGError("missing luma for HUD tracker") }
+            let comparison = detector.compare(a.texture, b.texture)
+            guard let changes = comparison.mask else { throw FGError("missing HUD change mask") }
+            defer { detector.recycle(changes) }
+            let mask = withExtendedLifetime((aLuma.token, bLuma.token)) {
+                tracker.update(prevLuma: aLuma.texture, curLuma: bLuma.texture, changeMask: changes,
+                               changedFraction: Double(comparison.changedBlocks) / Double(changes.width * changes.height),
+                               hasDominantMotion: aux.globalMotion.contains { hypot($0.x, $0.y) >= 0.5 })
+            }
+            guard let mask else { throw FGError("HUD tracker produced no mask for panning scene") }
+            return mask
+        }
+
+        var a = try preparedFrame(device, cache, flow, pixels: hudScene(pan: 0), index: 0)
+        var b = a
+        var lastStartPixels: [UInt8] = []
+        var lastEndPixels: [UInt8] = []
+        for step in 1...8 {
+            a = b
+            let pixels = hudScene(pan: Double(step * 20))
+            if step == 7 { lastStartPixels = pixels }
+            if step == 8 { lastEndPixels = pixels }
+            b = try preparedFrame(device, cache, flow, pixels: pixels, index: UInt64(step), prev: a)
+            let mask = try update(a, b)
+            if step == 8 { b.aux?.hudMask = mask }
+            else { flow.pool.recycle(mask) }
+        }
+        guard let mask = b.aux?.hudMask, let fields = b.aux?.flowFromPrev else {
+            throw FGError("missing final HUD mask or flow")
+        }
+
+        let block = FlowEstimator.baseDownscale
+        let lockedBytes = try readBytes(mask, bytesPerPixel: 1, queue: flow.queue)
+        let job = Renderer.Job.interpolate(a, b, flow: fields, t: 0.5)
+        b.aux?.hudMask = nil
+        defer { b.aux?.hudMask = mask }
+        let unmasked = try Eval.render(device, renderer, job, width, height)
+        b.aux?.hudMask = mask
+        let masked = try Eval.render(device, renderer, job, width, height)
+        let truth = hudScene(pan: 150), background = hudScene(pan: 150, withText: false)
+        var textSamples = 0, maskedError = 0.0, unmaskedError = 0.0
+        var lockedBlocks = Set<Int>()
+        for y in hudRect.y0..<hudRect.y1 {
+            for x in hudRect.x0..<hudRect.x1 {
+                let offset = (y * width + x) * 4
+                let channels = offset..<(offset + 3)
+                guard channels.contains(where: { truth[$0] != background[$0] }),
+                      channels.allSatisfy({ truth[$0] == lastStartPixels[$0] && truth[$0] == lastEndPixels[$0] })
+                else { continue }
+                let blockIndex = y / block * mask.width + x / block
+                if lockedBytes[blockIndex] > 0 { lockedBlocks.insert(blockIndex) }
+                for channel in channels {
+                    let maskedDelta = Double(masked[channel]) - Double(truth[channel])
+                    let unmaskedDelta = Double(unmasked[channel]) - Double(truth[channel])
+                    maskedError += maskedDelta * maskedDelta
+                    unmaskedError += unmaskedDelta * unmaskedDelta
+                    textSamples += 1
+                }
+            }
+        }
+        func score(_ squaredError: Double) -> Double {
+            squaredError == 0 ? 99 : 10 * log10(255 * 255 * Double(textSamples) / squaredError)
+        }
+        let plainPSNR = score(unmaskedError), trackedPSNR = score(maskedError)
+
+        // Reveal a flat, contrasting patch under the HUD. The rest of the scene continues
+        // panning, while the patch removes both the old text and any matching background edges.
+        var removed = hudScene(pan: 180, withText: false)
+        for y in (hudRect.y0 - 2 * block)..<(hudRect.y1 + 2 * block) {
+            for x in (hudRect.x0 - 2 * block)..<(hudRect.x1 + 2 * block) {
+                let offset = (y * width + x) * 4
+                removed[offset] = 255
+                removed[offset + 1] = 0
+                removed[offset + 2] = 255
+            }
+        }
+        let next = try preparedFrame(device, cache, flow, pixels: removed, index: 9, prev: b)
+        let releasedMask = try update(b, next)
+        defer { flow.pool.recycle(releasedMask) }
+        let releasedBytes = try readBytes(releasedMask, bytesPerPixel: 1, queue: flow.queue)
+        let rows = (hudRect.y0 / block)...((hudRect.y1 - 1) / block)
+        let columns = (hudRect.x0 / block)...((hudRect.x1 - 1) / block)
+        let remaining = rows.reduce(0) { count, row in
+            count + columns.filter { releasedBytes[row * releasedMask.width + $0] > 0 }.count
+        }
+        let ok = !lockedBlocks.isEmpty && textSamples > 0 && trackedPSNR >= plainPSNR && remaining == 0
+        print(String(format: "  HUD mask: %d locked text blocks, PSNR %.2f → %.2f dB, %d still locked after removal (%@)",
+                     lockedBlocks.count, plainPSNR, trackedPSNR, remaining, ok ? "ok" : "FAILED"))
+        return ok
+    }
+
+    private static func testHDR(_ device: MTLDevice, _ flow: FlowEstimator, detector: ChangeDetector) throws -> Bool {
+        let w = 128, h = 96
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        d.storageMode = .shared
+        d.usage = .shaderRead
+        guard let a = device.makeTexture(descriptor: d), let b = device.makeTexture(descriptor: d) else {
+            throw FGError("cannot allocate HDR fixtures")
+        }
+        var pixels = [SIMD4<Float16>](repeating: SIMD4(0.25, 0.5, 0.75, 1), count: w * h)
+        for y in 24..<72 {
+            for x in 24..<96 { pixels[y * w + x] = SIMD4(3, 3, 3, 1) }
+        }
+        let wholeFrame = MTLRegionMake2D(0, 0, w, h)
+        pixels.withUnsafeBytes { bytes in
+            for texture in [a, b] {
+                texture.replace(region: wholeFrame, mipmapLevel: 0, withBytes: bytes.baseAddress!, bytesPerRow: w * 8)
+            }
+        }
+        let same = detector.compare(a, b)
+        guard let sameMask = same.mask else { throw FGError("missing identical HDR comparison mask") }
+        detector.recycle(sameMask)
+        let editedHighlight = [SIMD4<Float16>](repeating: SIMD4(2, 2, 2, 1), count: 64)
+        editedHighlight.withUnsafeBytes { bytes in
+            b.replace(region: MTLRegionMake2D(64, 32, 8, 8), mipmapLevel: 0,
+                      withBytes: bytes.baseAddress!, bytesPerRow: 8 * 8)
+        }
+        let changed = detector.compare(a, b)
+        guard let changeMask = changed.mask else { throw FGError("missing modified HDR comparison mask") }
+        let auxA = flow.process(frame: a, prev: nil).0
+        let auxB = flow.process(frame: b, prev: auxA, changeMask: changeMask).0
+        guard let copy = auxB.copy, copy.pixelFormat == .rgba16Float, let fields = auxB.flowFromPrev else {
+            print("  HDR: FAILED to produce float copy and flow")
+            return false
+        }
+
+        let renderer = try Renderer(device: device, pixelFormat: .rgba16Float)
+        renderer.engine = .classic
+        d.usage = .renderTarget
+        guard let target = device.makeTexture(descriptor: d), let cmd = renderer.makeCommandBuffer() else {
+            throw FGError("cannot allocate HDR render resources")
+        }
+        let fa = CapturedFrame(index: 0, texture: a, displayTime: 0, arrivalTime: 0, aux: auxA)
+        let fb = CapturedFrame(index: 1, texture: b, displayTime: 1.0 / 30, arrivalTime: 0, aux: auxB)
+        renderer.encode(.interpolate(fa, fb, flow: fields, t: 0.5), into: target, cmd: cmd)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { throw cmd.error ?? FGError("HDR render failed") }
+
+        func red(_ texture: MTLTexture) throws -> Float16 {
+            let bytes = try readBytes(texture, bytesPerPixel: 8, queue: flow.queue)
+            let bits = bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: (48 * w + 48) * 8, as: UInt16.self) }
+            return Float16(bitPattern: bits)
+        }
+        let copied = try red(copy), rendered = try red(target)
+        let ok = same.changedBlocks == 0 && changed.changedBlocks == 1 && copied == 3 && rendered > 2.5
+        print("  HDR: identical/edited blocks \(same.changedBlocks)/\(changed.changedBlocks), "
+              + "copied highlight \(copied), rendered highlight \(rendered) (\(ok ? "ok" : "FAILED"))")
+        return ok
+    }
+
+    private static func testDumpReplay(_ device: MTLDevice, _ flow: FlowEstimator, _ renderer: Renderer,
+                                       detector: ChangeDetector) throws -> Bool {
+        let w = 128, h = 96
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        d.storageMode = .shared
+        d.usage = .shaderRead
+        func makeInput(shift: Int) throws -> MTLTexture {
+            guard let texture = device.makeTexture(descriptor: d) else { throw FGError("cannot allocate dump fixture") }
+            var pixels = [UInt8](repeating: 255, count: w * h * 4)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let shade = UInt8(255 * pattern(Double(x + shift), Double(y), seed: 11))
+                    let offset = (y * w + x) * 4
+                    pixels[offset] = shade
+                    pixels[offset + 1] = shade
+                    pixels[offset + 2] = shade
+                }
+            }
+            pixels.withUnsafeBytes { bytes in
+                texture.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0,
+                                withBytes: bytes.baseAddress!, bytesPerRow: w * 4)
+            }
+            return texture
+        }
+
+        let a = try makeInput(shift: 0), b = try makeInput(shift: 8)
+        let auxA = flow.process(frame: a, prev: nil).0
+        let change = detector.compare(a, b)
+        guard let mask = change.mask else { throw FGError("missing dump fixture change mask") }
+        let auxB = flow.process(frame: b, prev: auxA, changeMask: mask).0
+        guard let fields = auxB.flowFromPrev else { throw FGError("missing dump fixture flow") }
+        let fa = CapturedFrame(index: 0, texture: a, displayTime: 0, arrivalTime: 0, aux: auxA)
+        let fb = CapturedFrame(index: 1, texture: b, displayTime: 1.0 / 30, arrivalTime: 0, aux: auxB)
+
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent("midframe-selftest-\(UUID())", isDirectory: true)
+        defer { try? fm.removeItem(at: directory) }
+        let pair = try FrameDump.write(device: device, renderer: renderer, a: fa, b: fb, flow: fields, t: 0.5,
+                                       content: .games, engine: .classic, statsLine: "selftest", to: directory)
+        let pngs = ["A.png", "B.png", "generated.png", "flow.png", "branch.png", "kind.png"]
+        let missingDump = (pngs + ["meta.json"]).filter { !fm.fileExists(atPath: pair.appendingPathComponent($0).path) }
+        guard missingDump.isEmpty else {
+            print("  dump: FAILED, missing \(missingDump.joined(separator: ", "))")
+            return false
+        }
+        let metadata = try JSONDecoder().decode(FrameDump.Metadata.self,
+                                                from: Data(contentsOf: pair.appendingPathComponent("meta.json")))
+        let output = directory.appendingPathComponent("replay", isDirectory: true)
+        let replayed = try Eval.runReplay(Eval.ReplayOptions(dir: pair, out: output))
+        let missingReplay = ["classic", "neural", "flow", "branch", "kind", "sheet"].filter {
+            !fm.fileExists(atPath: output.appendingPathComponent("replay_\($0).png").path)
+        }
+        let ok = replayed && missingReplay.isEmpty && metadata.width == w && metadata.height == h
+            && metadata.engine == Engine.classic.rawValue && metadata.content == ContentType.games.rawValue && metadata.t == 0.5
+        print(ok ? "  dump and replay: ok" : "  dump and replay: FAILED (missing replay outputs: \(missingReplay))")
         return ok
     }
 

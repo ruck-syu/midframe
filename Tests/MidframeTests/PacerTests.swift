@@ -1,0 +1,196 @@
+import XCTest
+@testable import Midframe
+
+final class PacerTests: XCTestCase {
+    func testNewestFrameCanFillPhaseZeroWithoutSuccessor() {
+        let interval = 1.0 / 30
+        let times = [0, interval, 2 * interval]
+
+        for multiplier in [2, 3] {
+            var pacer = Pacer(multiplier: multiplier)
+            let phase = interval / Double(multiplier)
+            pacer.updateDelay(interval: interval, readyLatency: 0, now: 0, target: 0)
+            XCTAssertEqual(pacer.decide(times: times, contentTime: times[2] + phase * 0.9),
+                           .single(index: 2, kind: .source), "\(multiplier)× phase zero")
+            XCTAssertEqual(pacer.decide(times: [times[2]], contentTime: times[2] + phase * 0.9),
+                           .single(index: 0, kind: .source), "\(multiplier)× with just one retained frame")
+            XCTAssertEqual(pacer.decide(times: times, contentTime: times[2] + phase * 1.1),
+                           .single(index: 2, kind: .held), "\(multiplier)× after phase zero")
+        }
+    }
+
+    func testCompatibleCadencesLockWithoutHoldsOrStepFlips() {
+        for (sourceHz, displayHz, multiplier, content) in [
+            (60, 120, 2, ContentType.games), (60, 120, 2, .video),
+            (30, 60, 2, .games), (30, 120, 2, .games), (40, 120, 3, .games),
+        ] {
+            let interval = 1.0 / Double(sourceHz)
+            let refresh = 1.0 / Double(displayHz)
+            let grid = displayHz / sourceHz
+            let ticksPerPhase = grid / multiplier
+            let sourceOffset = 0.002
+            let leadJitter = [-0.003, 0.003, -0.001, 0.001]
+            let name = "\(sourceHz)→\(displayHz) Hz \(multiplier)× \(content.rawValue)"
+            var pacer = Pacer(multiplier: multiplier, steady: content.steadyPacing)
+            var steps = 0, holds = 0, flips = 0, cadenceErrors = 0, newestSources = 0
+            var firstGridTick = 0
+            let firstMeasuredTick = displayHz * 2
+
+            for tick in 0..<(displayHz * 6) {
+                let target = Double(tick) * refresh
+                let now = target - refresh - leadJitter[tick % leadJitter.count]
+                let latest = Int(floor((now - 0.014 - sourceOffset) / interval))
+                guard latest >= 0 else { continue }
+                let first = max(0, latest - 4)
+                let times = (first...latest).map { Double($0) * interval + sourceOffset }
+                pacer.updateDelay(interval: interval, readyLatency: 0.014, now: now, target: target,
+                                  refresh: refresh, times: times)
+
+                guard tick >= firstMeasuredTick else { continue }
+                let contentTime = target - pacer.delay
+                let decision = pacer.decide(times: times, contentTime: contentTime)
+                if case .single(_, .held) = decision { holds += 1; pacer.noteStarved() }
+                else { pacer.noteFed() }
+                if tick == firstMeasuredTick {
+                    steps = pacer.lockedSteps
+                    firstGridTick = Int(((contentTime - sourceOffset) / refresh).rounded())
+                }
+                if pacer.lockedRefresh != refresh || pacer.lockedSteps != steps { flips += 1 }
+                let gridTick = firstGridTick + tick - firstMeasuredTick
+                let index = gridTick / grid - first
+                let phase = gridTick % grid / ticksPerPhase
+                let expected: Pacer.Decision = phase == 0 ? .single(index: index, kind: .source)
+                    : .interpolate(a: index, b: index + 1, t: Double(phase) / Double(multiplier))
+                if decision != expected || abs(contentTime - sourceOffset - Double(gridTick) * refresh) > 1e-6 {
+                    cadenceErrors += 1
+                }
+                if decision == .single(index: times.count - 1, kind: .source) { newestSources += 1 }
+            }
+
+            XCTAssertGreaterThan(steps, 0, name)
+            XCTAssertEqual(holds, 0, name)
+            XCTAssertEqual(flips, 0, name)
+            XCTAssertEqual(cadenceErrors, 0, name)
+            XCTAssertEqual(pacer.intervalPart, Double(grid - ticksPerPhase) * refresh, accuracy: 1e-9, name)
+            if sourceHz == 60 { XCTAssertGreaterThan(newestSources, 0, name) }
+        }
+    }
+
+    func testIncompatibleCadencesUseUnlockedSourcePhase() {
+        let refresh = 1.0 / 120
+        for (sourceHz, multiplier) in [(24, 2), (60, 3)] {
+            let interval = 1.0 / Double(sourceHz)
+            var pacer = Pacer(multiplier: multiplier)
+            var locks = 0, holds = 0, newestSources = 0
+            for tick in 1...240 {
+                let target = Double(tick) * refresh
+                let now = target - refresh
+                let latest = Int(floor((now - 0.012) / interval))
+                guard latest >= 0 else { continue }
+                let times = (max(0, latest - 4)...latest).map { Double($0) * interval }
+                pacer.updateDelay(interval: interval, readyLatency: 0.012, now: now, target: target,
+                                  refresh: refresh, times: times)
+                if pacer.lockedRefresh != 0 || pacer.lockedSteps != 0 { locks += 1 }
+                let decision = pacer.decide(times: times, contentTime: target - pacer.delay)
+                if case .single(_, .held) = decision { holds += 1 }
+                if decision == .single(index: times.count - 1, kind: .source) { newestSources += 1 }
+            }
+            let name = "\(sourceHz)→120 Hz \(multiplier)×"
+            XCTAssertEqual(locks, 0, name)
+            XCTAssertEqual(holds, 0, name)
+            XCTAssertGreaterThan(newestSources, 0, name)
+        }
+    }
+
+    func testSteadyPacerRelocksSmoothlyAfterADuplicate() {
+        let refresh = 1.0 / 120
+        let interval = 2 * refresh
+        let sourceOffset = 0.002
+        var pacer = Pacer(multiplier: 2, steady: true)
+
+        func times(at now: Double, latency: Double, dropping duplicate: Int? = nil) -> [Double] {
+            let latest = Int(floor((now - latency - sourceOffset) / interval))
+            return ((latest - 5)...latest).filter { $0 != duplicate }.suffix(5)
+                .map { Double($0) * interval + sourceOffset }
+        }
+
+        let duplicateTick = 240
+        for tick in 0..<duplicateTick {
+            let target = Double(tick) * refresh
+            let now = target - refresh
+            pacer.updateDelay(interval: interval, readyLatency: 0.016, now: now, target: target,
+                              refresh: refresh, times: times(at: now, latency: 0.016))
+        }
+        XCTAssertEqual(pacer.lockedRefresh, refresh)
+        let lockedDelay = pacer.delay
+
+        let target = Double(duplicateTick) * refresh
+        let lead = refresh - 0.003
+        let now = target - lead
+        let duplicate = Int(floor((now - 0.010 - sourceOffset) / interval)) - 1
+        pacer.updateDelay(interval: interval, readyLatency: 0.010, now: now, target: target,
+                          refresh: refresh, times: times(at: now, latency: 0.010, dropping: duplicate))
+        XCTAssertEqual(pacer.lockedRefresh, 0)
+        XCTAssertEqual(pacer.lockedSteps, 0)
+        let unlockedBudget = interval / 2 + 0.010 + lead + pacer.jitterMargin
+        XCTAssertEqual(pacer.delay, lockedDelay + 0.003 * (unlockedBudget - lockedDelay), accuracy: 1e-9)
+
+        var relocked = false
+        var largestDip = 0.0
+        for tick in (duplicateTick + 1)...(duplicateTick + 240) {
+            let target = Double(tick) * refresh
+            let now = target - lead
+            let previousDelay = pacer.delay
+            pacer.updateDelay(interval: interval, readyLatency: 0.010, now: now, target: target,
+                              refresh: refresh, times: times(at: now, latency: 0.010, dropping: duplicate))
+            if pacer.lockedRefresh > 0, !relocked {
+                XCTAssertLessThanOrEqual(abs(pacer.delay - previousDelay), refresh / 2 + 1e-6)
+                relocked = true
+            } else if relocked {
+                XCTAssertEqual(pacer.lockedRefresh, refresh)
+                largestDip = max(largestDip, previousDelay - pacer.delay)
+            }
+        }
+        XCTAssertTrue(relocked)
+        XCTAssertEqual(largestDip, 0, accuracy: 1e-9)
+    }
+
+    func testDelayRecoversWithinOneSecondAfterHitch() {
+        let interval = 1.0 / 30
+        let lead = 1.0 / 60
+        var pacer = Pacer(multiplier: 0)
+        pacer.updateDelay(interval: 0.125, readyLatency: 0.014, now: 0, target: lead)
+        for tick in 1...60 {
+            let now = Double(tick) / 60
+            pacer.updateDelay(interval: interval, readyLatency: 0.014, now: now, target: now + lead)
+        }
+        XCTAssertEqual(pacer.delay, interval + 0.014 + lead + 0.0015, accuracy: 0.005)
+    }
+
+    func testNewTimelineClearsLockDelayAndStarvation() {
+        let refresh = 1.0 / 120
+        let interval = 2 * refresh
+        var pacer = Pacer(multiplier: 2, steady: true)
+        for frame in 4...65 {
+            let now = Double(frame) * interval
+            let times = ((frame - 4)...frame).map { Double($0) * interval }
+            pacer.updateDelay(interval: interval, readyLatency: 0.014, now: now,
+                              target: now + refresh, refresh: refresh, times: times)
+        }
+        XCTAssertEqual(pacer.lockedRefresh, refresh)
+        pacer.noteStarved()
+        XCTAssertGreaterThan(pacer.jitterMargin, 0.004)
+
+        pacer.updateDelay(interval: interval, readyLatency: 0.010, now: 0,
+                          target: refresh, refresh: refresh, times: [0])
+        XCTAssertEqual(pacer.lockedRefresh, 0)
+        XCTAssertEqual(pacer.lockedSteps, 0)
+        XCTAssertEqual(pacer.jitterMargin, 0.004)
+        XCTAssertEqual(pacer.delay, interval / 2 + 0.010 + refresh + 0.004, accuracy: 1e-9)
+
+        pacer.reset()
+        XCTAssertEqual(pacer.delay, 0)
+        XCTAssertEqual(pacer.multiplier, 2)
+        XCTAssertTrue(pacer.steady)
+    }
+}
