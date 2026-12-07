@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 /// `midframe eval`: both engines on real footage, through the same code path as a live session.
 ///
 /// Input is a triplet folder made by `ml/midframe_ml/prepare.py` (frames a, b, c; b is the real
-/// middle frame). For each triplet the engines generate the midpoint from a and c, and are scored
+/// middle frame). For each triplet the engines interpolate from a and c at b's time, and are scored
 /// against b. Optionally writes side-by-side sheets: A | real middle | classic | neural.
 enum Eval {
     struct Options {
@@ -87,16 +87,35 @@ enum Eval {
         return o
     }
 
-    struct Row { let video: String; let content: String; let frames: [String] }
+    struct Row: Decodable {
+        let video: String
+        let content: String
+        let split: String?
+        let frames: [String]
+        let t: Double?
+
+        private enum CodingKeys: String, CodingKey {
+            case video, content, split, frames, t
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            video = (try? values.decode(String.self, forKey: .video)) ?? "?"
+            content = (try? values.decode(String.self, forKey: .content)) ?? "video"
+            split = try? values.decode(String.self, forKey: .split)
+            frames = try values.decode([String].self, forKey: .frames)
+            t = try? values.decode(Double.self, forKey: .t)
+        }
+    }
 
     static func run(_ o: Options) throws -> Bool {
         guard let device = MTLCreateSystemDefaultDevice() else { throw FGError("no Metal device") }
         let manifest = try String(contentsOf: o.dir.appendingPathComponent("manifest.jsonl"), encoding: .utf8)
+        let decoder = JSONDecoder()
         var rows: [Row] = manifest.split(separator: "\n").compactMap { line in
-            guard let j = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                  let frames = j["frames"] as? [String], frames.count == 3 else { return nil }
-            if o.split != "all", (j["split"] as? String) != o.split { return nil }
-            return Row(video: j["video"] as? String ?? "?", content: j["content"] as? String ?? "video", frames: frames)
+            guard let row = try? decoder.decode(Row.self, from: Data(line.utf8)),
+                  row.frames.count == 3, o.split == "all" || row.split == o.split else { return nil }
+            return row
         }
         guard !rows.isEmpty else { throw FGError("no triplets for split \(o.split) in \(o.dir.path)") }
         if rows.count > o.limit {   // evenly spaced sample
@@ -132,7 +151,8 @@ enum Eval {
             guard let field = fc.aux?.flowFromPrev else { continue }
             let attachedNeural = try attachNeural(neural, to: fa, fc)
             renderer.content = o.content ?? ContentType(rawValue: row.content == "animation" ? "video" : row.content) ?? .video
-            let job = Renderer.Job.interpolate(fa, fc, flow: field, t: 0.5)
+            let t = Float(row.t.map { min(max($0, 0.05), 0.95) } ?? 0.5)
+            let job = Renderer.Job.interpolate(fa, fc, flow: field, t: t)
             renderer.engine = .classic
             let gc = try render(device, renderer, job, w, h)
             renderer.engine = .neural
@@ -140,7 +160,7 @@ enum Eval {
             let usesNeural = attachedNeural && (renderer.content != .anime || renderer.neuralForAnime)
             let branchImage = try render(device, renderer, job, w, h, debugMode: 2)
             let branches = BranchCounts(branchImage, usesNeural: usesNeural)
-            let fade = zip(px[0].data, px[2].data).map { UInt8((Int($0) + Int($1) + 1) / 2) }
+            let fade = SelfTest.crossfade(a: px[0].data, b: px[2].data, t: Double(t))
             let gt = px[1].data
             let pc = psnr(gc, gt), pn = psnr(gn, gt), pf = psnr(fade, gt)
             let artifacts = artifactScores(a: px[0].data, b: gt, c: px[2].data,
