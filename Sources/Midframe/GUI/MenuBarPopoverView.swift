@@ -240,6 +240,30 @@ struct MenuBarPopoverView: View {
                     .lineLimit(1)
                     .fixedSize()
             }
+
+            if model.running || model.lastDumpURL != nil {
+                HStack(spacing: 8) {
+                    if model.running {
+                        Button("Dump Frame", action: model.captureFrameDump)
+                            .menuBarGlassButton(fallback: .bordered)
+                            .disabled(!model.canCaptureFrameDump)
+                            .fixedSize()
+                    }
+                    if model.lastDumpURL != nil {
+                        Button("Reveal Dump", action: model.revealLastDump)
+                            .buttonStyle(.borderless)
+                            .fixedSize()
+                    }
+                    Spacer(minLength: 0)
+                    if let status = model.dumpStatus {
+                        Text(status)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .help(status)
+                    }
+                }
+            }
         }
         .font(.caption)
         .controlSize(.small)
@@ -381,11 +405,16 @@ private struct MenuBarTelemetryCard: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
-                    FrameRateSparkline(output: telemetry.recentOutputFPS, source: telemetry.recentSourceFPS)
-                        .frame(width: 84, height: 27)
-                        .accessibilityHidden(true)
+                    VStack(alignment: .trailing, spacing: 4) {
+                        if let reason = stats?.powerThrottle {
+                            powerThrottlePill(reason)
+                        }
+                        FrameRateSparkline(output: telemetry.recentOutputFPS, source: telemetry.recentSourceFPS)
+                            .frame(width: 84, height: 27)
+                            .accessibilityHidden(true)
+                    }
                 }
-                .frame(height: 34)
+                .frame(minHeight: 34)
 
                 HStack(spacing: 6) {
                     metric("Latency", value: latency > 0 ? String(format: "%.0f ms", latency) : "—")
@@ -442,6 +471,23 @@ private struct MenuBarTelemetryCard: View {
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
         .accessibilityElement(children: .combine)
+    }
+
+    private func powerThrottlePill(_ reason: String) -> some View {
+        Label {
+            Text(reason)
+        } icon: {
+            Image(systemName: reason == "Thermal" ? "thermometer.medium" : "bolt.badge.clock")
+                .foregroundStyle(.orange)
+        }
+        .font(.caption2.weight(.medium))
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .menuBarGlassPill(tint: .orange.opacity(0.16))
+        .accessibilityLabel("Efficiency protection active. \(reason)")
+        .help("Efficiency protection is active")
     }
 
     private func audioDelayPill(_ delay: Double) -> some View {

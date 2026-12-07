@@ -41,7 +41,7 @@ final class TelemetryModel: ObservableObject {
     @Published fileprivate(set) var copiedAudioDelay = false
 }
 
-/// State behind the settings window and menu bar item. Settings persist in UserDefaults.
+/// State behind the settings window and menu bar item.
 @MainActor
 final class AppModel: ObservableObject {
     enum TargetKind: String, CaseIterable, Identifiable {
@@ -92,6 +92,13 @@ final class AppModel: ObservableObject {
     }
 
     private static let autoStartAppsDefaultsKey = "midframe.autoStartApps"
+    private static let keepANEWarmDefaultsKey = "midframe.keepANEWarm"
+    private static let defaultDumpDirectory: URL = {
+        let files = FileManager.default
+        let pictures = files.urls(for: .picturesDirectory, in: .userDomainMask).first
+            ?? files.homeDirectoryForCurrentUser
+        return pictures.appendingPathComponent("Midframe Dumps", isDirectory: true)
+    }()
 
     private let defaults = UserDefaults.standard
     private var defaultProfile: AppProfile
@@ -198,9 +205,29 @@ final class AppModel: ObservableObject {
             session?.setHUDCorner(hudCorner)
         }
     }
-    @Published var showFlow: Bool {
-        didSet { defaults.set(showFlow, forKey: "showFlow"); session?.setDebugFlow(showFlow) }
+    @Published var debugView: DebugView = .off {
+        didSet {
+            guard oldValue != debugView else { return }
+            session?.setDebugView(debugView)
+        }
     }
+    var showFlow: Bool {
+        get { debugView != .off }
+        set {
+            guard newValue != showFlow else { return }
+            debugView = newValue ? .flow : .off
+        }
+    }
+    @Published var keepANEWarm: Bool = false {
+        didSet {
+            guard oldValue != keepANEWarm else { return }
+            defaults.set(keepANEWarm, forKey: Self.keepANEWarmDefaultsKey)
+            session?.setKeepANEWarm(keepANEWarm)
+        }
+    }
+    @Published private(set) var lastDumpURL: URL?
+    @Published private(set) var dumpStatus: String?
+    @Published private var isCapturingFrameDump = false
     @Published private(set) var startStopShortcut: KeyShortcut {
         didSet { defaults.set(try? JSONEncoder().encode(startStopShortcut), forKey: "startStopShortcut") }
     }
@@ -292,7 +319,7 @@ final class AppModel: ObservableObject {
         hdrMode = defaults.string(forKey: "midframe.hdrMode").flatMap(HDRMode.init(rawValue:)) ?? .auto
         hudStyle = HUDStyle(rawValue: defaults.string(forKey: "hudStyle") ?? "") ?? .compact
         hudCorner = HUDCorner(rawValue: defaults.string(forKey: "hudCorner") ?? "") ?? .topLeft
-        showFlow = defaults.bool(forKey: "showFlow")
+        keepANEWarm = defaults.bool(forKey: Self.keepANEWarmDefaultsKey)
         if savedAutoStartApps == nil { saveAutoStartKeys() }
         if startStopShortcut == toggleHUDShortcut {
             toggleHUDShortcut = nil
@@ -684,6 +711,34 @@ final class AppModel: ObservableObject {
 
     // MARK: Session control
 
+    var canCaptureFrameDump: Bool {
+        running && !busy && !isCapturingFrameDump && currentProfile.mode.rawValue != 1
+    }
+
+    func captureFrameDump() {
+        guard canCaptureFrameDump, let activeSession = session else { return }
+        isCapturingFrameDump = true
+        dumpStatus = "Capturing frame dump…"
+        activeSession.requestDump(to: Self.defaultDumpDirectory) { [weak self, weak activeSession] result in
+            Task { @MainActor in
+                guard let self, let activeSession, self.session === activeSession else { return }
+                self.isCapturingFrameDump = false
+                switch result {
+                case .success(let url):
+                    self.lastDumpURL = url
+                    self.dumpStatus = "Saved frame dump"
+                case .failure(let error):
+                    self.dumpStatus = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func revealLastDump() {
+        guard let lastDumpURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([lastDumpURL])
+    }
+
     private func updateStatus(_ kind: StatusKind, _ message: String) {
         if statusKind != kind { statusKind = kind }
         if status != message { status = message }
@@ -744,7 +799,8 @@ final class AppModel: ObservableObject {
             options.showHUD = showHUD
             options.hudStyle = hudStyle
             options.hudCorner = hudCorner
-            options.debugFlow = showFlow
+            options.debugView = debugView
+            options.keepANEWarm = keepANEWarm
             let s = try Session(target: target, options: options)
             s.onStats = { [weak self, weak s] snap in
                 guard let self, let s, self.session === s else { return }
@@ -802,6 +858,8 @@ final class AppModel: ObservableObject {
         runningTarget = nil
         runningProfileKey = nil
         running = false
+        isCapturingFrameDump = false
+        dumpStatus = nil
         clearTelemetry()
         updateStatus(kind, status)
         loadCurrentProfile()

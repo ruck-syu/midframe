@@ -421,6 +421,23 @@ struct SettingsView: View {
                     .disabled(model.content == .games)
                     .padding(.vertical, 3)
                 }
+
+                rowDivider
+
+                settingsRow {
+                    Toggle(isOn: $model.keepANEWarm) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Keep Neural Engine warm (Games, plugged in)")
+                            Text("Reduces inference latency in 30 fps games. Pauses on battery or under thermal pressure.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .padding(.vertical, 3)
+                }
             }
 
             settingsSection("Application") {
@@ -631,17 +648,6 @@ struct SettingsView: View {
                         }
                     }
                 }
-
-                rowDivider
-
-                settingsRow {
-                    LabeledContent("Diagnostics") {
-                        Toggle("Tint by motion (debug)", isOn: $model.showFlow)
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-                            .help("Colors the overlay to show detected motion.")
-                    }
-                }
             }
 
             settingsSection("Display") {
@@ -657,6 +663,44 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                }
+            }
+
+            settingsSection("Diagnostics") {
+                settingsRow {
+                    LabeledContent("Debug Overlay") {
+                        Picker("Debug Overlay", selection: $model.debugView) {
+                            ForEach(DebugView.allCases) { view in Text(view.label).tag(view) }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .controlSize(.small)
+                    }
+                }
+
+                rowDivider
+
+                settingsRow {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Button("Capture Frame Dump", action: model.captureFrameDump)
+                                .settingsButtonStyle()
+                                .disabled(!model.canCaptureFrameDump)
+                            if model.lastDumpURL != nil {
+                                Button("Reveal in Finder", action: model.revealLastDump)
+                                    .settingsButtonStyle()
+                            }
+                        }
+                        .controlSize(.small)
+
+                        if let status = model.dumpStatus {
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
