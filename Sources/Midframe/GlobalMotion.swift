@@ -15,6 +15,7 @@ final class GlobalMotion {
     static let maxVectors = 4
 
     private typealias Peak = (v: SIMD2<Float>, strength: Float)
+    private typealias RankedPeak = (v: SIMD2<Float>, bestStrength: Float, totalStrength: Float)
     private enum SpectrumState { case missing, flat, ready }
 
     private static let stationary = [SIMD2<Float>.zero]
@@ -31,7 +32,7 @@ final class GlobalMotion {
     private var cached: [DSPSplitComplex]
     private var states = [SpectrumState](repeating: .missing, count: maxTiles)
     private var cachedID: UInt64?
-    private var peaks = [Peak](repeating: (.zero, 0), count: maxTiles)
+    private var peaks = [RankedPeak](repeating: (.zero, 0, 0), count: maxTiles)
 
     private static func makeSpectrum(count: Int) -> DSPSplitComplex {
         DSPSplitComplex(realp: .allocate(capacity: count), imagp: .allocate(capacity: count))
@@ -89,9 +90,13 @@ final class GlobalMotion {
         for k in 0..<count {
             guard let r = estimateTile(tilesA + k * n * n, tilesB + k * n * n, index: k, reuse: reuse) else { continue }
             if let i = (0..<found).first(where: { simd_length(peaks[$0].v - r.v) < 1.0 }) {
-                if r.strength > peaks[i].strength { peaks[i] = r }
+                peaks[i].totalStrength += r.strength
+                if r.strength > peaks[i].bestStrength {
+                    peaks[i].v = r.v
+                    peaks[i].bestStrength = r.strength
+                }
             } else {
-                peaks[found] = r
+                peaks[found] = (r.v, r.strength, r.strength)
                 found += 1
             }
         }
@@ -100,11 +105,12 @@ final class GlobalMotion {
         if found == 0 { return [] }
         if found == 1 && peaks[0].v == .zero { return Self.stationary }
 
-        // Stable insertion sort over at most five peaks, without allocating a sorting buffer.
+        // Stable insertion sort by accumulated multi-tile support so the area-dominant background
+        // stays at index 0 even if a single static foreground/HUD tile has a sharper individual peak.
         for i in 1..<found {
             let peak = peaks[i]
             var j = i
-            while j > 0 && peak.strength > peaks[j - 1].strength {
+            while j > 0 && peak.totalStrength > peaks[j - 1].totalStrength {
                 peaks[j] = peaks[j - 1]
                 j -= 1
             }

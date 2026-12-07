@@ -629,11 +629,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             if let neural {
                 (a, flowGroup) = flow.processPipelined(frame: input, prev: previousAux, changeMask: changeMask,
                                                        neural: prepareNeuralInput ? neural : nil,
-                                                       subpixel: !relief && !reservedInference, skipGlobalMotion: relief,
+                                                       subpixel: !reservedInference,
                                                        onFlowComplete: stats.recordFlow(gpuSeconds:))
             } else {
                 let (result, gpuSeconds) = flow.process(frame: input, prev: previousAux, changeMask: changeMask,
-                                                        subpixel: !relief, skipGlobalMotion: relief)
+                                                        subpixel: true)
                 a = result
                 stats.recordFlow(gpuSeconds: gpuSeconds)
             }
