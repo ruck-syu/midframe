@@ -2,9 +2,9 @@ import Foundation
 
 /// Decides, for each vsync, which content time to show and how to make it.
 ///
-/// Interpolating between real frames A and B requires B to exist, so output runs `delay` behind:
-/// at vsync T we show the scene as of r = T − delay, which must lie between two frames we hold.
-/// Games on the refresh grid reserve only the generated portion of a source interval.
+/// Output runs `delay` behind, so at vsync T we show the scene as of r = T − delay.
+/// Interpolating between real frames A and B requires both to be ready.
+/// With a locked cadence, reserve only the generated portion of a source interval.
 struct Pacer {
     /// Output frames per source frame: 2 or 3 quantise the phase to k/N; 0 = auto (continuous phase).
     let multiplier: Int
@@ -16,11 +16,13 @@ struct Pacer {
     private(set) var jitterMargin: Double = 0.0015
     private var starving = false
     private var lastUpdate: Double?
+    private var lastInterval: Double = 0
     private var lastStarved = -Double.infinity
     private(set) var lockedRefresh: Double = 0
     private(set) var lockedSteps: Int = 0
     private var lowerStepSince: Double?
     private var requirements: [(time: Double, ready: Double, lead: Double)] = []
+    private var requirementsRefresh: Double = 0
     private var lastTarget: Double?
     private var cadenceStart: Double?
     private var cadenceAnchor: Double?
@@ -64,11 +66,14 @@ struct Pacer {
         self = Pacer(multiplier: multiplier, steady: steady)
     }
 
+    private var sourceSteps: Int {
+        multiplier >= 2 ? max(1, cadenceMultiple / multiplier) : 1
+    }
+
     private mutating func resetLock() {
         lockedRefresh = 0
         lockedSteps = 0
         lowerStepSince = nil
-        requirements.removeAll(keepingCapacity: true)
     }
     private(set) var intervalPart: Double = 0
     private(set) var readyPart: Double = 0
@@ -96,9 +101,11 @@ struct Pacer {
         lastTarget = target
         let previousRefresh = lockedRefresh
         lastUpdate = now
+        lastInterval = interval
         if !steady { jitterMargin = max(0.0015, jitterMargin - elapsed * 0.001) }
         lockedRefresh = 0
-        if !steady, multiplier == 0, qualifyCadence(refresh: refresh, times: times) {
+        if qualifyCadence(refresh: refresh, times: times),
+           multiplier == 0 || (multiplier >= 2 && cadenceMultiple % multiplier == 0) {
             lockedRefresh = refresh
         }
         if lockedRefresh == 0 || abs(lockedRefresh - previousRefresh) > 1e-6 {
@@ -106,21 +113,32 @@ struct Pacer {
             resetLock()
             lockedRefresh = nextRefresh
         }
-        let n = multiplier >= 2 ? Double(multiplier)
-            : (lockedRefresh > 0 ? Double(cadenceMultiple) : 0)
-        intervalPart = lockedRefresh > 0 ? Double(cadenceMultiple - 1) * refresh
-            : (n > 0 ? interval * (n - 1) / n : interval)
+        if lockedRefresh > 0 {
+            intervalPart = Double(cadenceMultiple - sourceSteps) * refresh
+        } else if multiplier >= 2 {
+            intervalPart = interval * Double(multiplier - 1) / Double(multiplier)
+        } else {
+            intervalPart = interval
+        }
         readyPart = max(readyLatency, 0)
         leadPart = max(target - now, 0)
-        if lockedRefresh > 0 {
-            // Time-window peaks reject callback jitter without hiding a new latency spike.
+        if refresh > 0 {
+            if abs(refresh - requirementsRefresh) > 1e-6 {
+                requirements.removeAll(keepingCapacity: true)
+                requirementsRefresh = refresh
+            }
+            // Keep the 0.5 s peak window warm across lock transitions so relocking doesn't dip.
             requirements.removeAll { now - $0.time > 0.5 }
             requirements.append((now, readyPart, leadPart))
-            readyPart = requirements.map(\.ready).max() ?? readyPart
-            leadPart = requirements.map(\.lead).max() ?? leadPart
+            if lockedRefresh > 0 {
+                readyPart = requirements.map(\.ready).max() ?? readyPart
+                leadPart = requirements.map(\.lead).max() ?? leadPart
+            }
+        } else {
+            requirements.removeAll(keepingCapacity: true)
+            requirementsRefresh = 0
         }
-        var wanted = intervalPart + readyPart + leadPart + jitterMargin
-        if !steady, lockedRefresh == 0 { wanted = min(wanted, 2 * interval) }
+        let wanted = intervalPart + readyPart + leadPart + jitterMargin
         if lockedRefresh > 0, let anchor = times.last {
             // Include the source grid phase: rounding the duration alone is insufficient when
             // capture and display timestamps have a fixed phase offset.
@@ -130,10 +148,14 @@ struct Pacer {
             if phase < 0 { phase += refresh }
             if phase < refresh * 1e-6 || refresh - phase < refresh * 1e-6 { phase = 0 }
             let requiredSteps = max(0, Int(ceil((wanted - phase) / refresh - 1e-6)))
-            if lockedSteps == 0 || requiredSteps > lockedSteps {
+            if lockedSteps == 0 {
+                let currentSteps = steady && delay > 0 ? max(0, Int(((delay - phase) / refresh).rounded())) : 0
+                lockedSteps = max(requiredSteps, currentSteps)
+                lowerStepSince = nil
+            } else if requiredSteps > lockedSteps {
                 lockedSteps = requiredSteps
                 lowerStepSince = nil
-            } else if lockedSteps > 0,
+            } else if !steady, lockedSteps > 0,
                       wanted <= Double(lockedSteps - 1) * refresh + phase - 0.002 {
                 if lowerStepSince == nil { lowerStepSince = now }
                 if now - lowerStepSince! >= 1 {
@@ -176,10 +198,27 @@ struct Pacer {
     /// `times` are the display times of the held frames, oldest first.
     func decide(times: [Double], contentTime r: Double) -> Decision? {
         guard let last = times.indices.last else { return nil }
-        if lockedRefresh > 0, abs(r - times[last]) < lockedRefresh * 0.06 {
-            return .single(index: last, kind: .source)
+        let newest = times[last]
+        if lockedRefresh > 0 {
+            let offset = r - newest
+            let tolerance = lockedRefresh * 0.06
+            if offset > -tolerance, offset < Double(sourceSteps - 1) * lockedRefresh + tolerance {
+                return .single(index: last, kind: .source)
+            }
         }
-        if r >= times[last] { return .single(index: last, kind: .held) }
+        if r >= newest {
+            // The source phase can use the newest frame on its own.
+            if lockedRefresh == 0, multiplier >= 2 {
+                let recentSpan = last > 0 ? newest - times[last - 1] : 0
+                let interval = lastInterval > 0
+                    ? (recentSpan > 0 ? min(lastInterval, recentSpan) : lastInterval)
+                    : recentSpan
+                if r < newest + interval / Double(multiplier) - 1e-6 {
+                    return .single(index: last, kind: .source)
+                }
+            }
+            return .single(index: last, kind: .held)
+        }
         if r <= times[0] { return .single(index: 0, kind: .source) }
         var i = last - 1
         while i > 0 && times[i] > r { i -= 1 }
@@ -187,10 +226,12 @@ struct Pacer {
         guard span > 0 else { return .single(index: i + 1, kind: .source) }
         var t = (r - times[i]) / span
         if lockedRefresh > 0 {
-            let n = max(1, (span / lockedRefresh).rounded())
-            t = (t * n).rounded() / n
-            if t >= 1 { return .single(index: i + 1, kind: .source) }
-        } else if multiplier >= 2 {
+            let grid = max(1, (span / lockedRefresh).rounded())
+            let step = (t * grid).rounded()
+            if step >= grid { return .single(index: i + 1, kind: .source) }
+            t = step / grid
+        }
+        if multiplier >= 2 {
             t = (t * Double(multiplier) + 1e-6).rounded(.down) / Double(multiplier)
         }
         if t <= 1e-4 { return .single(index: i, kind: .source) }

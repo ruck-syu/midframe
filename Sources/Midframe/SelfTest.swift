@@ -1037,6 +1037,8 @@ enum SelfTest {
         check("3x third", p3.decide(times: times, contentTime: i * 0.4), .interpolate(a: 0, b: 1, t: 1.0 / 3))
         check("3x two-thirds", p3.decide(times: times, contentTime: i * 0.7), .interpolate(a: 0, b: 1, t: 2.0 / 3))
         check("auto continuous", pa.decide(times: times, contentTime: i * 0.25), .interpolate(a: 0, b: 1, t: 0.25))
+        check("2x newest without an interval update", p2.decide(times: times, contentTime: times[2] + i / 4),
+              .single(index: 2, kind: .source))
         check("starved", p2.decide(times: times, contentTime: 0.2), .single(index: 2, kind: .held))
         check("too old", p2.decide(times: times, contentTime: -0.1), .single(index: 0, kind: .source))
         func expect(_ name: String, _ condition: Bool) {
@@ -1230,6 +1232,182 @@ enum SelfTest {
             fixed.updateDelay(interval: i, readyLatency: 0.014, now: 1, target: 1)
             expect("fixed interval \(n)", abs(fixed.intervalPart - i * Double(n - 1) / Double(n)) < 1e-9)
         }
+
+        func simulateFixedCadence(sourceHz: Int, multiplier: Int, steady: Bool, hz: Int = 120) {
+            let refresh = 1 / Double(hz), interval = 1 / Double(sourceHz)
+            let grid = hz / sourceHz, sourceSteps = grid / multiplier
+            let name = "\(sourceHz)→\(hz) Hz \(multiplier)x \(steady ? "Video" : "Games")"
+            let sourceOffset = 0.002
+            let readyJitter = [0.016, 0.010, 0.013, 0.011, 0.014]
+            let leadJitter = [-0.003, 0.003, -0.001, 0.001]
+            let captureTimes = (0..<(8 * sourceHz)).map { Double($0) * interval + sourceOffset }
+            let readyLatencies = captureTimes.indices.map { frame in
+                steady && captureTimes[frame] >= 4 ? 0.010 : readyJitter[frame % readyJitter.count]
+            }
+            let readyTimes = zip(captureTimes, readyLatencies).map(+)
+            var p = Pacer(multiplier: multiplier, steady: steady)
+            var newest = -1, initialSteps = 0, initialGridTick = 0
+            var holds = 0, flips = 0, cadenceErrors = 0, draws = 0, newestSourceTicks = 0
+            var previousDraw: Int?
+            let firstTick = 2 * hz, endTick = 8 * hz
+
+            for tick in 0..<endTick {
+                let target = Double(tick) * refresh
+                let lead = refresh + (steady && target >= 4 ? -0.003 : leadJitter[tick % leadJitter.count])
+                let now = target - lead
+                while newest + 1 < readyTimes.count, readyTimes[newest + 1] <= now { newest += 1 }
+                guard newest >= 0 else { continue }
+                let first = max(0, newest - 4)
+                let frames = Array(captureTimes[first...newest])
+                p.updateDelay(interval: interval, readyLatency: readyLatencies[newest], now: now,
+                              target: target, refresh: refresh, times: frames)
+                // Qualify from actual arrivals, then count draws over six seconds of locked output.
+                guard tick >= firstTick - 1 else { continue }
+                let r = target - p.delay
+                let decision = p.decide(times: frames, contentTime: r)
+                var draw: Int?
+                switch decision {
+                case .single(let index, let kind):
+                    draw = (first + index) * multiplier
+                    if kind == .source, index == frames.count - 1, tick >= firstTick { newestSourceTicks += 1 }
+                    if kind == .held { holds += 1; p.noteStarved() }
+                    else { p.noteFed() }
+                case .interpolate(let a, _, let phase):
+                    draw = (first + a) * multiplier + Int((phase * Double(multiplier)).rounded())
+                    p.noteFed()
+                case nil:
+                    break
+                }
+                if tick == firstTick {
+                    initialSteps = p.lockedSteps
+                    initialGridTick = Int(((r - sourceOffset) / refresh).rounded())
+                }
+                if tick >= firstTick {
+                    if p.lockedRefresh != refresh || p.lockedSteps != initialSteps { flips += 1 }
+                    let gridTick = initialGridTick + tick - firstTick
+                    let source = gridTick / grid - first
+                    let phase = gridTick % grid / sourceSteps
+                    let expected: Pacer.Decision = phase == 0 ? .single(index: source, kind: .source)
+                        : .interpolate(a: source, b: source + 1, t: Double(phase) / Double(multiplier))
+                    if decision != expected || abs(r - sourceOffset - Double(gridTick) * refresh) > 1e-6 {
+                        cadenceErrors += 1
+                    }
+                    if let draw, draw != previousDraw { draws += 1 }
+                }
+                previousDraw = draw
+            }
+            let expectedDraws = (endTick - firstTick) * sourceHz * multiplier / hz
+            expect("\(name) interval reserve", abs(p.intervalPart - Double(grid - sourceSteps) * refresh) < 1e-9)
+            expect("\(name) no holds", holds == 0)
+            expect("\(name) constant locked steps", initialSteps > 0 && flips == 0)
+            expect("\(name) exact cadence", cadenceErrors == 0)
+            expect("\(name) consecutive distinct draws", draws == expectedDraws)
+            if sourceHz == 60 { expect("\(name) presents the newest frame before its successor is ready", newestSourceTicks > 0) }
+
+            let frames = Array(captureTimes[(newest - 4)...newest])
+            for step in 0..<grid {
+                let phase = step / sourceSteps
+                let expected: Pacer.Decision = phase == 0 ? .single(index: 1, kind: .source)
+                    : .interpolate(a: 1, b: 2, t: Double(phase) / Double(multiplier))
+                for jitter in [-0.49, 0.49] {
+                    check("\(name) grid step \(step) jitter \(jitter)",
+                          p.decide(times: frames, contentTime: frames[1] + (Double(step) + jitter) * refresh), expected)
+                }
+            }
+            for step in 0..<sourceSteps {
+                check("\(name) newest source step \(step)",
+                      p.decide(times: frames, contentTime: frames[4] + Double(step) * refresh), .single(index: 4, kind: .source))
+            }
+            check("\(name) missing next frame", p.decide(times: frames, contentTime: frames[4] + Double(sourceSteps) * refresh),
+                  .single(index: 4, kind: .held))
+
+            if steady {
+                let wanted = p.intervalPart + p.readyPart + p.leadPart + p.jitterMargin
+                expect("\(name) smaller budget would lower Games delay", wanted <= p.delay - refresh - 0.002)
+                // A duplicate is filtered out of the store, leaving a gap in the source times.
+                let before = p.delay
+                let target = Double(endTick) * refresh
+                p.updateDelay(interval: interval, readyLatency: 0.010, now: target - refresh + 0.003,
+                              target: target, refresh: refresh, times: [frames[0], frames[1], frames[2], frames[4]])
+                expect("\(name) duplicate clears lock", p.lockedRefresh == 0 && p.lockedSteps == 0)
+                expect("\(name) duplicate resumes steady tracking", abs(p.delay - (before + 0.003 * (wanted - before))) < 1e-9)
+                // Resume steady source frames after the duplicate and verify relocking doesn't dip and bounce.
+                var resumed = [frames[0], frames[1], frames[2], frames[4]]
+                var relocked = false, relockJumped = false
+                for extra in 1...(2 * hz) {
+                    let t = Double(endTick + extra) * refresh
+                    let lead = refresh + leadJitter[extra % leadJitter.count]
+                    let now = t - lead
+                    let nextFrame = resumed.last! + interval
+                    if nextFrame + 0.014 <= now {
+                        resumed.append(nextFrame)
+                        if resumed.count > 5 { resumed.removeFirst() }
+                    }
+                    let prevDelay = p.delay
+                    let wasLocked = p.lockedRefresh > 0
+                    p.updateDelay(interval: interval, readyLatency: readyJitter[extra % readyJitter.count],
+                                  now: now, target: t, refresh: refresh, times: resumed)
+                    if !wasLocked && p.lockedRefresh > 0 {
+                        relocked = true
+                        if abs(p.delay - prevDelay) > refresh * 0.5 + 1e-6 { relockJumped = true }
+                    }
+                    if relocked && p.delay < prevDelay - 1e-9 { relockJumped = true }
+                }
+                expect("\(name) relocks smoothly without dip", relocked && !relockJumped)
+            }
+            print("  pacing \(name): 6 s, steps \(initialSteps), flips \(flips), holds \(holds), cadence errors \(cadenceErrors), draws \(draws)/\(expectedDraws)")
+        }
+        simulateFixedCadence(sourceHz: 60, multiplier: 2, steady: false)
+        simulateFixedCadence(sourceHz: 60, multiplier: 2, steady: true)
+        simulateFixedCadence(sourceHz: 30, multiplier: 2, steady: false)
+        simulateFixedCadence(sourceHz: 30, multiplier: 2, steady: false, hz: 60)
+        simulateFixedCadence(sourceHz: 40, multiplier: 3, steady: false)
+
+        let displayRefresh = 1.0 / 120
+        for (sourceHz, multiplier) in [(50, 2), (24, 2), (30, 3), (60, 3)] {
+            let interval = 1 / Double(sourceHz)
+            let phase0 = interval / Double(multiplier)
+            let name = "\(sourceHz)→120 Hz \(multiplier)x"
+            var p = Pacer(multiplier: multiplier)
+            var latest = 0.0
+            var sourceTicks = 0, holds = 0
+            for tick in 1...240 {
+                let target = Double(tick) * displayRefresh, now = target - displayRefresh
+                let newest = Int(floor((now - 0.012) / interval))
+                guard newest >= 0 else { continue }
+                let frames = (max(0, newest - 4)...newest).map { Double($0) * interval }
+                latest = frames.last!
+                p.updateDelay(interval: interval, readyLatency: 0.012, now: now, target: target,
+                              refresh: displayRefresh, times: frames)
+                expect("\(name) incompatible cadence stays unlocked", p.lockedRefresh == 0)
+                let r = target - p.delay
+                let decision = p.decide(times: frames, contentTime: r)
+                if r >= latest, r < latest + phase0 - 1e-6 {
+                    check("\(name) unlocked source tick \(tick)", decision, .single(index: frames.count - 1, kind: .source))
+                    sourceTicks += 1
+                }
+                if case .single(_, .held) = decision { holds += 1 }
+            }
+            expect("\(name) unlocked cadence presents the newest frame without holds", sourceTicks > 0 && holds == 0)
+            // A single retained frame still uses the last measured interval.
+            for elapsed in [0, phase0 * 0.5, phase0 * 0.9] {
+                check("\(name) unlocked source phase", p.decide(times: [latest], contentTime: latest + elapsed),
+                      .single(index: 0, kind: .source))
+            }
+            check("\(name) unlocked starvation boundary", p.decide(times: [latest], contentTime: latest + phase0 * 1.05),
+                  .single(index: 0, kind: .held))
+            print("  pacing \(name): unlocked, newest-frame source ticks \(sourceTicks), holds \(holds)")
+        }
+        var unlockedAuto = Pacer(multiplier: 0)
+        let interval60 = 1.0 / 60
+        unlockedAuto.updateDelay(interval: interval60, readyLatency: 0.014, now: 0, target: displayRefresh,
+                                 refresh: displayRefresh)
+        let autoBudget = interval60 + 0.014 + displayRefresh + unlockedAuto.jitterMargin
+        expect("60→120 Hz unlocked Auto reserves the full pipeline", unlockedAuto.lockedRefresh == 0
+               && autoBudget > 2 * interval60 && abs(unlockedAuto.delay - autoBudget) < 1e-9)
+        print(String(format: "  pacing 60→120 Hz unlocked Auto: delay %.2f ms (2 intervals %.2f ms)",
+                     unlockedAuto.delay * 1000, 2 * interval60 * 1000))
+
         var margins: [Double] = []
         for hz in [60, 120] {
             var p = Pacer(multiplier: 2)

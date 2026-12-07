@@ -537,7 +537,8 @@ final class Session: NSObject {
                 // duplicates (static shots, drawings on twos/threes) where holding is correct.
                 let period = options.content.steadyPacing ? cadence.baseInterval : cadence.gameInterval
                 let limit = options.content.steadyPacing ? 1.5 : 2.0
-                if CACurrentMediaTime() - frames[i].arrivalTime < limit * period { pacer.noteStarved() }
+                let phaseOffset = options.multiplier >= 2 ? period / Double(options.multiplier) : 0
+                if CACurrentMediaTime() - frames[i].arrivalTime - phaseOffset < limit * period { pacer.noteStarved() }
                 contentTime = nil
             } else {
                 pacer.noteFed()
