@@ -39,6 +39,45 @@ final class Session: NSObject {
     private var effectiveDisplayFPS: Int
     private var steadyDisplayWindows = 0
 
+    struct GPUContentionRelief {
+        private(set) var isActive = false
+        private var cleanWindows = 0
+
+        mutating func update(drawableWaitMs: Double, drawableMisses: Int = 0, flowMs: Double,
+                             captureLatencyMs: Double, sourceFPS: Double, maxFPS: Int) -> Bool {
+            let overloaded = drawableWaitMs > 3.5
+                || drawableMisses > 0
+                || flowMs > 5.0
+                || captureLatencyMs > 12.0
+                || sourceFPS > Double(maxFPS) * 0.65
+            if overloaded {
+                isActive = true
+                cleanWindows = 0
+                return true
+            }
+            if isActive {
+                let clean = drawableWaitMs < 2.0
+                    && drawableMisses == 0
+                    && flowMs < 3.5
+                    && captureLatencyMs < 6.0
+                    && sourceFPS <= Double(maxFPS) * 0.58
+                if clean {
+                    cleanWindows += 1
+                    if cleanWindows >= 6 {
+                        isActive = false
+                        cleanWindows = 0
+                    }
+                } else {
+                    cleanWindows = 0
+                }
+            }
+            return isActive
+        }
+
+        mutating func reset() { self = GPUContentionRelief() }
+    }
+    private var gpuRelief = GPUContentionRelief()
+
     private var pointPixelScale: CGFloat = 2
     private var displayLink: CADisplayLink?
     private final class DisplayLinkTarget: NSObject {
@@ -146,6 +185,7 @@ final class Session: NSObject {
         renderer = try Renderer(device: device, pixelFormat: useHDR ? .rgba16Float : .bgra8Unorm)
         renderer.content = options.content
         renderer.lowOverheadGamesWarp = options.content == .games
+        renderer.maxInFlightRenders = options.content == .games ? 2 : 3
         if useHDR {
             hdrRenderer = renderer
         } else {
@@ -416,7 +456,13 @@ final class Session: NSObject {
         emptyStoreSince = nil
         pacer.reset()
         capture?.setNeuralDeadlineBudget(nil)
+        resetGPUContentionRelief()
         setDisplayLinkIdle(false)
+    }
+
+    private func resetGPUContentionRelief() {
+        gpuRelief.reset()
+        capture?.setGPUContentionRelief(false)
     }
 
     private func setPipelinePaused(_ paused: Bool) {
@@ -426,6 +472,7 @@ final class Session: NSObject {
         // Capture clears the store and invalidates in-flight frames under the same lock.
         capture?.setPaused(paused)
         if paused {
+            resetGPUContentionRelief()
             hideOverlay()
             resetCaptureFPS()
             cancelResumeFallback()
@@ -1155,6 +1202,7 @@ final class Session: NSObject {
         newRenderer.engine = renderer.engine
         newRenderer.neuralForAnime = renderer.neuralForAnime
         newRenderer.lowOverheadGamesWarp = renderer.lowOverheadGamesWarp
+        newRenderer.maxInFlightRenders = renderer.maxInFlightRenders
 
         useHDR = hdr
         renderer = newRenderer
@@ -1253,6 +1301,12 @@ final class Session: NSObject {
     private func updateHUD() {
         var s = stats.roll()
         hasSeenFrame = hasSeenFrame || s.sourceFPS > 0
+        if options.content == .games, !pipelinePaused, s.sourceFPS > 0 {
+            let relief = gpuRelief.update(drawableWaitMs: s.drawableWaitMs, drawableMisses: s.drawableMisses,
+                                          flowMs: s.flowMs, captureLatencyMs: s.captureLatencyMs,
+                                          sourceFPS: s.sourceFPS, maxFPS: maxFPS)
+            capture?.setGPUContentionRelief(relief)
+        }
         if maxFPS > 60, !pipelinePaused {
             let baseInterval = store.cadence().baseInterval
             if options.content.steadyPacing {
@@ -1293,6 +1347,7 @@ final class Session: NSObject {
     private func detailedHUDTiming(_ s: Stats.Snapshot) -> String {
         var mode = "\(options.content.label)·\(options.modeName)·\(engine.label)\(engineNote)"
         if let throttle = s.powerThrottle { mode += " │ throttle \(throttle)" }
+        if gpuRelief.isActive { mode += " · gpu relief" }
         let present = String(format: "present%+5.1f wait%5.1f miss%2d", s.presentOffsetMs, s.drawableWaitMs, s.drawableMisses)
         guard options.multiplier != 1 else { return "\(present) │ \(mode)" }
 

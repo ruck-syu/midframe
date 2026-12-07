@@ -46,6 +46,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
     private var keepANEWarm = false
+    private var gpuContentionRelief = false
     private var warmTimer: DispatchSourceTimer?
     private var warmUpInProgress = false
     private var lastNeuralActivity: CFTimeInterval = -.infinity
@@ -53,6 +54,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var neuralBudgetSeconds: Double?
     private var neuralDurationEMA: Double?
     private var consecutiveDeadlineSkips = 0
+    private var consecutiveStaleDrops = 0
     private var deadlineSkipTarget = 10
     /// The last accepted frame (the store may not have it yet while its inference runs).
     private var last: CapturedFrame?
@@ -206,7 +208,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         // SDR formats leave colorSpaceName unset so they use the same capture color space.
         c.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(settings.maxFPS))
-        c.queueDepth = flow == nil ? 8 : 5
+        c.queueDepth = flow == nil ? 8 : (content == .games ? 3 : 5)
         c.showsCursor = false      // the real cursor is drawn above our overlay by the system
         c.capturesAudio = false
         c.ignoreShadowsSingleWindow = true
@@ -302,6 +304,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         last = nil
         lastFrameArrival = -.infinity
         consecutiveDeadlineSkips = 0
+        consecutiveStaleDrops = 0
         deadlineSkipTarget = 10
         store.clear()
         // Order the tracking reset between publications from the old and new generations.
@@ -347,6 +350,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             neuralBudgetSeconds = seconds
             if seconds == nil {
                 consecutiveDeadlineSkips = 0
+        consecutiveStaleDrops = 0
                 deadlineSkipTarget = 10
             }
         }
@@ -359,9 +363,25 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    func setGPUContentionRelief(_ active: Bool) {
+        let changed = stateLock.withLock { () -> Bool in
+            guard content == .games, gpuContentionRelief != active else { return false }
+            gpuContentionRelief = active
+            updateWarmTimer()
+            return true
+        }
+        if changed, flow != nil {
+            publicationQueue.async { [qualityGate, hudTracker] in
+                qualityGate?.reset()
+                hudTracker?.reset()
+            }
+        }
+    }
+
     /// Read with stateLock held.
     private var canKeepANEWarm: Bool {
         keepANEWarm && content == .games && streamStarted && !paused && usesNeural && neural != nil
+            && !gpuContentionRelief
     }
 
     /// Called with stateLock held.
@@ -481,6 +501,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // MARK: SCStreamOutput
 
+    static func shouldDropStaleGameSample(content: ContentType, hasPrevious: Bool, arrivalLag: Double,
+                                          consecutiveDrops: Int = 0) -> Bool {
+        content == .games && hasPrevious && arrivalLag > 0.030 && consecutiveDrops < 2
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
@@ -506,6 +531,22 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         var displayTime = arrival
         if let ticks = (info[.displayTime] as? NSNumber)?.uint64Value {
             displayTime = Double(ticks) * Self.ticksToSeconds
+        }
+        let (dropStale, relief) = stateLock.withLock { () -> (Bool, Bool) in
+            let drop = Self.shouldDropStaleGameSample(content: content, hasPrevious: prev != nil,
+                                                      arrivalLag: arrival - displayTime,
+                                                      consecutiveDrops: consecutiveStaleDrops)
+            if drop {
+                consecutiveStaleDrops += 1
+                lastFrameArrival = arrival
+            } else {
+                consecutiveStaleDrops = 0
+            }
+            return (drop, gpuContentionRelief)
+        }
+        if dropStale {
+            stats.recordDelivery()
+            return
         }
 
         let input: FlowInput
@@ -567,9 +608,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         if let flow {
             let a: FrameAux
-            var prepareNeuralInput = true
-            if neural != nil, previousAux != nil, changedFraction >= 0.015 {
+            var prepareNeuralInput = !relief
+            if !relief, neural != nil, previousAux != nil, changedFraction >= 0.015 {
                 (reservedInference, skippedNeuralDeadline, prepareNeuralInput) = stateLock.withLock {
+                    guard !gpuContentionRelief else { return (false, false, false) }
                     // Frames that arrive during a warm-up can still use subpixel classic flow.
                     guard usesNeural, self.generation == generation, !inferenceBusy, !warmUpInProgress else {
                         return (false, false, true)
@@ -587,10 +629,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             if let neural {
                 (a, flowGroup) = flow.processPipelined(frame: input, prev: previousAux, changeMask: changeMask,
                                                        neural: prepareNeuralInput ? neural : nil,
-                                                       subpixel: !reservedInference,
+                                                       subpixel: !relief && !reservedInference, skipGlobalMotion: relief,
                                                        onFlowComplete: stats.recordFlow(gpuSeconds:))
             } else {
-                let (result, gpuSeconds) = flow.process(frame: input, prev: previousAux, changeMask: changeMask)
+                let (result, gpuSeconds) = flow.process(frame: input, prev: previousAux, changeMask: changeMask,
+                                                        subpixel: !relief, skipGlobalMotion: relief)
                 a = result
                 stats.recordFlow(gpuSeconds: gpuSeconds)
             }
@@ -621,10 +664,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             if warmTimer == nil { updateWarmTimer() }
             return true
         }) else { return }
-        // Retain both pyramids across deferred publication, even if the next capture or a reset
-        // releases analysis inputs while flow or inference is still in flight.
-        let prevLuma = previousAux?.retainLumaLevel0()
-        let curLuma = aux?.retainLumaLevel0()
+        // Keep the gate's luma inputs alive until deferred publication.
+        let prevLuma = relief ? nil : previousAux?.retainLumaLevel0()
+        let curLuma = relief ? nil : aux?.retainLumaLevel0()
         prev?.aux?.releaseAnalysisInputs()
 
         guard let a = aux else {
@@ -632,10 +674,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         let finish = { [self, changedFraction, hasDominantMotion] in
-            guard stateLock.withLock({ self.generation == generation }) else { return }
+            let (isCurrent, reliefActive) = stateLock.withLock { (self.generation == generation, gpuContentionRelief) }
+            guard isCurrent else { return }
             var gated: Bool?
             if a.isCut { qualityGate?.reset() }
-            if let qualityGate, let prevLuma, let curLuma {
+            if !reliefActive, let qualityGate, let prevLuma, let curLuma {
                 withExtendedLifetime((prevLuma.token, curLuma.token)) {
                     let field = a.flowFromPrev
                     let result = qualityGate.evaluateAndTrackHUD(
@@ -665,7 +708,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 reservedInference = false   // the queued inference now owns the reservation
                 neuralQueue.async(group: inference) { [self] in
                     defer { stateLock.withLock { inferenceBusy = false } }
-                    guard stateLock.withLock({ usesNeural && self.generation == generation }) else { return }
+                    guard stateLock.withLock({ usesNeural && !gpuContentionRelief && self.generation == generation }) else {
+                        return
+                    }
                     let started = CACurrentMediaTime()
                     let result = Result { try neural.infer(prevSmall, small) }
                     let finished = CACurrentMediaTime()
@@ -675,6 +720,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                         guard self.generation == generation else { return }
                         let wasDeadlineProbe = consecutiveDeadlineSkips > 0
                         consecutiveDeadlineSkips = 0
+        consecutiveStaleDrops = 0
                         guard case .success = result else { return }
                         let ema = neuralDurationEMA ?? duration
                         neuralDurationEMA = ema + 0.25 * (duration - ema)
