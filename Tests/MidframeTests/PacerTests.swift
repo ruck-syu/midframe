@@ -1,7 +1,34 @@
+import Metal
 import XCTest
 @testable import Midframe
 
 final class PacerTests: XCTestCase {
+    func testUnlockedGameDelayBudgetsForFrequentSlowerFrames() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("CapturedFrame requires a Metal texture")
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
+                                                                  width: 1, height: 1, mipmapped: false)
+        let texture = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        let store = FrameStore()
+        let fast = 1.0 / 60, slow = 1.0 / 50
+        let gaps = [0, fast, fast, slow, fast, slow, fast, fast, slow]
+        var time = 0.0
+        for (index, gap) in gaps.enumerated() {
+            time += gap
+            let frame = CapturedFrame(index: UInt64(index), texture: texture, displayTime: time,
+                                      arrivalTime: time, aux: nil)
+            store.push(frame, readyTime: time + 0.005)
+        }
+
+        let cadence = store.cadence()
+        XCTAssertEqual(cadence.baseInterval, fast, accuracy: 1e-9)
+        var pacer = Pacer(multiplier: 2)
+        pacer.updateDelay(interval: cadence.gameInterval, readyLatency: cadence.readyLatency,
+                          now: time, target: time)
+        XCTAssertEqual(pacer.intervalPart, slow / 2, accuracy: 1e-9)
+    }
+
     func testNewestFrameCanFillPhaseZeroWithoutSuccessor() {
         let interval = 1.0 / 30
         let times = [0, interval, 2 * interval]
@@ -73,6 +100,61 @@ final class PacerTests: XCTestCase {
             XCTAssertEqual(cadenceErrors, 0, name)
             XCTAssertEqual(pacer.intervalPart, Double(grid - ticksPerPhase) * refresh, accuracy: 1e-9, name)
             if sourceHz == 60 { XCTAssertGreaterThan(newestSources, 0, name) }
+        }
+    }
+
+    func testCadenceLockSurvivesRefreshWobbleAndClearsOnRefreshChange() throws {
+        let interval = 1.0 / 30
+        let sourceOffset = 0.002
+        func history(at now: Double) -> [Double] {
+            let latest = Int(floor((now - 0.016 - sourceOffset) / interval))
+            return ((latest - 4)...latest).map { Double($0) * interval + sourceOffset }
+        }
+
+        for (displayHz, wobble) in [(120, 0.00004), (60, 0.00008)] {
+            let refresh = 1.0 / Double(displayHz)
+            let peakTick = 2 * displayHz
+            var pacer = Pacer(multiplier: 2)
+            var firstLock: (tick: Int, refresh: Double, steps: Int)?
+            var resets = 0, flips = 0, gridErrors = 0
+
+            for tick in 0..<(4 * displayHz) {
+                let measuredRefresh = refresh + (tick.isMultiple(of: 2) ? wobble : -wobble)
+                let target = Double(tick) * refresh
+                let now = target - measuredRefresh
+                let readyLatency = tick == peakTick ? 0.016 : 0.014
+                let times = history(at: now)
+                pacer.updateDelay(interval: interval, readyLatency: readyLatency, now: now, target: target,
+                                  refresh: measuredRefresh, times: times)
+
+                if let firstLock {
+                    if pacer.lockedRefresh != firstLock.refresh { resets += 1 }
+                    if pacer.lockedSteps != firstLock.steps { flips += 1 }
+                    let gridOffset = (target - pacer.delay - times.last!) / firstLock.refresh
+                    if abs(gridOffset - gridOffset.rounded()) > 1e-6 { gridErrors += 1 }
+                } else if pacer.lockedRefresh > 0 {
+                    firstLock = (tick, pacer.lockedRefresh, pacer.lockedSteps)
+                }
+                if tick == peakTick + 1 {
+                    XCTAssertEqual(pacer.readyPart, 0.016, accuracy: 1e-9, "\(displayHz) Hz peak survives wobble")
+                }
+            }
+
+            let lock = try XCTUnwrap(firstLock, "\(displayHz) Hz acquires despite wobble")
+            XCTAssertLessThanOrEqual(lock.tick, displayHz, "\(displayHz) Hz lock acquisition")
+            XCTAssertGreaterThan(lock.steps, 0)
+            XCTAssertEqual(resets, 0, "\(displayHz) Hz lock resets")
+            XCTAssertEqual(flips, 0, "\(displayHz) Hz step flips")
+            XCTAssertEqual(gridErrors, 0, "\(displayHz) Hz delay stays on the locked grid")
+
+            if displayHz == 120 {
+                let newRefresh = 1.0 / 60
+                let now = 4.0
+                pacer.updateDelay(interval: interval, readyLatency: 0.014, now: now, target: now + newRefresh,
+                                  refresh: newRefresh, times: history(at: now))
+                XCTAssertEqual(pacer.lockedRefresh, 0)
+                XCTAssertEqual(pacer.lockedSteps, 0)
+            }
         }
     }
 

@@ -14,13 +14,13 @@ final class QualityGate {
         private(set) var isGated = false
         private var cleanPairs = 0
 
-        mutating func update(rawGate: Bool) -> Bool {
+        mutating func update(rawGate: Bool, releaseAfter: Int = 2) -> Bool {
             if rawGate {
                 isGated = true
                 cleanPairs = 0
             } else if isGated {
                 cleanPairs += 1
-                if cleanPairs == 2 { reset() }
+                if cleanPairs >= releaseAfter { reset() }
             }
             return isGated
         }
@@ -41,6 +41,7 @@ final class QualityGate {
     private let counters: MTLBuffer
     private let lock = NSLock()
     private var hysteresis = Hysteresis()
+    private var recoveringFromHardFlash = false
 
     init(device: MTLDevice, queue: MTLCommandQueue? = nil) throws {
         guard let queue = queue ?? device.makeCommandQueue() else {
@@ -56,7 +57,10 @@ final class QualityGate {
     }
 
     func reset() {
-        lock.withLock { hysteresis.reset() }
+        lock.withLock {
+            hysteresis.reset()
+            recoveringFromHardFlash = false
+        }
     }
 
     func evaluate(prevLuma: MTLTexture, curLuma: MTLTexture, flowA: MTLTexture, flowB: MTLTexture,
@@ -99,14 +103,14 @@ final class QualityGate {
                 completed = completeQualityCommands(commandBuffer)
             }
             let sums = measured && completed ? counters.contents().load(as: SIMD4<UInt32>.self) : nil
-            let assessment = evaluateGate ? assess(sums, on: prevLuma, hasDominantMotion: hasDominantMotion,
-                                                   content: content) : nil
+            let assessment = evaluateGate ? assess(sums, on: prevLuma, changedFraction: changedFraction,
+                                                   hasDominantMotion: hasDominantMotion, content: content) : nil
             let hudMask = hudUpdate.flatMap { hudTracker?.finishUpdate($0, completed: completed) }
             return (assessment, hudMask)
         }
     }
 
-    private func assess(_ sums: SIMD4<UInt32>?, on grid: MTLTexture,
+    private func assess(_ sums: SIMD4<UInt32>?, on grid: MTLTexture, changedFraction: Double,
                         hasDominantMotion: Bool, content: ContentType) -> Assessment {
         guard let sums else {
             // A failed measurement interrupts a clean streak and preserves the current gate.
@@ -117,10 +121,17 @@ final class QualityGate {
         let blockCount = grid.width * grid.height
         let lumaDelta = Float(abs(Int64(sums.y) - Int64(sums.x))) / (1024 * Float(blockCount))
         let fraction = sums.z > 0 ? Float(sums.w) / Float(sums.z) : 0
-        let fadeOrFlash = lumaDelta > 0.25
-            || (lumaDelta > 0.14 && (!hasDominantMotion || fraction > 0.20))
-        let lowConfidence = sums.z >= 32 && fraction > (content == .games ? 0.35 : 0.45)
-        let shouldGate = hysteresis.update(rawGate: lowConfidence || fadeOrFlash)
+        let isGame = content == .games
+        let hardFlash = lumaDelta > (isGame ? 0.28 : 0.25)
+        let fadeOrFlash = hardFlash
+            || (lumaDelta > (isGame ? 0.18 : 0.14) && (!hasDominantMotion || fraction > 0.20))
+        let confidenceThreshold: Float = isGame ? (changedFraction > 0.70 && !hasDominantMotion ? 0.40 : 0.55) : 0.45
+        let lowConfidence = sums.z >= 32 && fraction > confidenceThreshold
+        // A hard flash retains the two-pair recovery even when the next pair is clean.
+        if hardFlash { recoveringFromHardFlash = true }
+        let releaseAfter = isGame && !recoveringFromHardFlash ? 1 : 2
+        let shouldGate = hysteresis.update(rawGate: lowConfidence || fadeOrFlash, releaseAfter: releaseAfter)
+        if !shouldGate { recoveringFromHardFlash = false }
         return Assessment(shouldGate: shouldGate, isFadeOrFlash: fadeOrFlash, meanLumaDelta: lumaDelta,
                           lowConfidenceFraction: fraction)
     }

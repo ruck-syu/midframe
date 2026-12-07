@@ -25,6 +25,15 @@ final class QualityGateTests: XCTestCase {
         XCTAssertFalse(hysteresis.update(rawGate: false))
     }
 
+    func testHysteresisReleasesAfterOneCleanPairWhenConfigured() {
+        var hysteresis = QualityGate.Hysteresis()
+        XCTAssertTrue(hysteresis.update(rawGate: true, releaseAfter: 1))
+        XCTAssertFalse(hysteresis.update(rawGate: false, releaseAfter: 1))
+        XCTAssertFalse(hysteresis.isGated)
+        XCTAssertTrue(hysteresis.update(rawGate: true, releaseAfter: 1))
+        XCTAssertFalse(hysteresis.update(rawGate: false, releaseAfter: 1))
+    }
+
     func testHysteresisResetClearsGateWithACleanPairPending() {
         var hysteresis = QualityGate.Hysteresis()
         XCTAssertTrue(hysteresis.update(rawGate: true))
