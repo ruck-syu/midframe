@@ -20,10 +20,29 @@ enum Eval {
         var sheets = 12
     }
 
+    struct ReplayOptions {
+        let dir: URL
+        var content: ContentType?
+        var engine: Engine?
+        var t: Float?
+        var out: URL?
+    }
+
+    private struct ReplayMetadata: Decodable {
+        let t: Float?
+        let content: String?
+        let engine: String?
+    }
+
     static let usage = """
     midframe eval <triplet-dir> [--split val|train|all] [--limit N] [--content anime|games|video]
                                 [--out <dir>] [--sheets N]
       Scores the classic and neural engines on real frame triplets (see ml/scripts/compare_clip.sh).
+    """
+
+    static let replayUsage = """
+    midframe replay <dir> [--content anime|games|video] [--engine neural|classic] [--t 0.5] [--out <dir>]
+      Replays A.png and B.png; --engine selects the diagnostic views. Both engines are rendered.
     """
 
     static func parse(_ args: [String]) -> Options? {
@@ -42,6 +61,29 @@ enum Eval {
         }
         guard let dir else { return nil }
         o.dir = URL(fileURLWithPath: dir)
+        return o
+    }
+
+    static func parseReplay(_ args: [String]) -> ReplayOptions? {
+        var it = args.makeIterator()
+        guard let dir = it.next(), !dir.isEmpty, !dir.hasPrefix("-") else { return nil }
+        var o = ReplayOptions(dir: URL(fileURLWithPath: dir))
+        while let flag = it.next() {
+            guard let value = it.next(), !value.isEmpty, !value.hasPrefix("--") else { return nil }
+            switch flag {
+            case "--content":
+                guard let content = ContentType(rawValue: value) else { return nil }
+                o.content = content
+            case "--engine":
+                guard let engine = Engine(rawValue: value) else { return nil }
+                o.engine = engine
+            case "--t":
+                guard let t = Float(value), (0...1).contains(t) else { return nil }
+                o.t = t
+            case "--out": o.out = URL(fileURLWithPath: value)
+            default: return nil
+            }
+        }
         return o
     }
 
@@ -72,7 +114,12 @@ enum Eval {
         guard let cache else { throw FGError("no texture cache") }
         if let out = o.out { try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true) }
 
-        struct Score { var classic = 0.0, neural = 0.0, fade = 0.0, n = 0, wins = 0 }
+        struct Score {
+            var classic = 0.0, neural = 0.0, fade = 0.0, n = 0, wins = 0
+            var classicArtifacts = ArtifactScore()
+            var neuralArtifacts = ArtifactScore()
+            var branches = BranchCounts()
+        }
         var byGroup: [String: Score] = [:]
         var results: [(gain: Double, row: Row, images: [[UInt8]], w: Int, h: Int, p: (Double, Double))] = []
         print("\(rows.count) triplets from \(o.dir.path) (split \(o.split)); model \(neural.modelURL.lastPathComponent)")
@@ -81,28 +128,29 @@ enum Eval {
             let px = try row.frames.map { try loadBGRA(o.dir.appendingPathComponent($0)) }
             let (w, h) = (px[0].w, px[0].h)
             guard px.allSatisfy({ $0.w == w && $0.h == h }) else { continue }
-            let a = try frame(device, cache, px[0].data, w, h, index: 1)
-            let c = try frame(device, cache, px[2].data, w, h, index: 2)
-            let auxA = flow.process(frame: a.tex, prev: nil).0
-            let mask = detector.compare(a.tex, c.tex).mask
-            let auxC = flow.process(frame: c.tex, prev: auxA, changeMask: mask).0
-            auxA.small = neural.shrink(a.tex)
-            auxC.small = neural.shrink(c.tex)
-            if let sa = auxA.small, let sc = auxC.small { auxC.neural = try neural.infer(sa, sc); auxC.neuralOwner = neural }
-            let fa = CapturedFrame(index: 1, pixelBuffer: a.pb, cvTexture: a.cv, texture: a.tex, displayTime: 0, arrivalTime: 0, aux: auxA)
-            let fc = CapturedFrame(index: 2, pixelBuffer: c.pb, cvTexture: c.cv, texture: c.tex, displayTime: 1, arrivalTime: 0, aux: auxC)
-            guard let field = auxC.flowFromPrev else { continue }
+            let (fa, fc) = try makePair(px[0].data, px[2].data, w, h, cache: cache, flow: flow, detector: detector)
+            guard let field = fc.aux?.flowFromPrev else { continue }
+            let attachedNeural = try attachNeural(neural, to: fa, fc)
             renderer.content = o.content ?? ContentType(rawValue: row.content == "animation" ? "video" : row.content) ?? .video
+            let job = Renderer.Job.interpolate(fa, fc, flow: field, t: 0.5)
             renderer.engine = .classic
-            let gc = render(device, renderer, .interpolate(fa, fc, flow: field, t: 0.5), w, h)
+            let gc = try render(device, renderer, job, w, h)
             renderer.engine = .neural
-            let gn = render(device, renderer, .interpolate(fa, fc, flow: field, t: 0.5), w, h)
+            let gn = try render(device, renderer, job, w, h)
+            let usesNeural = attachedNeural && (renderer.content != .anime || renderer.neuralForAnime)
+            let branchImage = try render(device, renderer, job, w, h, debugMode: 2)
+            let branches = BranchCounts(branchImage, usesNeural: usesNeural)
             let fade = zip(px[0].data, px[2].data).map { UInt8((Int($0) + Int($1) + 1) / 2) }
             let gt = px[1].data
             let pc = psnr(gc, gt), pn = psnr(gn, gt), pf = psnr(fade, gt)
+            let artifacts = artifactScores(a: px[0].data, b: gt, c: px[2].data,
+                                           classic: gc, neural: gn, fade: fade, width: w, height: h)
             for key in [row.video, "all"] {
                 var s = byGroup[key] ?? Score()
                 s.classic += pc; s.neural += pn; s.fade += pf; s.n += 1; s.wins += pn > pc ? 1 : 0
+                s.classicArtifacts.merge(artifacts.classic)
+                s.neuralArtifacts.merge(artifacts.neural)
+                s.branches.merge(branches)
                 byGroup[key] = s
             }
             if o.out != nil { results.append((pn - pc, row, [px[0].data, gt, gc, gn], w, h, (pc, pn))) }
@@ -111,12 +159,24 @@ enum Eval {
 
         print("\nPSNR dB vs the real middle frame (higher is better)")
         print("  group                  n    classic   neural   crossfade   neural better")
-        for key in byGroup.keys.sorted(by: { $0 == "all" ? false : ($1 == "all" ? true : $0 < $1) }) {
+        let groups = byGroup.keys.sorted { $0 == "all" ? false : ($1 == "all" ? true : $0 < $1) }
+        for key in groups {
             let s = byGroup[key]!
             let n = Double(s.n)
             print(String(format: "  %@ %5d   %7.2f  %7.2f    %7.2f      %3.0f%%", key.padding(toLength: 18, withPad: " ", startingAt: 0), s.n,
                          s.classic / n, s.neural / n, s.fade / n, Double(s.wins) / n * 100))
         }
+
+        print("\nArtifact metrics vs the real middle frame")
+        print("  group              engine    moving PSNR   worst-5% tile PSNR   worse than trivial   static HUD max error")
+        for key in groups {
+            let s = byGroup[key]!
+            printArtifactScore(s.classicArtifacts, group: key, engine: .classic)
+            printArtifactScore(s.neuralArtifacts, group: key, engine: .neural)
+        }
+        print("\nNeural branch distribution (% of pixels, including Classic fallback)")
+        printBranchHeader()
+        for key in groups { byGroup[key]!.branches.printRow(key) }
 
         if let out = o.out, !results.isEmpty {
             results.sort { $0.gain < $1.gain }
@@ -126,16 +186,113 @@ enum Eval {
                 let tag = i < half ? "neural_worse" : "neural_better"
                 let name = String(format: "%@_%02d_%@_%@.png", tag, i % half, r.row.video,
                                   (r.row.frames[0] as NSString).lastPathComponent.replacingOccurrences(of: "_a.jpg", with: ""))
-                writeSheet(r.images, r.w, r.h, labels: ["A", "real middle", String(format: "classic %.1f dB", r.p.0),
-                                                        String(format: "neural %.1f dB", r.p.1)],
-                           to: out.appendingPathComponent(name))
+                try writeSheet(r.images, r.w, r.h, labels: ["A", "real middle", String(format: "classic %.1f dB", r.p.0),
+                                                            String(format: "neural %.1f dB", r.p.1)],
+                               to: out.appendingPathComponent(name))
             }
             print("\nsheets (A | real middle | classic | neural) in \(out.path)")
         }
         return true
     }
 
+    static func runReplay(_ o: ReplayOptions) throws -> Bool {
+        let a = try loadBGRA(o.dir.appendingPathComponent("A.png"))
+        let b = try loadBGRA(o.dir.appendingPathComponent("B.png"))
+        let (w, h) = (a.w, a.h)
+        guard b.w == w, b.h == h else { throw FGError("A.png and B.png have different dimensions") }
+
+        let metadataURL = o.dir.appendingPathComponent("meta.json")
+        let metadata: ReplayMetadata?
+        if FileManager.default.fileExists(atPath: metadataURL.path) {
+            metadata = try? JSONDecoder().decode(ReplayMetadata.self, from: Data(contentsOf: metadataURL))
+            if metadata == nil { fputs("warning: ignoring invalid or unreadable meta.json\n", stderr) }
+        } else {
+            metadata = nil
+        }
+        let content = o.content ?? metadata?.content.flatMap(ContentType.init(rawValue:)) ?? .video
+        let engine = o.engine ?? metadata?.engine.flatMap(Engine.init(rawValue:)) ?? .neural
+        let t = o.t ?? metadata?.t ?? 0.5
+        guard (0...1).contains(t) else { throw FGError("replay phase must be between 0 and 1") }
+
+        guard let device = MTLCreateSystemDefaultDevice() else { throw FGError("no Metal device") }
+        var cache: CVMetalTextureCache?
+        CVMetalTextureCacheCreate(nil, nil, device, nil, &cache)
+        guard let cache else { throw FGError("no texture cache") }
+        let flow = try FlowEstimator(device: device)
+        let detector = try ChangeDetector(device: device, pool: flow.pool)
+        let renderer = try Renderer(device: device, pixelFormat: .bgra8Unorm)
+        renderer.content = content
+        let (fa, fb) = try makePair(a.data, b.data, w, h, cache: cache, flow: flow, detector: detector)
+        guard let auxB = fb.aux, let field = auxB.flowFromPrev else { throw FGError("cannot estimate flow for replay pair") }
+
+        var usesNeural = false
+        do {
+            let neural = try NeuralFlow(device: device, content: content)
+            renderer.neuralForAnime = neural.specialization == "anime"
+            if content != .anime || renderer.neuralForAnime {
+                usesNeural = try attachNeural(neural, to: fa, fb)
+            }
+            if !usesNeural { print("Neural motion unavailable for this pair, using classic") }
+        } catch {
+            print("Neural motion unavailable (\(error)), using classic")
+        }
+
+        let out = o.out ?? o.dir
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        let job = Renderer.Job.interpolate(fa, fb, flow: field, t: t)
+        func save(_ pixels: [UInt8], as name: String) throws {
+            try writePNG(pixels, width: w, height: h, to: out.appendingPathComponent("replay_\(name).png"))
+        }
+
+        renderer.engine = .classic
+        let classic = try render(device, renderer, job, w, h)
+        try save(classic, as: "classic")
+        renderer.engine = .neural
+        let neural = usesNeural ? try render(device, renderer, job, w, h) : classic
+        try save(neural, as: "neural")
+
+        renderer.engine = engine
+        let branch = try render(device, renderer, job, w, h, debugMode: 2)
+        try save(branch, as: "branch")
+        try save(render(device, renderer, job, w, h, debugMode: 3), as: "kind")
+        try save(render(device, renderer, job, w, h, debugMode: 1), as: "flow")
+        try writeSheet([a.data, b.data, classic, neural], w, h,
+                       labels: ["A", "B", "classic", usesNeural ? "neural" : "neural (classic fallback)"],
+                       to: out.appendingPathComponent("replay_sheet.png"))
+
+        let motions = auxB.globalMotion.map { String(format: "(%.2f, %.2f)", $0.x, $0.y) }
+        print("Replay \(content.rawValue) at t=\(t), \(engine.rawValue) diagnostics")
+        print("Global motions (A → B, px) \(motions.isEmpty ? "none" : motions.joined(separator: ", "))")
+        print("Branch distribution (% of pixels)")
+        printBranchHeader()
+        BranchCounts(branch, usesNeural: engine == .neural && usesNeural).printRow("replay")
+        print("Replay images in \(out.path)")
+        return true
+    }
+
     // MARK: Helpers
+
+    private static func makePair(_ a: [UInt8], _ b: [UInt8], _ w: Int, _ h: Int,
+                                 cache: CVMetalTextureCache, flow: FlowEstimator, detector: ChangeDetector)
+        throws -> (CapturedFrame, CapturedFrame) {
+        let first = try frame(cache, a, w, h)
+        let second = try frame(cache, b, w, h)
+        let auxA = flow.process(frame: first.tex, prev: nil).0
+        let mask = detector.compare(first.tex, second.tex).mask
+        let auxB = flow.process(frame: second.tex, prev: auxA, changeMask: mask).0
+        let fa = CapturedFrame(index: 1, pixelBuffer: first.pb, cvTexture: first.cv, texture: first.tex,
+                               displayTime: 0, arrivalTime: 0, aux: auxA)
+        let fb = CapturedFrame(index: 2, pixelBuffer: second.pb, cvTexture: second.cv, texture: second.tex,
+                               displayTime: 1, arrivalTime: 0, aux: auxB)
+        return (fa, fb)
+    }
+
+    private static func attachNeural(_ neural: NeuralFlow, to a: CapturedFrame, _ b: CapturedFrame) throws -> Bool {
+        guard let auxB = b.aux, let sa = neural.shrink(a.texture), let sb = neural.shrink(b.texture) else { return false }
+        auxB.neural = try neural.infer(sa, sb)
+        auxB.neuralOwner = neural
+        return true
+    }
 
     static func loadBGRA(_ url: URL) throws -> (data: [UInt8], w: Int, h: Int) {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -143,14 +300,17 @@ enum Eval {
         let w = img.width, h = img.height
         var data = [UInt8](repeating: 0, count: w * h * 4)
         let info = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        guard let ctx = CGContext(data: &data, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: info) else { throw FGError("context") }
-        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        try data.withUnsafeMutableBytes { pixels in
+            guard let ctx = CGContext(data: pixels.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                      bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: info)
+            else { throw FGError("cannot decode pixels from \(url.path)") }
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
         return (data, w, h)
     }
 
-    static func frame(_ device: MTLDevice, _ cache: CVMetalTextureCache, _ px: [UInt8], _ w: Int, _ h: Int,
-                      index: Int) throws -> (pb: CVPixelBuffer, cv: CVMetalTexture, tex: MTLTexture) {
+    private static func frame(_ cache: CVMetalTextureCache, _ px: [UInt8], _ w: Int, _ h: Int)
+        throws -> (pb: CVPixelBuffer, cv: CVMetalTexture, tex: MTLTexture) {
         let attrs: [CFString: Any] = [kCVPixelBufferMetalCompatibilityKey: true,
                                       kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
         var pb: CVPixelBuffer?
@@ -166,14 +326,18 @@ enum Eval {
         return (pb, cv, tex)
     }
 
-    static func render(_ device: MTLDevice, _ renderer: Renderer, _ job: Renderer.Job, _ w: Int, _ h: Int) -> [UInt8] {
+    static func render(_ device: MTLDevice, _ renderer: Renderer, _ job: Renderer.Job, _ w: Int, _ h: Int,
+                       debugMode: Int32 = 0) throws -> [UInt8] {
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
-        d.usage = [.renderTarget, .shaderRead]
+        d.usage = .renderTarget
         d.storageMode = .shared
-        let target = device.makeTexture(descriptor: d)!
-        let cmd = renderer.makeCommandBuffer()!
-        renderer.encode(job, into: target, cmd: cmd)
-        cmd.commit(); cmd.waitUntilCompleted()
+        guard let target = device.makeTexture(descriptor: d), let cmd = renderer.makeCommandBuffer() else {
+            throw FGError("cannot allocate offscreen render resources")
+        }
+        renderer.encode(job, into: target, cmd: cmd, debugMode: debugMode)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { throw cmd.error ?? FGError("offscreen render failed") }
         var out = [UInt8](repeating: 0, count: w * h * 4)
         target.getBytes(&out, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
         return out
@@ -184,18 +348,184 @@ enum Eval {
         for i in stride(from: 0, to: a.count, by: 4) {
             for c in 0..<3 { let d = Double(a[i + c]) - Double(b[i + c]); se += d * d }
         }
-        let mse = se / Double(a.count / 4 * 3)
+        return psnr(squaredError: se, pixels: a.count / 4)
+    }
+
+    private static func psnr(squaredError: Double, pixels: Int) -> Double {
+        let mse = squaredError / Double(pixels * 3)
         return mse == 0 ? 99 : 10 * log10(255 * 255 / mse)
     }
 
+    struct ArtifactScore {
+        var movingSquaredError: Int64 = 0
+        var movingPixels = 0
+        var worstTilePSNRSum = 0.0
+        var framesWithMovingTiles = 0
+        var worseTiles = 0
+        var movingTiles = 0
+        var hudMaxError: Int?
+
+        mutating func merge(_ other: ArtifactScore) {
+            movingSquaredError += other.movingSquaredError
+            movingPixels += other.movingPixels
+            worstTilePSNRSum += other.worstTilePSNRSum
+            framesWithMovingTiles += other.framesWithMovingTiles
+            worseTiles += other.worseTiles
+            movingTiles += other.movingTiles
+            if let error = other.hudMaxError { hudMaxError = max(hudMaxError ?? 0, error) }
+        }
+
+        mutating func recordTileTail(_ scores: [Double]) {
+            guard !scores.isEmpty else { return }
+            // Round up so each frame with moving tiles contributes at least one tile.
+            let count = (scores.count + 19) / 20
+            worstTilePSNRSum += scores.sorted().prefix(count).reduce(0, +) / Double(count)
+            framesWithMovingTiles += 1
+        }
+    }
+
+    static func artifactScores(a: [UInt8], b: [UInt8], c: [UInt8], classic: [UInt8], neural: [UInt8],
+                                       fade: [UInt8], width: Int, height: Int)
+        -> (classic: ArtifactScore, neural: ArtifactScore) {
+        var classicScore = ArtifactScore(), neuralScore = ArtifactScore()
+        var classicTiles: [Double] = [], neuralTiles: [Double] = []
+        let tileSize = 64
+        let changeThreshold = 2
+        for y in stride(from: 0, to: height, by: tileSize) {
+            for x in stride(from: 0, to: width, by: tileSize) {
+                let bottom = min(height, y + tileSize), right = min(width, x + tileSize)
+                var classicSE = 0, neuralSE = 0, fadeSE = 0, repeatSE = 0
+                var moving = 0
+                var isStatic = true
+                var classicMax = 0, neuralMax = 0
+                for row in y..<bottom {
+                    for col in x..<right {
+                        let i = (row * width + col) * 4
+                        var pixelClassicSE = 0, pixelNeuralSE = 0
+                        var endpointChange = 0
+                        for channel in i..<(i + 3) {
+                            let start = Int(a[channel]), truth = Int(b[channel]), end = Int(c[channel])
+                            let ec = abs(Int(classic[channel]) - truth), en = abs(Int(neural[channel]) - truth)
+                            let ef = Int(fade[channel]) - truth, er = start - truth
+                            pixelClassicSE += ec * ec
+                            pixelNeuralSE += en * en
+                            fadeSE += ef * ef
+                            repeatSE += er * er
+                            endpointChange = max(endpointChange, abs(start - end))
+                            isStatic = isStatic && max(start, truth, end) - min(start, truth, end) <= changeThreshold
+                            classicMax = max(classicMax, ec)
+                            neuralMax = max(neuralMax, en)
+                        }
+                        classicSE += pixelClassicSE
+                        neuralSE += pixelNeuralSE
+                        if endpointChange > changeThreshold {
+                            moving += 1
+                            classicScore.movingSquaredError += Int64(pixelClassicSE)
+                            neuralScore.movingSquaredError += Int64(pixelNeuralSE)
+                        }
+                    }
+                }
+                classicScore.movingPixels += moving
+                neuralScore.movingPixels += moving
+                if isStatic {
+                    classicScore.hudMaxError = max(classicScore.hudMaxError ?? 0, classicMax)
+                    neuralScore.hudMaxError = max(neuralScore.hudMaxError ?? 0, neuralMax)
+                }
+                if moving >= 16 {
+                    let pixels = (right - x) * (bottom - y)
+                    classicTiles.append(psnr(squaredError: Double(classicSE), pixels: pixels))
+                    neuralTiles.append(psnr(squaredError: Double(neuralSE), pixels: pixels))
+                    // On the same tile, lower squared error is equivalent to higher PSNR.
+                    let bestTrivialSE = min(fadeSE, repeatSE)
+                    if classicSE > bestTrivialSE { classicScore.worseTiles += 1 }
+                    if neuralSE > bestTrivialSE { neuralScore.worseTiles += 1 }
+                }
+            }
+        }
+        classicScore.movingTiles = classicTiles.count
+        neuralScore.movingTiles = neuralTiles.count
+        classicScore.recordTileTail(classicTiles)
+        neuralScore.recordTileTail(neuralTiles)
+        return (classicScore, neuralScore)
+    }
+
+    private static func printArtifactScore(_ score: ArtifactScore, group: String, engine: Engine) {
+        let moving = score.movingPixels > 0
+            ? String(format: "%.2f dB", psnr(squaredError: Double(score.movingSquaredError), pixels: score.movingPixels)) : "—"
+        let tail = score.framesWithMovingTiles > 0
+            ? String(format: "%.2f dB", score.worstTilePSNRSum / Double(score.framesWithMovingTiles)) : "—"
+        let worse = score.movingTiles > 0
+            ? String(format: "%.1f%%", 100 * Double(score.worseTiles) / Double(score.movingTiles)) : "—"
+        let hud = score.hudMaxError.map { String($0) } ?? "—"
+        let columns = [(group, 18), (engine.label, 8), (moving, 13), (tail, 19), (worse, 17), (hud, 0)]
+        print("  " + columns.map { $0.0.padding(toLength: max($0.0.count, $0.1), withPad: " ", startingAt: 0) }
+            .joined(separator: " "))
+    }
+
+    private struct BranchCounts {
+        private var counts = [Int](repeating: 0, count: 6)
+
+        init() {}
+
+        init(_ bgra: [UInt8], usesNeural: Bool) {
+            for i in stride(from: 0, to: bgra.count, by: 4) {
+                // Mode 2 emits a fixed RGB palette. Classic uses green for a two-sided match.
+                let branch: Int
+                switch (bgra[i + 2], bgra[i + 1], bgra[i]) {
+                case (38...39, 38...39, 38...39): branch = 0
+                case (76...77, 76...77, 76...77): branch = 1
+                case (51, 102, 255): branch = 2
+                case (255, 0, 255): branch = 3
+                case (0, 153, 0): branch = usesNeural ? 4 : 2
+                default: branch = 5   // Includes the anime motion fallback and Classic's red branch.
+                }
+                counts[branch] += 1
+            }
+        }
+
+        mutating func merge(_ other: BranchCounts) {
+            for i in counts.indices { counts[i] += other.counts[i] }
+        }
+
+        func printRow(_ group: String) {
+            let total = Double(counts.reduce(0, +))
+            guard total > 0 else { return }
+            let groupLabel = group.padding(toLength: max(group.count, 18), withPad: " ", startingAt: 0)
+            let values = counts.map { String(format: "%10.2f", 100 * Double($0) / total) }
+            print("  \(groupLabel) \(values.joined(separator: " "))")
+        }
+    }
+
+    private static func printBranchHeader() {
+        print("  group                 mask copy     static    classic   occluder      model      other")
+    }
+
+    static func writePNG(_ bgra: [UInt8], width: Int, height: Int, to url: URL) throws {
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        guard let provider = CGDataProvider(data: Data(bgra) as CFData),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: false,
+                                  intent: .defaultIntent) else { throw FGError("cannot create image for \(url.path)") }
+        try writePNG(image, to: url)
+    }
+
+    private static func writePNG(_ image: CGImage, to url: URL) throws {
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            throw FGError("cannot create \(url.path)")
+        }
+        CGImageDestinationAddImage(dest, image, nil)
+        guard CGImageDestinationFinalize(dest) else { throw FGError("cannot write \(url.path)") }
+    }
+
     /// 2×2 sheet of BGRA images with labels.
-    static func writeSheet(_ ims: [[UInt8]], _ w: Int, _ h: Int, labels: [String], to url: URL) {
+    static func writeSheet(_ ims: [[UInt8]], _ w: Int, _ h: Int, labels: [String], to url: URL) throws {
         let W = w * 2, H = h * 2
         var sheet = [UInt8](repeating: 0, count: W * H * 4)
         for (k, im) in ims.enumerated() {
             let ox = (k % 2) * w, oy = (k / 2) * h
             for y in 0..<h {
-                sheet.withUnsafeMutableBytes { d in
+                _ = sheet.withUnsafeMutableBytes { d in
                     im.withUnsafeBytes { s in
                         memcpy(d.baseAddress! + ((oy + y) * W + ox) * 4, s.baseAddress! + y * w * 4, w * 4)
                     }
@@ -203,19 +533,20 @@ enum Eval {
             }
         }
         let info = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        let ctx = CGContext(data: &sheet, width: W, height: H, bitsPerComponent: 8, bytesPerRow: W * 4,
-                            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: info)!
-        // Labels (CoreGraphics origin is bottom-left).
-        let attrs: [NSAttributedString.Key: Any] = [.font: CTFontCreateWithName("Menlo-Bold" as CFString, 18, nil),
-                                                    .foregroundColor: CGColor(red: 1, green: 1, blue: 0, alpha: 1)]
-        for (k, label) in labels.enumerated() {
-            let line = CTLineCreateWithAttributedString(NSAttributedString(string: label, attributes: attrs))
-            ctx.textPosition = CGPoint(x: (k % 2) * w + 10, y: H - (k / 2) * h - 28)
-            CTLineDraw(line, ctx)
+        try sheet.withUnsafeMutableBytes { pixels in
+            guard let ctx = CGContext(data: pixels.baseAddress, width: W, height: H, bitsPerComponent: 8,
+                                      bytesPerRow: W * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: info)
+            else { throw FGError("cannot create comparison sheet") }
+            // Labels (CoreGraphics origin is bottom-left).
+            let attrs: [NSAttributedString.Key: Any] = [.font: CTFontCreateWithName("Menlo-Bold" as CFString, 18, nil),
+                                                        .foregroundColor: CGColor(red: 1, green: 1, blue: 0, alpha: 1)]
+            for (k, label) in labels.enumerated() {
+                let line = CTLineCreateWithAttributedString(NSAttributedString(string: label, attributes: attrs))
+                ctx.textPosition = CGPoint(x: (k % 2) * w + 10, y: H - (k / 2) * h - 28)
+                CTLineDraw(line, ctx)
+            }
+            guard let image = ctx.makeImage() else { throw FGError("cannot create comparison sheet image") }
+            try writePNG(image, to: url)
         }
-        guard let img = ctx.makeImage(),
-              let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else { return }
-        CGImageDestinationAddImage(dest, img, nil)
-        CGImageDestinationFinalize(dest)
     }
 }
