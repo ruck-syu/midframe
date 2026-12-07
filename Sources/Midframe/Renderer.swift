@@ -44,6 +44,14 @@ final class Renderer {
     private let stencilLock = NSLock()
     private var stencilTexture: MTLTexture?
     private let sampler: MTLSamplerState
+    private let inFlightLock = NSLock()
+    private var inFlightRenders = 0
+    private var inFlightRenderLimit = 3
+
+    var maxInFlightRenders: Int {
+        get { inFlightLock.withLock { inFlightRenderLimit } }
+        set { inFlightLock.withLock { inFlightRenderLimit = newValue } }
+    }
 
     struct InterpParams {
         var t: Float
@@ -495,15 +503,14 @@ final class Renderer {
         best.kind = -1; best.score = 100.0f; best.c = a0; best.v = float2(0.0);
         int start = anime ? 2 : 0;
         int localCount = 2 + gc;
-        int count = isStatic ? 2 : (anime ? localCount + 1 : localCount + (P.lowOverhead != 0 ? 16 : 24));
+        int count = isStatic ? 2 : (anime ? localCount + 1 : localCount + (P.lowOverhead != 0 ? 8 : 24));
         for (int i = start; i < count; i++) {
             if (!isStatic && !anime) {
                 // Stop as soon as a good explanation is found.
                 if (i == 1 && best.kind == 3 && best.score <= 0.03h * tol) i = 2;
                 if (i >= 2 && i < localCount && best.kind == 3 && best.score < 0.01h * tol) i = localCount;
                 if (i >= localCount && ((i - localCount) % 8) == 0 && best.kind == 3) {
-                    half stopScore = (P.lowOverhead != 0 && i == localCount + 8 ? 0.10h : 0.08h) * tol;
-                    if (best.score <= stopScore) break;
+                    if (best.score <= 0.08h * tol) break;
                 }
             }
             float2 v = (anime && i == 2 + gc) ? float2(0.0)
@@ -914,10 +921,19 @@ final class Renderer {
         }
     }
 
-    /// Present one job to the layer. Returns false if no drawable was available this vsync.
+    /// Present one job to the layer if a render slot, drawable and command buffer are available.
     @discardableResult
     func draw(_ job: Job, to layer: CAMetalLayer, debugFlow: Bool = false, debugMode: Int32? = nil,
               targetTime: Double? = nil, stats: Stats? = nil) -> Bool {
+        guard inFlightLock.withLock({
+            guard inFlightRenders < inFlightRenderLimit else { return false }
+            inFlightRenders += 1
+            return true
+        }) else {
+            stats?.recordDrawable(wait: 0, available: false)
+            return false
+        }
+
         let tex: MTLTexture
         switch job {
         case .single(let f): tex = f.texture
@@ -930,7 +946,10 @@ final class Renderer {
         let next = layer.nextDrawable()
         stats?.recordDrawable(wait: CACurrentMediaTime() - waitStart, available: next != nil)
         guard let drawable = next,
-              let cmd = queue.makeCommandBuffer() else { return false }
+              let cmd = queue.makeCommandBuffer() else {
+            releaseRenderSlot()
+            return false
+        }
         encode(job, into: drawable.texture, cmd: cmd, debugFlow: debugFlow, debugMode: debugMode)
         if let targetTime, let stats {
             drawable.addPresentedHandler { d in
@@ -938,8 +957,13 @@ final class Renderer {
             }
         }
         cmd.present(drawable)
+        cmd.addCompletedHandler { [self] _ in releaseRenderSlot() }
         cmd.commit()
         return true
+    }
+
+    private func releaseRenderSlot() {
+        inFlightLock.withLock { inFlightRenders -= 1 }
     }
 
     /// Encode a job into an arbitrary render target (also used by the self-test).

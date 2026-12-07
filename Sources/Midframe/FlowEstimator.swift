@@ -682,14 +682,17 @@ final class FlowEstimator {
     /// Builds this frame's pyramid, correlation tiles and (if `prev` matches in size) the flow
     /// prev→frame. Blocks until done; returns the aux data and the GPU time in seconds.
     /// `subpixel` controls half-pixel refinement at the finest pyramid level.
+    /// `skipGlobalMotion` skips correlation tile extraction and dominant motion estimation.
     func process(frame: MTLTexture, prev: FrameAux?, changeMask: MTLTexture? = nil,
-                 subpixel: Bool = true) -> (FrameAux, Double) {
-        process(frame: .bgra(frame), prev: prev, changeMask: changeMask, subpixel: subpixel)
+                 subpixel: Bool = true, skipGlobalMotion: Bool = false) -> (FrameAux, Double) {
+        process(frame: .bgra(frame), prev: prev, changeMask: changeMask,
+                subpixel: subpixel, skipGlobalMotion: skipGlobalMotion)
     }
 
     func process(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture? = nil,
-                 subpixel: Bool = true) -> (FrameAux, Double) {
-        let (aux, gpu, flow) = prepare(frame: frame, prev: prev, changeMask: changeMask, neural: nil, subpixel: subpixel)
+                 subpixel: Bool = true, skipGlobalMotion: Bool = false) -> (FrameAux, Double) {
+        let (aux, gpu, flow) = prepare(frame: frame, prev: prev, changeMask: changeMask, neural: nil,
+                                       subpixel: subpixel, skipGlobalMotion: skipGlobalMotion)
         guard let flow else { return (aux, gpu) }
         flow.command.commit()
         withExtendedLifetime(flow.previousInputs) { flow.command.waitUntilCompleted() }
@@ -702,14 +705,17 @@ final class FlowEstimator {
     /// Read the flow textures after the returned group completes. The command retains both
     /// frames' analysis inputs through completion.
     func processPipelined(frame: MTLTexture, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow,
-                          subpixel: Bool = true, onFlowComplete: @escaping (Double) -> Void) -> (FrameAux, DispatchGroup?) {
+                          subpixel: Bool = true, skipGlobalMotion: Bool = false,
+                          onFlowComplete: @escaping (Double) -> Void) -> (FrameAux, DispatchGroup?) {
         processPipelined(frame: .bgra(frame), prev: prev, changeMask: changeMask, neural: neural,
-                         subpixel: subpixel, onFlowComplete: onFlowComplete)
+                         subpixel: subpixel, skipGlobalMotion: skipGlobalMotion, onFlowComplete: onFlowComplete)
     }
 
     func processPipelined(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow?,
-                          subpixel: Bool = true, onFlowComplete: @escaping (Double) -> Void) -> (FrameAux, DispatchGroup?) {
-        let (aux, gpu, flow) = prepare(frame: frame, prev: prev, changeMask: changeMask, neural: neural, subpixel: subpixel)
+                          subpixel: Bool = true, skipGlobalMotion: Bool = false,
+                          onFlowComplete: @escaping (Double) -> Void) -> (FrameAux, DispatchGroup?) {
+        let (aux, gpu, flow) = prepare(frame: frame, prev: prev, changeMask: changeMask, neural: neural,
+                                       subpixel: subpixel, skipGlobalMotion: skipGlobalMotion)
         guard let flow else {
             onFlowComplete(gpu)
             return (aux, nil)
@@ -739,7 +745,8 @@ final class FlowEstimator {
         let previousInputs: FrameAux.AnalysisInputs
     }
 
-    private func prepare(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow?, subpixel: Bool)
+    private func prepare(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow?,
+                         subpixel: Bool, skipGlobalMotion: Bool)
         -> (FrameAux, Double, EncodedFlow?) {
         let source: MTLTexture
         let copy: MTLTexture
@@ -764,7 +771,7 @@ final class FlowEstimator {
         let sizes = Self.levelSizes(width: copy.width, height: copy.height)
         let pyramid = sizes.map { pool.make($0.0, $0.1, .r16Float) }
         let n = GlobalMotion.tileSize
-        let origins = GlobalMotion.tileOrigins(width: copy.width, height: copy.height)
+        let origins = skipGlobalMotion ? [] : GlobalMotion.tileOrigins(width: copy.width, height: copy.height)
         let tiles = origins.isEmpty ? nil : pool.makeBuffer(length: origins.count * n * n * 4)
         let tileSetID = Self.nextTileSetID()
 
