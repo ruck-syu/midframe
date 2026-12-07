@@ -54,6 +54,7 @@ final class Renderer {
         var content: Int32       // 0 games, 1 video, 2 anime
         var tol: Float           // colour-match tolerance scale (grain/compression noise)
         var hasHUDMask: Int32
+        var lowOverhead: Int32
     }
 
     struct NeuralParams {
@@ -67,6 +68,7 @@ final class Renderer {
         var fscale: SIMD2<Float>      // full-res px per classic flow px
         var hasHUDMask: Int32
         var hasLearnedConf: Int32
+        var lowOverhead: Int32
     }
 
     static let shaderSource = """
@@ -90,8 +92,8 @@ final class Renderer {
         return half4(tex.sample(s, in.uv).rgb, 1.0h);
     }
 
-    struct InterpParams { float t; int debugFlow; float2 flowScale; int globalCount; int hasMask; int content; float tol; int hasHUDMask; };
-    struct NeuralParams { float t; int debugFlow; float2 scale; int globalCount; int hasMask; int content; float tol; float2 fscale; int hasHUDMask; int hasLearnedConf; };
+    struct InterpParams { float t; int debugFlow; float2 flowScale; int globalCount; int hasMask; int content; float tol; int hasHUDMask; int lowOverhead; };
+    struct NeuralParams { float t; int debugFlow; float2 scale; int globalCount; int hasMask; int content; float tol; float2 fscale; int hasHUDMask; int hasLearnedConf; int lowOverhead; };
     constant bool diagnostics [[function_constant(0)]];
     constant bool hdr [[function_constant(1)]];
     constant bool fastLearnedConfidence [[function_constant(2)]];
@@ -492,13 +494,17 @@ final class Renderer {
         Cand best;
         best.kind = -1; best.score = 100.0f; best.c = a0; best.v = float2(0.0);
         int start = anime ? 2 : 0;
-        int count = isStatic ? 2 : (anime ? 3 + gc : 2 + gc + 24);
+        int localCount = 2 + gc;
+        int count = isStatic ? 2 : (anime ? localCount + 1 : localCount + (P.lowOverhead != 0 ? 16 : 24));
         for (int i = start; i < count; i++) {
             if (!isStatic && !anime) {
                 // Stop as soon as a good explanation is found.
                 if (i == 1 && best.kind == 3 && best.score <= 0.03h * tol) i = 2;
-                if (i >= 2 && i < 2 + gc && best.kind == 3 && best.score < 0.01h * tol) i = 2 + gc;
-                if (i >= 2 + gc && ((i - 2 - gc) % 8) == 0 && best.kind == 3 && best.score <= 0.08h * tol) break;
+                if (i >= 2 && i < localCount && best.kind == 3 && best.score < 0.01h * tol) i = localCount;
+                if (i >= localCount && ((i - localCount) % 8) == 0 && best.kind == 3) {
+                    half stopScore = (P.lowOverhead != 0 && i == localCount + 8 ? 0.10h : 0.08h) * tol;
+                    if (best.score <= stopScore) break;
+                }
             }
             float2 v = (anime && i == 2 + gc) ? float2(0.0)
                                              : candidate(i, in.uv, fsize, P.flowScale, gc, globals, FA, FB, s);
@@ -691,7 +697,8 @@ final class Renderer {
         bool fullSearch = agree >= 0.04h * tol;
         bool optimized = debug == 0;
         int localCount = 2 + gc;
-        int count = isStatic ? 2 : localCount + (fullSearch ? 24 : 0);
+        int neighborCount = P.lowOverhead != 0 ? 8 : 24;
+        int count = isStatic ? 2 : localCount + (fullSearch ? neighborCount : 0);
         float2 fsize = float2(FA.get_width(), FA.get_height());
         Cand best = { 100.0f, half3(0.0h), -1, float2(0.0) };
         half cleanScore = 0.03h * tol;
@@ -942,6 +949,7 @@ final class Renderer {
     var engine: Engine = .neural
     /// Anime uses the classic warp unless the model was fine-tuned on anime.
     var neuralForAnime = false
+    var lowOverheadGamesWarp = false
 
     private func stencilTexture(width: Int, height: Int) -> MTLTexture? {
         stencilLock.withLock {
@@ -959,6 +967,7 @@ final class Renderer {
     func encode(_ job: Job, into target: MTLTexture, cmd: MTLCommandBuffer, debugFlow: Bool = false, debugMode: Int32? = nil) {
         let debug = debugMode ?? (debugFlow ? DebugView.flow : .off).mode
         let content = self.content
+        let lowOverhead: Int32 = content == .games && lowOverheadGamesWarp ? 1 : 0
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = target
         pass.colorAttachments[0].loadAction = .dontCare
@@ -1014,7 +1023,8 @@ final class Renderer {
                 tol: content.matchTolerance,
                 fscale: SIMD2(Float(a.texture.width) / Float(flow.a.width), Float(a.texture.height) / Float(flow.a.height)),
                 hasHUDMask: hudMask == nil ? 0 : 1,
-                hasLearnedConf: nf.mask.pixelFormat == .rg16Float ? 1 : 0)
+                hasLearnedConf: nf.mask.pixelFormat == .rg16Float ? 1 : 0,
+                lowOverhead: lowOverhead)
             if globals.isEmpty { globals = [SIMD2(0, 0)] }
             enc.setFragmentBytes(&p, length: MemoryLayout<NeuralParams>.stride, index: 0)
             enc.setFragmentBytes(&globals, length: MemoryLayout<SIMD2<Float>>.stride * globals.count, index: 1)
@@ -1038,7 +1048,8 @@ final class Renderer {
                 hasMask: mask == nil ? 0 : 1,
                 content: content == .games ? 0 : (content == .video ? 1 : 2),
                 tol: content.matchTolerance,
-                hasHUDMask: hudMask == nil ? 0 : 1)
+                hasHUDMask: hudMask == nil ? 0 : 1,
+                lowOverhead: lowOverhead)
             if globals.isEmpty { globals = [SIMD2(0, 0)] }
             enc.setFragmentBytes(&p, length: MemoryLayout<InterpParams>.stride, index: 0)
             enc.setFragmentBytes(&globals, length: MemoryLayout<SIMD2<Float>>.stride * globals.count, index: 1)

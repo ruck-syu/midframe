@@ -707,7 +707,7 @@ final class FlowEstimator {
                          subpixel: subpixel, onFlowComplete: onFlowComplete)
     }
 
-    func processPipelined(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow,
+    func processPipelined(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow?,
                           subpixel: Bool = true, onFlowComplete: @escaping (Double) -> Void) -> (FrameAux, DispatchGroup?) {
         let (aux, gpu, flow) = prepare(frame: frame, prev: prev, changeMask: changeMask, neural: neural, subpixel: subpixel)
         guard let flow else {

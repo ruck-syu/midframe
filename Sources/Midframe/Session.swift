@@ -145,6 +145,7 @@ final class Session: NSObject {
         self.useHDR = useHDR
         renderer = try Renderer(device: device, pixelFormat: useHDR ? .rgba16Float : .bgra8Unorm)
         renderer.content = options.content
+        renderer.lowOverheadGamesWarp = options.content == .games
         if useHDR {
             hdrRenderer = renderer
         } else {
@@ -228,8 +229,7 @@ final class Session: NSObject {
             frame = screen.frame
         }
         guard !ended else { return }
-        // Half resolution: capture at e.g. 1x instead of 2x Retina (¼ of the pixels to process);
-        // the overlay's layer is scaled up to the window by the compositor.
+        // At reduced resolution, the compositor scales the overlay layer up to the window.
         pointPixelScale = CGFloat(filter.pointPixelScale) * CGFloat(options.renderScale)
 
         let pixelSize = CGSize(width: frame.width * pointPixelScale, height: frame.height * pointPixelScale)
@@ -258,7 +258,7 @@ final class Session: NSObject {
         // Start at the full refresh rate to measure source cadence before considering a lower cap.
         let capture = try Capture(device: device, filter: filter, pixelSize: pixelSize, maxFPS: effectiveCaptureFPS,
                                   store: store, stats: stats, flow: flow, neural: neural,
-                                  useNV12: !useHDR && options.content != .games && flow != nil,
+                                  useNV12: shouldUseNV12(hdr: useHDR),
                                   useHDR: useHDR, content: options.content)
         capture.crop = crop
         if case .window(let w) = target, Targeting.liveBounds(of: w.windowID)?.onScreen != true {
@@ -698,7 +698,7 @@ final class Session: NSObject {
                           readyLatency: cadence.readyLatency, now: CACurrentMediaTime(), target: target,
                           refresh: target - link.timestamp, times: times)
         if engine == .neural, options.content == .games {
-            capture?.setNeuralDeadlineBudget(max(0.012, period - 0.008))
+            capture?.setNeuralDeadlineBudget(min(0.018, max(0.006, period * 0.50)))
         }
         let r = target - pacer.delay
         guard let decision = pacer.decide(times: times, contentTime: r) else { return }
@@ -1140,10 +1140,13 @@ final class Session: NSObject {
         }
     }
 
+    private func shouldUseNV12(hdr: Bool) -> Bool {
+        !hdr && !options.forceBGRA && options.multiplier != 1
+    }
+
     private func applyHDRSwitch(_ hdr: Bool, renderer newRenderer: Renderer) {
         applyHDRRenderer(hdr, renderer: newRenderer)
-        capture?.setPixelFormats(useNV12: !hdr && options.content != .games && options.multiplier != 1,
-                                 useHDR: hdr)
+        capture?.setPixelFormats(useNV12: shouldUseNV12(hdr: hdr), useHDR: hdr)
         resetTimeline()
     }
 
@@ -1151,6 +1154,7 @@ final class Session: NSObject {
         newRenderer.content = renderer.content
         newRenderer.engine = renderer.engine
         newRenderer.neuralForAnime = renderer.neuralForAnime
+        newRenderer.lowOverheadGamesWarp = renderer.lowOverheadGamesWarp
 
         useHDR = hdr
         renderer = newRenderer

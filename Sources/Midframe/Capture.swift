@@ -53,6 +53,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var neuralBudgetSeconds: Double?
     private var neuralDurationEMA: Double?
     private var consecutiveDeadlineSkips = 0
+    private var deadlineSkipTarget = 10
     /// The last accepted frame (the store may not have it yet while its inference runs).
     private var last: CapturedFrame?
     private var inferenceBusy = false
@@ -93,7 +94,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             throw FGError("failed to create CVMetalTextureCache")
         }
         textureCache = cache
-        detector = try ChangeDetector(device: device, pool: flow?.pool ?? TexturePool(device: device), queue: flow?.queue)
+        detector = try ChangeDetector(device: device, pool: flow?.pool ?? TexturePool(device: device))
         if let flow {
             guard let qualityQueue = device.makeCommandQueue() else {
                 throw FGError("no Metal command queue for quality gate and HUD tracker")
@@ -301,6 +302,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         last = nil
         lastFrameArrival = -.infinity
         consecutiveDeadlineSkips = 0
+        deadlineSkipTarget = 10
         store.clear()
         // Order the tracking reset between publications from the old and new generations.
         if flow != nil {
@@ -343,7 +345,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     func setNeuralDeadlineBudget(_ seconds: Double?) {
         stateLock.withLock {
             neuralBudgetSeconds = seconds
-            if seconds == nil { consecutiveDeadlineSkips = 0 }
+            if seconds == nil {
+                consecutiveDeadlineSkips = 0
+                deadlineSkipTarget = 10
+            }
         }
     }
 
@@ -562,24 +567,27 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         if let flow {
             let a: FrameAux
-            if let neural {
-                let wantsInference = changedFraction >= 0.015 && prevSmall != nil
-                if wantsInference {
-                    (reservedInference, skippedNeuralDeadline) = stateLock.withLock {
-                        // Frames that arrive during a warm-up can still use subpixel classic flow.
-                        guard usesNeural, self.generation == generation, !inferenceBusy, !warmUpInProgress else {
-                            return (false, false)
-                        }
-                        if content == .games, let budget = neuralBudgetSeconds, let duration = neuralDurationEMA,
-                           duration > budget, consecutiveDeadlineSkips < 3 {
-                            return (false, true)
-                        }
-                        inferenceBusy = true
-                        return (true, false)
+            var prepareNeuralInput = true
+            if neural != nil, previousAux != nil, changedFraction >= 0.015 {
+                (reservedInference, skippedNeuralDeadline, prepareNeuralInput) = stateLock.withLock {
+                    // Frames that arrive during a warm-up can still use subpixel classic flow.
+                    guard usesNeural, self.generation == generation, !inferenceBusy, !warmUpInProgress else {
+                        return (false, false, true)
                     }
+                    if content == .games, let budget = neuralBudgetSeconds, let duration = neuralDurationEMA,
+                       duration > budget, consecutiveDeadlineSkips < deadlineSkipTarget {
+                        // Only the last skipped pair needs a model input for the next pair's probe.
+                        return (false, true, consecutiveDeadlineSkips + 1 == deadlineSkipTarget)
+                    }
+                    guard prevSmall != nil else { return (false, false, true) }
+                    inferenceBusy = true
+                    return (true, false, true)
                 }
+            }
+            if let neural {
                 (a, flowGroup) = flow.processPipelined(frame: input, prev: previousAux, changeMask: changeMask,
-                                                       neural: neural, subpixel: !reservedInference,
+                                                       neural: prepareNeuralInput ? neural : nil,
+                                                       subpixel: !reservedInference,
                                                        onFlowComplete: stats.recordFlow(gpuSeconds:))
             } else {
                 let (result, gpuSeconds) = flow.process(frame: input, prev: previousAux, changeMask: changeMask)
@@ -588,7 +596,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             changeMask = nil   // now owned by the aux
             hasDominantMotion = a.globalMotion.contains { simd_length($0) >= 0.5 }
-            a.isCut = a.isCut || (changedFraction > 0.5 && !hasDominantMotion)
+            if content != .games && changedFraction > 0.5 && !hasDominantMotion { a.isCut = true }
             aux = a
         }
 
@@ -651,11 +659,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let pendingFlow = flowGroup
         let inference = DispatchGroup()
-        // Keep the downscale for the next frame, but leave tiny changes to classic flow.
+        // Leave tiny changes to classic flow.
         if let neural, !a.isCut, changedFraction >= 0.015, a.flowFromPrev != nil {
             if reservedInference, let prevSmall, let small = a.small {
-                // After three eligible classic pairs, sample the model again so recovery is automatic.
-                stateLock.withLock { consecutiveDeadlineSkips = 0 }
                 reservedInference = false   // the queued inference now owns the reservation
                 neuralQueue.async(group: inference) { [self] in
                     defer { stateLock.withLock { inferenceBusy = false } }
@@ -666,12 +672,19 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                     let duration = finished - started
                     stateLock.withLock {
                         lastNeuralActivity = finished
+                        guard self.generation == generation else { return }
+                        let wasDeadlineProbe = consecutiveDeadlineSkips > 0
+                        consecutiveDeadlineSkips = 0
                         guard case .success = result else { return }
                         let ema = neuralDurationEMA ?? duration
-                        if let budget = neuralBudgetSeconds, ema > budget, duration <= budget {
-                            neuralDurationEMA = duration
-                        } else {
-                            neuralDurationEMA = ema + 0.25 * (duration - ema)
+                        neuralDurationEMA = ema + 0.25 * (duration - ema)
+                        if let budget = neuralBudgetSeconds {
+                            if duration <= budget {
+                                deadlineSkipTarget = 10
+                                if ema > budget { neuralDurationEMA = duration }
+                            } else if wasDeadlineProbe {
+                                deadlineSkipTarget = min(24, deadlineSkipTarget * 2)
+                            }
                         }
                     }
                     switch result {
@@ -687,7 +700,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 stats.recordNeuralSkip()
                 if skippedNeuralDeadline {
                     stateLock.withLock {
-                        if self.generation == generation { consecutiveDeadlineSkips += 1 }
+                        if self.generation == generation, neuralBudgetSeconds != nil {
+                            consecutiveDeadlineSkips += 1
+                        }
                     }
                     stats.recordNeuralDeadlineSkip()
                 }
