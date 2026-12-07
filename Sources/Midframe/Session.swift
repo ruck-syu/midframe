@@ -18,6 +18,7 @@ final class Session: NSObject {
     private var useHDR: Bool
     private var currentScreenID: CGDirectDisplayID?
     private var pendingHDRToggle: (target: Bool, count: Int)?
+    private var failedHDRAutoTarget: (displayID: CGDirectDisplayID, targetHDR: Bool)?
     private var dumpDir: URL?
     private var dumpPlaybackStartedAt: CFTimeInterval?
     private struct DumpRequest: Sendable {
@@ -281,6 +282,21 @@ final class Session: NSObject {
                 }
             }
         }
+        capture.onFormatUpdateFailed = { [weak self, weak capture] appliedHDR, appliedNV12 in
+            Task { @MainActor in
+                guard let self, let capture, !self.ended, self.capture === capture,
+                      self.useHDR != appliedHDR,
+                      capture.hasDesiredPixelFormats(useNV12: appliedNV12, useHDR: appliedHDR),
+                      let renderer = appliedHDR ? self.hdrRenderer : self.sdrRenderer else { return }
+                let failedTarget = self.useHDR
+                if let screenID = self.currentScreenID {
+                    self.failedHDRAutoTarget = (displayID: screenID, targetHDR: failedTarget)
+                }
+                self.cancelPendingHDRSwitch()
+                self.applyHDRRenderer(appliedHDR, renderer: renderer)
+                self.resetPresentation()
+            }
+        }
         let powerMonitor = PowerMonitor()
         self.powerMonitor = powerMonitor
         self.capture = capture
@@ -466,6 +482,8 @@ final class Session: NSObject {
             guard !ended, let w = content.windows.first(where: { $0.windowID == old.windowID }) else { return }
             if resumeFallback && (pipelinePaused || !awaitingFreshFrame) { return }
             let (filter, crop) = Self.windowFilter(w, content: content)
+            let newScale = CGFloat(filter.pointPixelScale) * CGFloat(options.renderScale)
+            if abs(newScale - pointPixelScale) > 1e-3 { pointPixelScale = newScale }
             resetTimeline()
             let frame = Targeting.liveBounds(of: w.windowID).map { Targeting.cocoaRect(fromCG: $0.rect) } ?? window.frame
             capture.resize(to: CGSize(width: frame.width * pointPixelScale, height: frame.height * pointPixelScale))
@@ -972,25 +990,23 @@ final class Session: NSObject {
         // Follow the observed origin while the overlay stays at its last settled position.
         // WindowServer can report the target as on screen while it slides onto a neighboring display.
         let previousOrigin = lastObservedSlideOrigin ?? window.frame.origin
-        if newFrame.origin != previousOrigin,
-           lastObservedSlideOrigin != nil || (live.onScreen && newFrame.size == window.frame.size && NSEvent.pressedMouseButtons == 0) {
+        let stillMoving = newFrame.origin != previousOrigin
+        if stillMoving, lastObservedSlideOrigin != nil || (live.onScreen && NSEvent.pressedMouseButtons == 0) {
             lastAnimatedMove = now
             lastObservedSlideOrigin = newFrame.origin
             setPipelinePaused(true)
             updateTrackingRate()
-            return
         }
-        guard live.onScreen, NSScreen.screens.contains(where: { $0.frame.intersects(newFrame) }) else {
-            setPipelinePaused(true)
-            return
-        }
+        let intersectsAnyScreen = NSScreen.screens.contains { $0.frame.intersects(newFrame) }
         if let t = lastAnimatedMove {
-            guard now - t >= 0.25,
-                  newFrame.origin == window.frame.origin || NSScreen.screens.contains(where: {
-                      $0.frame.insetBy(dx: -4, dy: -4).contains(newFrame)
-                  }) else { return }
+            guard Self.canSettleAnimatedMove(elapsed: now - t, onScreen: live.onScreen,
+                                            intersectsAnyScreen: intersectsAnyScreen, stillMoving: stillMoving)
+            else { return }
             lastAnimatedMove = nil
             lastObservedSlideOrigin = nil
+        } else if !live.onScreen || !intersectsAnyScreen {
+            setPipelinePaused(true)
+            return
         }
 
         // Stay above the target. Wine games raise their window (level 26) only while focused, so the
@@ -1001,16 +1017,19 @@ final class Session: NSObject {
             hudWindow.level = NSWindow.Level(rawValue: level.rawValue + 1)
         }
 
-        if newFrame != window.frame {
-            if newFrame.size != window.frame.size {
-                resetTimeline()
-                capture?.resize(to: CGSize(width: newFrame.width * pointPixelScale,
-                                           height: newFrame.height * pointPixelScale))
-                scheduleRefresh()
-            }
-            setOverlayFrame(newFrame)
+        let sizeChanged = newFrame.size != window.frame.size
+        if newFrame != window.frame { setOverlayFrame(newFrame) }
+        let screen = currentScreen()
+        let expectedScale = screen.map { $0.backingScaleFactor * CGFloat(options.renderScale) } ?? pointPixelScale
+        let scaleChanged = abs(expectedScale - pointPixelScale) > 1e-3
+        if scaleChanged { pointPixelScale = expectedScale }
+        if sizeChanged || scaleChanged {
+            capture?.resize(to: CGSize(width: newFrame.width * pointPixelScale,
+                                       height: newFrame.height * pointPixelScale))
+            resetTimeline()
+            if sizeChanged { scheduleRefresh() }
         }
-        if let screenID = Self.screenID(for: currentScreen()), screenID != currentScreenID {
+        if let screenID = Self.screenID(for: screen), screenID != currentScreenID {
             updateDisplayConfiguration()
         }
         setPipelinePaused(false)
@@ -1019,6 +1038,11 @@ final class Session: NSObject {
         } else if !awaitingFreshFrame {
             showOverlay()
         }
+    }
+
+    nonisolated static func canSettleAnimatedMove(elapsed: CFTimeInterval, onScreen: Bool,
+                                                 intersectsAnyScreen: Bool, stillMoving: Bool) -> Bool {
+        !stillMoving && elapsed >= 0.25 && onScreen && intersectsAnyScreen
     }
 
     private func setOverlayFrame(_ frame: NSRect) {
@@ -1061,10 +1085,15 @@ final class Session: NSObject {
         }
         let screenChanged = currentScreenID != nil && currentScreenID != screenID
         currentScreenID = screenID
+        if screenChanged { failedHDRAutoTarget = nil }
         guard options.hdrMode == .auto else { return }
         let desired = OverlayWindow.screenSupportsHDR(screen, currentlyHDR: useHDR)
         guard desired != useHDR else {
+            failedHDRAutoTarget = nil
             cancelPendingHDRSwitch()
+            return
+        }
+        if let failed = failedHDRAutoTarget, failed.displayID == screenID, failed.targetHDR == desired {
             return
         }
         // Only timed polls advance same-display hysteresis. Screen changes can switch immediately.
@@ -1112,6 +1141,13 @@ final class Session: NSObject {
     }
 
     private func applyHDRSwitch(_ hdr: Bool, renderer newRenderer: Renderer) {
+        applyHDRRenderer(hdr, renderer: newRenderer)
+        capture?.setPixelFormats(useNV12: !hdr && options.content != .games && options.multiplier != 1,
+                                 useHDR: hdr)
+        resetTimeline()
+    }
+
+    private func applyHDRRenderer(_ hdr: Bool, renderer newRenderer: Renderer) {
         newRenderer.content = renderer.content
         newRenderer.engine = renderer.engine
         newRenderer.neuralForAnime = renderer.neuralForAnime
@@ -1119,9 +1155,6 @@ final class Session: NSObject {
         useHDR = hdr
         renderer = newRenderer
         window.configureHDR(hdr)
-        capture?.setPixelFormats(useNV12: !hdr && options.content != .games && options.multiplier != 1,
-                                 useHDR: hdr)
-        resetTimeline()
     }
 
     /// Follow refresh-rate changes (System Settings → Displays, or the overlay moving to another

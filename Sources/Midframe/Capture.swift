@@ -26,7 +26,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var streamStarted = false
     private var streamRevision: UInt64 = 0
     private var configurationPending = false
-    private var updatingConfiguration = false
+    private var configurationUpdateRetries = 0
+    private var formatTransition = FormatTransition()
     private var activeMaxFPS: Int
     private var pixelSize: CGSize
     private var useNV12: Bool
@@ -57,6 +58,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var inferenceBusy = false
     /// Called (on an arbitrary queue) if the stream stops by itself.
     var onError: ((Error) -> Void)?
+    /// Called on the capture queue when a failed update restores the previous pixel formats.
+    var onFormatUpdateFailed: ((_ appliedHDR: Bool, _ appliedNV12: Bool) -> Void)?
     /// Called on the queue that publishes a distinct frame.
     private var newFrameHandler: (() -> Void)?
     var onNewFrame: (() -> Void)? {
@@ -111,30 +114,89 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         return CGSize(width: max(2, w), height: max(2, h))
     }
 
-    private struct Configuration: Equatable {
+    struct Configuration: Equatable {
         let pixelSize: CGSize
         let maxFPS: Int
         let crop: CGRect?
         let useNV12: Bool
         let useHDR: Bool
+
+        var pixelFormat: OSType {
+            if useHDR { return kCVPixelFormatType_64RGBAHalf }
+            return useNV12 ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_32BGRA
+        }
+
+        func hasSameFrameLayout(as other: Configuration?) -> Bool {
+            pixelSize == other?.pixelSize && pixelFormat == other?.pixelFormat
+        }
+
+        func matchesSample(pixelFormat: OSType, size: CGSize) -> Bool {
+            self.pixelFormat == pixelFormat
+                && abs(size.width - pixelSize.width) <= 2
+                && abs(size.height - pixelSize.height) <= 2
+        }
+    }
+
+    struct FormatTransition {
+        private(set) var appliedConfiguration: Configuration?
+        private(set) var inFlightConfiguration: Configuration?
+        private var configurationBeforeUpdate: Configuration?
+        private var promotedInFlight = false
+
+        mutating func beginUpdate(_ settings: Configuration) {
+            configurationBeforeUpdate = appliedConfiguration
+            inFlightConfiguration = settings
+            promotedInFlight = false
+        }
+
+        mutating func finishUpdate(succeeded: Bool, desired: Configuration) -> Configuration? {
+            guard let settings = inFlightConfiguration else { return nil }
+            let previous = configurationBeforeUpdate
+            let promoted = promotedInFlight
+            appliedConfiguration = (succeeded || promoted) ? settings : previous
+            inFlightConfiguration = nil
+            configurationBeforeUpdate = nil
+            promotedInFlight = false
+
+            // Preserve a newer format request that arrived while this update was pending.
+            guard !succeeded, !promoted, let previous,
+                  desired.useHDR == settings.useHDR, desired.useNV12 == settings.useNV12,
+                  settings.useHDR != previous.useHDR || settings.useNV12 != previous.useNV12 else { return nil }
+            return previous
+        }
+
+        mutating func acceptsSample(pixelFormat: OSType, size: CGSize) -> Bool {
+            if let inFlight = inFlightConfiguration {
+                if inFlight.matchesSample(pixelFormat: pixelFormat, size: size) {
+                    // WindowServer can deliver the new layout before the update completion runs.
+                    appliedConfiguration = inFlight
+                    promotedInFlight = true
+                    return true
+                }
+                // While a pixel-format switch is in flight, the overlay/renderer has already
+                // switched to the new format; reject old-format samples until completion or rollback.
+                if inFlight.pixelFormat != appliedConfiguration?.pixelFormat {
+                    return false
+                }
+            }
+            if let applied = appliedConfiguration, applied.matchesSample(pixelFormat: pixelFormat, size: size) {
+                return true
+            }
+            return false
+        }
     }
 
     /// Called with stateLock held.
-    private var configuration: Configuration {
+    private var desiredConfiguration: Configuration {
         Configuration(pixelSize: pixelSize, maxFPS: paused ? 1 : activeMaxFPS, crop: sourceCrop,
                       useNV12: useNV12, useHDR: useHDR)
-    }
-
-    private static func pixelFormat(useNV12: Bool, useHDR: Bool) -> OSType {
-        if useHDR { return kCVPixelFormatType_64RGBAHalf }
-        return useNV12 ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_32BGRA
     }
 
     private func makeConfiguration(_ settings: Configuration) -> SCStreamConfiguration {
         let c = SCStreamConfiguration()
         c.width = Int(settings.pixelSize.width)
         c.height = Int(settings.pixelSize.height)
-        c.pixelFormat = Self.pixelFormat(useNV12: settings.useNV12, useHDR: settings.useHDR)
+        c.pixelFormat = settings.pixelFormat
         if settings.useHDR {
             if #available(macOS 15, *) { c.captureDynamicRange = .hdrLocalDisplay }
             c.colorSpaceName = CGColorSpace.extendedLinearDisplayP3
@@ -166,14 +228,15 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private func start(expectedRevision: UInt64?) async throws {
         guard let (filter, settings, revision) = stateLock.withLock({ () -> (SCContentFilter, Configuration, UInt64)? in
             guard stream == nil, expectedRevision == nil || expectedRevision == streamRevision else { return nil }
-            return (self.filter, configuration, streamRevision)
+            return (self.filter, desiredConfiguration, streamRevision)
         }) else { return }
         let s = SCStream(filter: filter, configuration: makeConfiguration(settings), delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         let installed = stateLock.withLock {
             guard stream == nil, streamRevision == revision else { return false }
             stream = s
-            configurationPending = configuration != settings
+            formatTransition.beginUpdate(settings)
+            configurationPending = desiredConfiguration != settings
             return true
         }
         guard installed else { return }
@@ -187,6 +250,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let started = stateLock.withLock {
             guard stream === s else { return false }
+            let desired = desiredConfiguration
+            _ = formatTransition.finishUpdate(succeeded: true, desired: desired)
             streamStarted = true
             updateWarmTimer()
             return true
@@ -206,7 +271,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         streamRevision &+= 1
         streamStarted = false
         updateWarmTimer()
-        updatingConfiguration = false
+        formatTransition = FormatTransition()
+        configurationUpdateRetries = 0
         resetHistory()
         return s
     }
@@ -251,6 +317,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             self.paused = paused
             updateWarmTimer()
             resetHistory()
+            configurationUpdateRetries = 0
             configurationPending = true
         }
         updateConfiguration()
@@ -262,10 +329,15 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             self.useNV12 = useNV12
             self.useHDR = useHDR
             resetHistory()
+            configurationUpdateRetries = 0
             configurationPending = true
             return true
         }
         if changed { updateConfiguration() }
+    }
+
+    func hasDesiredPixelFormats(useNV12: Bool, useHDR: Bool) -> Bool {
+        stateLock.withLock { self.useNV12 == useNV12 && self.useHDR == useHDR }
     }
 
     func setNeuralDeadlineBudget(_ seconds: Double?) {
@@ -336,6 +408,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             guard fps != activeMaxFPS else { return }
             activeMaxFPS = fps
             guard !paused else { return }
+            configurationUpdateRetries = 0
             configurationPending = true
         }
         updateConfiguration()
@@ -346,6 +419,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             let pixelSize = Self.clampedSize(pixelSize)
             guard pixelSize != self.pixelSize else { return }
             self.pixelSize = pixelSize
+            configurationUpdateRetries = 0
             configurationPending = true
         }
         updateConfiguration()
@@ -354,21 +428,48 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Apply the latest settings after any in-flight update for this stream finishes.
     private func updateConfiguration() {
         guard let (stream, settings) = stateLock.withLock({ () -> (SCStream, Configuration)? in
-            guard streamStarted, configurationPending, !updatingConfiguration, let stream else { return nil }
+            guard streamStarted, configurationPending, formatTransition.inFlightConfiguration == nil,
+                  let stream else { return nil }
             configurationPending = false
-            updatingConfiguration = true
-            return (stream, configuration)
+            let settings = desiredConfiguration
+            guard settings != formatTransition.appliedConfiguration else {
+                configurationUpdateRetries = 0
+                return nil
+            }
+            formatTransition.beginUpdate(settings)
+            return (stream, settings)
         }) else { return }
         stream.updateConfiguration(makeConfiguration(settings)) { [weak self] error in
-            if let error { fputs("warning: stream configuration update failed: \(error.localizedDescription)\n", stderr) }
             self?.queue.async { [weak self] in
                 guard let self else { return }
-                let isCurrent = self.stateLock.withLock {
-                    guard self.stream === stream else { return false }
-                    self.updatingConfiguration = false
-                    return true
+                let (isCurrent, restored) = self.stateLock.withLock { () -> (Bool, Configuration?) in
+                    guard self.stream === stream else { return (false, nil) }
+                    let desired = self.desiredConfiguration
+                    let previous = self.formatTransition.appliedConfiguration
+                    let restored = self.formatTransition.finishUpdate(succeeded: error == nil, desired: desired)
+                    if self.formatTransition.appliedConfiguration != previous,
+                       self.formatTransition.appliedConfiguration?.hasSameFrameLayout(as: previous) != true {
+                        self.resetHistory()
+                    }
+                    if let restored {
+                        self.useHDR = restored.useHDR
+                        self.useNV12 = restored.useNV12
+                    }
+                    if error == nil {
+                        self.configurationUpdateRetries = 0
+                    } else if self.desiredConfiguration != self.formatTransition.appliedConfiguration,
+                              self.configurationUpdateRetries < 2 {
+                        self.configurationUpdateRetries += 1
+                        self.configurationPending = true
+                    }
+                    return (true, restored)
                 }
-                if isCurrent { self.updateConfiguration() }
+                guard isCurrent else { return }
+                if let error {
+                    fputs("warning: stream configuration update failed: \(error.localizedDescription)\n", stderr)
+                }
+                if let restored { self.onFormatUpdateFailed?(restored.useHDR, restored.useNV12) }
+                self.updateConfiguration()
             }
         }
     }
@@ -387,10 +488,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         else { return }
 
         let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let size = CGSize(width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer))
         guard let (generation, prev) = stateLock.withLock({ () -> (UInt64, CapturedFrame?)? in
-            // ScreenCaptureKit can deliver samples from the old configuration during an update.
-            guard !paused, self.stream === stream,
-                  pixelFormat == Self.pixelFormat(useNV12: useNV12, useHDR: useHDR) else { return nil }
+            guard !paused, self.stream === stream else { return nil }
+            let previous = formatTransition.appliedConfiguration
+            guard formatTransition.acceptsSample(pixelFormat: pixelFormat, size: size) else { return nil }
+            if formatTransition.appliedConfiguration != previous { resetHistory() }
             return (self.generation, last)
         }) else { return }
 

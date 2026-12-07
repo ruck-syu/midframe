@@ -47,9 +47,10 @@ struct FrameDumpEntry: Identifiable, Equatable, Sendable {
                 branchURL: imageURL("branch.png"), flowURL: imageURL("flow.png"), kindURL: imageURL("kind.png")
             )
         }.sorted { lhs, rhs in
-            if lhs.folderName.hasPrefix("pair_"), rhs.folderName.hasPrefix("pair_") {
-                return lhs.folderName > rhs.folderName
-            }
+            let lhsIsPair = lhs.folderName.hasPrefix("pair_")
+            let rhsIsPair = rhs.folderName.hasPrefix("pair_")
+            if lhsIsPair != rhsIsPair { return lhsIsPair }
+            if lhsIsPair { return lhs.folderName > rhs.folderName }
             return (lhs.createdAt, lhs.folderName) > (rhs.createdAt, rhs.folderName)
         }
     }
