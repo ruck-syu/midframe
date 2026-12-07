@@ -131,20 +131,34 @@ struct MenuBarPopoverView: View {
                     }
                     .pickerStyle(.menu)
                 }
-                if model.hasSavedProfileForCurrentTarget {
-                    Label("Saved profile", systemImage: "bookmark.fill")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .menuBarGlassPill()
+                let showsAutoStart = model.targetKind == .app && model.autoStartForSelectedApp
+                if model.hasSavedProfileForCurrentTarget || showsAutoStart {
+                    HStack(spacing: 6) {
+                        if model.hasSavedProfileForCurrentTarget {
+                            targetBadge("Saved profile", symbol: "bookmark.fill")
+                        }
+                        if showsAutoStart {
+                            targetBadge("Auto", symbol: "bolt.fill")
+                                .accessibilityLabel("Auto-start on launch")
+                                .help("Auto-start when app launches")
+                        }
+                    }
                 }
             }
             .controlSize(.small)
             .disabled(model.running || model.busy)
         }
+    }
+
+    private func targetBadge(_ title: LocalizedStringKey, symbol: String) -> some View {
+        Label(title, systemImage: symbol)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .menuBarGlassPill()
     }
 
     private var appPicker: some View {

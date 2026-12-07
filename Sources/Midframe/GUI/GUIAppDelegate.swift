@@ -40,6 +40,11 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var cancellables: Set<AnyCancellable> = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let launchedAsLoginItem: Bool = {
+            guard let event = NSAppleEventManager.shared().currentAppleEvent else { return false }
+            return event.eventID == kAEOpenApplication
+                && event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        }()
         installStatusItem()
         model.$running
             .combineLatest(model.$status)
@@ -65,7 +70,12 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
             .store(in: &cancellables)
-        showSettings()
+        model.startAutoAttachMonitoring()
+        if !launchedAsLoginItem { showSettings() }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        model.refreshLaunchAtLoginStatus()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -74,6 +84,7 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        model.stopAutoAttachMonitoring()
         closeMenuPanel()
         // Best effort; the capture stream stops with the process anyway.
         let model = self.model

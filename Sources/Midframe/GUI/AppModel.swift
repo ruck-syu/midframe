@@ -1,5 +1,6 @@
 import AppKit
 import ScreenCaptureKit
+import ServiceManagement
 import SwiftUI
 
 extension ContentType: Codable {}
@@ -10,6 +11,18 @@ struct AppProfile: Codable, Equatable {
     var mode: AppModel.Mode
     var engine: Engine
     var halfResolution: Bool
+    var autoStart: Bool = false
+}
+
+extension AppProfile {
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        content = try container.decode(ContentType.self, forKey: .content)
+        mode = try container.decode(AppModel.Mode.self, forKey: .mode)
+        engine = try container.decode(Engine.self, forKey: .engine)
+        halfResolution = try container.decode(Bool.self, forKey: .halfResolution)
+        autoStart = try container.decodeIfPresent(Bool.self, forKey: .autoStart) ?? false
+    }
 }
 
 private struct LossyAppProfile: Decodable {
@@ -78,9 +91,12 @@ final class AppModel: ObservableObject {
         var id: CGDirectDisplayID { displayID }
     }
 
+    private static let autoStartAppsDefaultsKey = "midframe.autoStartApps"
+
     private let defaults = UserDefaults.standard
     private var defaultProfile: AppProfile
     private var appProfiles: [String: AppProfile]
+    private var autoStartKeys: Set<String>
     private var applyingProfile = false
     private var restartScheduled = false
     private var pendingRestart = false
@@ -93,6 +109,8 @@ final class AppModel: ObservableObject {
     private var lastTelemetryPublish: ContinuousClock.Instant?
     private var copyFeedbackTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
+    private var autoAttachObservers: [NSObjectProtocol] = []
+    private var autoStartTask: (pid: pid_t, task: Task<Void, Never>)?
     private var isRefreshingTargets = false
     private var targetRefreshWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -140,6 +158,31 @@ final class AppModel: ObservableObject {
         }
     }
     @Published private(set) var hasSavedProfileForCurrentTarget = false
+    @Published var autoStartForSelectedApp = false {
+        didSet {
+            guard targetKind == .app, !selectedApp.isEmpty else { return }
+            guard autoStartKeys.contains(selectedApp) != autoStartForSelectedApp else { return }
+            if autoStartForSelectedApp {
+                autoStartKeys.insert(selectedApp)
+            } else {
+                autoStartKeys.remove(selectedApp)
+            }
+            saveAutoStartKeys()
+
+            let savedProfile = appProfiles[selectedApp]
+            guard savedProfile != nil || perAppProfilesEnabled else { return }
+            var profile = savedProfile ?? defaultProfile
+            profile.autoStart = autoStartForSelectedApp
+            appProfiles[selectedApp] = profile
+            saveProfiles()
+            hasSavedProfileForCurrentTarget = perAppProfilesEnabled
+        }
+    }
+    @Published private(set) var launchAtLogin = false
+    @Published private(set) var launchAtLoginStatusNote: String?
+    @Published var hdrMode: HDRMode = .auto {
+        didSet { defaults.set(hdrMode.rawValue, forKey: "midframe.hdrMode") }
+    }
     @Published var showHUD: Bool {
         didSet { defaults.set(showHUD, forKey: "showHUD"); session?.setHUDVisible(showHUD) }
     }
@@ -169,7 +212,11 @@ final class AppModel: ObservableObject {
     @Published var shortcutConflictMessage: String?
     @Published var isRecordingShortcut = false {
         didSet {
-            if !isRecordingShortcut { shortcutConflictMessage = nil }
+            if isRecordingShortcut {
+                cancelAutoStart()
+            } else {
+                shortcutConflictMessage = nil
+            }
         }
     }
     let telemetry = TelemetryModel()
@@ -177,7 +224,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var apps: [TargetApp] = []
     @Published private(set) var displays: [TargetDisplay] = []
     @Published private(set) var running = false {
-        didSet { updateTargetPolling() }
+        didSet {
+            if running { cancelAutoStart() }
+            updateTargetPolling()
+        }
     }
     var settingsVisible = false {
         didSet {
@@ -191,7 +241,9 @@ final class AppModel: ObservableObject {
             updateTargetPolling()
         }
     }
-    @Published private(set) var busy = false
+    @Published private(set) var busy = false {
+        didSet { if busy { cancelAutoStart() } }
+    }
     @Published private(set) var status = "Idle"
     @Published private(set) var statusKind: StatusKind = .idle
     @Published private(set) var needsPermission = false
@@ -215,9 +267,14 @@ final class AppModel: ObservableObject {
         halfResolution = defaultProfile.halfResolution
 
         let decoder = JSONDecoder()
-        appProfiles = defaults.data(forKey: "appProfiles")
+        let savedProfiles = defaults.data(forKey: "appProfiles")
             .flatMap { try? decoder.decode([String: LossyAppProfile].self, from: $0) }?
             .compactMapValues(\.profile) ?? [:]
+        appProfiles = savedProfiles
+        let savedAutoStartApps = defaults.stringArray(forKey: Self.autoStartAppsDefaultsKey)
+        autoStartKeys = Set(savedAutoStartApps ?? savedProfiles.compactMap { key, profile in
+            profile.autoStart ? key : nil
+        })
         perAppProfilesEnabled = defaults.object(forKey: "perAppProfilesEnabled") as? Bool ?? true
         startStopShortcut = defaults.data(forKey: "startStopShortcut")
             .flatMap { try? decoder.decode(KeyShortcut.self, from: $0) } ?? .defaultStartStop
@@ -232,14 +289,17 @@ final class AppModel: ObservableObject {
         }
 
         showHUD = defaults.object(forKey: "showHUD") as? Bool ?? true
+        hdrMode = defaults.string(forKey: "midframe.hdrMode").flatMap(HDRMode.init(rawValue:)) ?? .auto
         hudStyle = HUDStyle(rawValue: defaults.string(forKey: "hudStyle") ?? "") ?? .compact
         hudCorner = HUDCorner(rawValue: defaults.string(forKey: "hudCorner") ?? "") ?? .topLeft
         showFlow = defaults.bool(forKey: "showFlow")
+        if savedAutoStartApps == nil { saveAutoStartKeys() }
         if startStopShortcut == toggleHUDShortcut {
             toggleHUDShortcut = nil
             defaults.set(try? JSONEncoder().encode(toggleHUDShortcut), forKey: "toggleHUDShortcut")
         }
         loadCurrentProfile()
+        refreshLaunchAtLoginStatus()
 
         // Refresh rates and arrangement shown in the display list change with System Settings.
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
@@ -252,6 +312,51 @@ final class AppModel: ObservableObject {
 
     var canStart: Bool {
         !busy && !needsPermission && (targetKind == .display ? !displays.isEmpty : !selectedApp.isEmpty)
+    }
+
+    // MARK: Launch at login
+
+    var canSetLaunchAtLogin: Bool {
+        Bundle.main.bundleURL.pathExtension.lowercased() == "app" && Bundle.main.bundleIdentifier != nil
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        guard canSetLaunchAtLogin, enabled != launchAtLogin else { return }
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            refreshLaunchAtLoginStatus()
+            if launchAtLogin != enabled {
+                let action = enabled ? "enable" : "disable"
+                launchAtLoginStatusNote = "Couldn’t \(action) Launch at Login. \(error.localizedDescription)"
+            }
+            return
+        }
+        refreshLaunchAtLoginStatus()
+    }
+
+    func refreshLaunchAtLoginStatus() {
+        guard canSetLaunchAtLogin else {
+            launchAtLogin = false
+            launchAtLoginStatusNote = "Launch at Login is available when you run Midframe.app."
+            return
+        }
+        let serviceStatus = SMAppService.mainApp.status
+        launchAtLogin = serviceStatus == .enabled || serviceStatus == .requiresApproval
+        switch serviceStatus {
+        case .enabled, .notRegistered:
+            launchAtLoginStatusNote = nil
+        case .requiresApproval:
+            launchAtLoginStatusNote = "Approve Midframe in System Settings → General → Login Items."
+        case .notFound:
+            launchAtLoginStatusNote = "macOS couldn’t find Midframe’s login item."
+        @unknown default:
+            launchAtLoginStatusNote = "macOS couldn’t determine Midframe’s login item status."
+        }
     }
 
     // MARK: Profiles
@@ -296,8 +401,12 @@ final class AppModel: ObservableObject {
         }
         let savedProfile = key.flatMap { appProfiles[$0] }
         hasSavedProfileForCurrentTarget = perAppProfilesEnabled && savedProfile != nil
+        let autoStart = targetKind == .app && autoStartKeys.contains(selectedApp)
+        if autoStartForSelectedApp != autoStart { autoStartForSelectedApp = autoStart }
         guard runningTarget == nil || key == runningProfileKey else { return }
-        let profile = (perAppProfilesEnabled ? savedProfile : nil) ?? defaultProfile
+        var profile = (perAppProfilesEnabled ? savedProfile : nil) ?? defaultProfile
+        // Only capture settings affect the running session.
+        profile.autoStart = false
         guard profile != currentProfile else { return }
 
         applyingProfile = true
@@ -318,7 +427,9 @@ final class AppModel: ObservableObject {
         let profile = currentProfile
         let key = runningTarget == nil ? currentProfileKey : runningProfileKey
         if perAppProfilesEnabled, let key {
-            appProfiles[key] = profile
+            var savedProfile = profile
+            savedProfile.autoStart = autoStartKeys.contains(key)
+            appProfiles[key] = savedProfile
             saveProfiles()
         }
         hasSavedProfileForCurrentTarget = perAppProfilesEnabled && currentProfileKey.flatMap { appProfiles[$0] } != nil
@@ -328,6 +439,84 @@ final class AppModel: ObservableObject {
         defaults.set(profile.engine.rawValue, forKey: "engine")
         defaults.set(profile.halfResolution, forKey: "halfResolution")
         scheduleRestart()
+    }
+
+    // MARK: App auto-start
+
+    private func saveAutoStartKeys() {
+        defaults.set(autoStartKeys.sorted(), forKey: Self.autoStartAppsDefaultsKey)
+    }
+
+    func startAutoAttachMonitoring() {
+        guard autoAttachObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        let launchObserver = center.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            MainActor.assumeIsolated {
+                self?.scheduleAutoStart(for: app)
+            }
+        }
+        let terminationObserver = center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            MainActor.assumeIsolated {
+                guard let self, self.autoStartTask?.pid == app.processIdentifier else { return }
+                self.cancelAutoStart()
+            }
+        }
+        autoAttachObservers = [launchObserver, terminationObserver]
+    }
+
+    func stopAutoAttachMonitoring() {
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in autoAttachObservers { center.removeObserver(observer) }
+        autoAttachObservers.removeAll()
+        cancelAutoStart()
+    }
+
+    private func cancelAutoStart() {
+        autoStartTask?.task.cancel()
+        autoStartTask = nil
+    }
+
+    private var canAutoStart: Bool { !running && !busy && !isRecordingShortcut }
+
+    private func scheduleAutoStart(for app: NSRunningApplication) {
+        let keys = [app.bundleIdentifier, app.localizedName.map { "name:" + $0 }].compactMap { $0 }
+        guard canAutoStart, !app.isTerminated, keys.contains(where: autoStartKeys.contains) else { return }
+
+        cancelAutoStart()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let matchedKey = await self.waitForAutoStartTarget(app, keys: keys)
+            guard !Task.isCancelled else { return }
+            self.autoStartTask = nil
+            guard let matchedKey, self.canAutoStart, !app.isTerminated else { return }
+            self.targetKind = .app
+            self.selectedApp = matchedKey
+            await self.start()
+        }
+        autoStartTask = (app.processIdentifier, task)
+    }
+
+    private func waitForAutoStartTarget(_ app: NSRunningApplication, keys: [String]) async -> String? {
+        let pid = app.processIdentifier
+        for delay in [1.5, 1.5, 3.0, 6.0, 8.0] {
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, canAutoStart, !app.isTerminated,
+                  keys.contains(where: autoStartKeys.contains) else { return nil }
+            await refreshTargets()
+            guard !Task.isCancelled, canAutoStart, !app.isTerminated else { return nil }
+            if !needsPermission, let target = apps.first(where: {
+                $0.pid == pid && keys.contains($0.key) && autoStartKeys.contains($0.key)
+            }) {
+                return target.key
+            }
+        }
+        return nil
     }
 
     // MARK: HUD and shortcuts
@@ -541,6 +730,7 @@ final class AppModel: ObservableObject {
         options.multiplier = profile.mode.rawValue
         options.content = profile.content
         options.engine = profile.engine
+        options.hdrMode = hdrMode
         // Games always run at native resolution.
         options.renderScale = (profile.halfResolution && profile.content != .games) ? 0.5 : 1.0
 

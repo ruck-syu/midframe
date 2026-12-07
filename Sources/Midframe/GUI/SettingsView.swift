@@ -30,7 +30,7 @@ struct SettingsView: View {
         var subtitle: String {
             switch self {
             case .general: "Choose what Midframe captures and how it generates frames."
-            case .display: "Choose where the HUD appears and what it shows."
+            case .display: "Set up the on-screen HUD and HDR output."
             case .shortcuts: "Set global shortcuts for frame generation and the HUD."
             }
         }
@@ -136,9 +136,16 @@ struct SettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Capture target")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        Text("Capture target")
+                        if model.targetKind == .app && model.autoStartForSelectedApp {
+                            Image(systemName: "bolt.fill")
+                                .accessibilityLabel("Auto-start on launch")
+                                .help("Auto-start when app launches")
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                     Text(targetTitle)
                         .font(.callout.weight(.medium))
                         .lineLimit(1)
@@ -342,6 +349,17 @@ struct SettingsView: View {
                     }
                 }
 
+                if model.targetKind == .app {
+                    rowDivider
+                    settingsRow {
+                        Toggle("Auto-start when app launches", isOn: $model.autoStartForSelectedApp)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .disabled(model.selectedApp.isEmpty)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+
                 rowDivider
 
                 settingsRow {
@@ -402,6 +420,28 @@ struct SettingsView: View {
                     .controlSize(.small)
                     .disabled(model.content == .games)
                     .padding(.vertical, 3)
+                }
+            }
+
+            settingsSection("Application") {
+                settingsRow {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Launch at Login", isOn: Binding(
+                            get: { model.launchAtLogin },
+                            set: model.setLaunchAtLogin
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .disabled(!model.canSetLaunchAtLogin)
+
+                        if let note = model.launchAtLoginStatusNote {
+                            Text(note)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
@@ -600,6 +640,22 @@ struct SettingsView: View {
                             .toggleStyle(.switch)
                             .controlSize(.small)
                             .help("Colors the overlay to show detected motion.")
+                    }
+                }
+            }
+
+            settingsSection("Display") {
+                settingsRow {
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent("HDR / EDR") {
+                            segmentedPicker("HDR / EDR", selection: $model.hdrMode) {
+                                ForEach(HDRMode.allCases) { mode in Text(mode.label).tag(mode) }
+                            }
+                        }
+                        Text("Preserves 10-bit HDR highlights on XDR displays. Auto enables HDR only on HDR-capable screens.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
