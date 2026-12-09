@@ -13,8 +13,10 @@ final class ChangeDetector {
 
     private let queue: MTLCommandQueue
     private let pipeline: MTLComputePipelineState
+    private let hdrPipeline: MTLComputePipelineState
     private let nv12Pipeline: MTLComputePipelineState
     private let bgraThreadsPerBlock: Int
+    private let hdrThreadsPerBlock: Int
     private let nv12ThreadsPerBlock: Int
     private let counter: MTLBuffer
     private let pool: TexturePool
@@ -68,6 +70,60 @@ final class ChangeDetector {
             uint2 p = min(base + uint2(0, y), limit);
             float3 d = abs(a.read(p).rgb - b.read(p).rgb);
             c = max3(d.x, d.y, d.z) > (2.0 / 255.0);
+        }
+        c = quad_or_flag(c);
+        if (column == 0) mask.write(half4(half(c)), block);
+        uint s = simd_sum(column == 0 ? c : 0u);
+        if (simd_is_first() && s > 0) {
+            atomic_fetch_add_explicit(changed, s, memory_order_relaxed);
+        }
+    }
+
+    inline float3 hdr_perceptual(float3 c) {
+        float3 p = max(c, 0.0);
+        return sqrt(p / (1.0 + p));
+    }
+
+    inline bool hdr_pixel_changed(float3 a, float3 b) {
+        float3 d = abs(hdr_perceptual(a) - hdr_perceptual(b));
+        return max3(d.x, d.y, d.z) > (2.0 / 255.0);
+    }
+
+    kernel void fg_diff_hdr(texture2d<float, access::read> a [[texture(0)]],
+                            texture2d<float, access::read> b [[texture(1)]],
+                            texture2d<half, access::write> mask [[texture(2)]],
+                            device atomic_uint* changed [[buffer(0)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+        uint c = 0;
+        if (gid.x < mask.get_width() && gid.y < mask.get_height()) {
+            uint2 base = gid * 8;
+            uint2 limit = uint2(a.get_width() - 1, a.get_height() - 1);
+            for (uint y = 0; y < 8 && c == 0; y += 2)
+                for (uint x = 0; x < 8; x += 2) {
+                    uint2 p = min(base + uint2(x, y), limit);
+                    if (hdr_pixel_changed(a.read(p).rgb, b.read(p).rgb)) { c = 1; break; }
+                }
+            mask.write(half4(half(c)), gid);
+        }
+        uint s = simd_sum(c);
+        if (simd_is_first() && s > 0) {
+            atomic_fetch_add_explicit(changed, s, memory_order_relaxed);
+        }
+    }
+
+    kernel void fg_diff_coalesced_hdr(texture2d<float, access::read> a [[texture(0)]],
+                                      texture2d<float, access::read> b [[texture(1)]],
+                                      texture2d<half, access::write> mask [[texture(2)]],
+                                      device atomic_uint* changed [[buffer(0)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+        uint column = gid.x % 4;
+        uint2 block = uint2(gid.x / 4, gid.y);
+        uint2 base = block * 8 + uint2(column * 2, 0);
+        uint2 limit = uint2(a.get_width() - 1, a.get_height() - 1);
+        uint c = 0;
+        for (uint y = 0; y < 8 && c == 0; y += 2) {
+            uint2 p = min(base + uint2(0, y), limit);
+            c = hdr_pixel_changed(a.read(p).rgb, b.read(p).rgb);
         }
         c = quad_or_flag(c);
         if (column == 0) mask.write(half4(half(c)), block);
@@ -151,15 +207,23 @@ final class ChangeDetector {
             return (try makePipeline(scalar), 1)
         }
         (pipeline, bgraThreadsPerBlock) = try selectPipeline(quad: "fg_diff_coalesced", scalar: "fg_diff")
+        (hdrPipeline, hdrThreadsPerBlock) = try selectPipeline(quad: "fg_diff_coalesced_hdr", scalar: "fg_diff_hdr")
         (nv12Pipeline, nv12ThreadsPerBlock) = try selectPipeline(quad: "fg_diff_nv12", scalar: "fg_diff_nv12_scalar")
         guard let buf = device.makeBuffer(length: 4, options: .storageModeShared) else { throw FGError("no buffer") }
         counter = buf
     }
 
-    /// Number of changed 8×8 blocks and the per-block mask (r8Unorm, 1 = changed), or nil
-    /// if the sizes differ (treat as entirely changed). Blocks until the GPU finishes.
+    /// Number of changed 8×8 blocks and the per-block mask (r8Unorm, 1 = changed).
+    /// Size and HDR mode transitions count as entirely changed and return no mask.
+    /// Blocks until the GPU finishes.
     func compare(_ a: MTLTexture, _ b: MTLTexture) -> (changedBlocks: Int, mask: MTLTexture?) {
-        guard a.width == b.width, a.height == b.height else { return (Int.max, nil) }
+        let isHDR = a.pixelFormat == .rgba16Float
+        guard a.width == b.width, a.height == b.height, isHDR == (b.pixelFormat == .rgba16Float) else {
+            return (Int.max, nil)
+        }
+        if isHDR {
+            return compare(a, b, chroma: nil, pipeline: hdrPipeline, threadsPerBlock: hdrThreadsPerBlock)
+        }
         return compare(a, b, chroma: nil, pipeline: pipeline, threadsPerBlock: bgraThreadsPerBlock)
     }
 

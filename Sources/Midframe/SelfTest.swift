@@ -85,7 +85,9 @@ enum SelfTest {
             ok = try testPipelinedFlow(device, cache, flow, neural) && ok
             ok = try testNeural(device, cache, flow, renderer, neural: neural) && ok
         }
+        ok = try testThirdPersonCharacter(device, cache, flow, renderer, neural: neural) && ok
         ok = try testNV12Pipeline(device, cache, flow, renderer, neural: neural) && ok
+        ok = try testWave1Features(device, cache, flow, renderer, neural: neural) && ok
         renderer.content = .games
         renderer.engine = .classic
 
@@ -98,13 +100,33 @@ enum SelfTest {
         let duplicate = try makeFrame(device, cache, pixels: pixelsA, index: 3)
         ok = try testChangeDetector(device, cache, flow, a, b, duplicate, nvA, nvDuplicate) && ok
         var aux = flow.process(frame: a.texture, prev: nil).0
+        var lightweightAux = aux
         var nvAux = flow.process(frame: nvA.input, prev: nil).0
         var flowTimes: [Double] = []
+        var lightweightFlowTimes: [Double] = []
         var nvFlowTimes: [Double] = []
         for i in 0..<40 {
-            let (next, gpu) = flow.process(frame: (i % 2 == 0 ? b : a).texture, prev: aux)
-            aux = next
-            if i >= 5 { flowTimes.append(gpu) }
+            let texture = (i % 2 == 0 ? b : a).texture
+            // Measure the flow passes on the same frames, excluding model input preparation.
+            // Give both timing paths the first dispatch in each direction equally often.
+            let lightweightFirst = (i / 2).isMultiple(of: 2)
+            for isLightweight in [lightweightFirst, !lightweightFirst] {
+                if isLightweight {
+                    var gpu = 0.0
+                    let (next, pending) = flow.processPipelined(
+                        frame: .bgra(texture), prev: lightweightAux, changeMask: nil, neural: nil,
+                        subpixel: false, lightweightFlow: true) { gpu = $0 }
+                    pending?.wait()
+                    guard next.flowFromPrev != nil else { throw FGError("lightweight flow timing produced no field") }
+                    lightweightAux = next
+                    if i >= 5 { lightweightFlowTimes.append(gpu) }
+                } else {
+                    let (next, gpu) = flow.process(frame: texture, prev: aux)
+                    aux = next
+                    if i >= 5 { flowTimes.append(gpu) }
+                }
+            }
+
             let (nvNext, nvGPU) = flow.process(frame: (i % 2 == 0 ? nvB : nvA).input, prev: nvAux)
             nvAux = nvNext
             if i >= 5 { nvFlowTimes.append(nvGPU) }
@@ -177,6 +199,7 @@ enum SelfTest {
         }
         print("\nGPU timing at \(width)x\(height)")
         print("  pyramid + flow (once per source frame): \(ms(flowTimes))")
+        print("  pyramid + flow, lightweight (Games neural): \(ms(lightweightFlowTimes))")
         print("  pyramid + flow, NV12 (includes conversion): \(ms(nvFlowTimes))")
         print("  warp + blend, object moving 96 px     : \(ms(warpTimes))")
         print("  warp + blend, whole screen panning    : \(ms(panTimes))")
@@ -188,6 +211,557 @@ enum SelfTest {
         print("  change detection, NV12 duplicate (wall) : \(ms(diffTimes[6]))")
 
         print(ok ? "\nPASS" : "\nFAIL")
+        return ok
+    }
+
+    // MARK: Quality gate, HUD lock, HDR and replay
+
+    static func testWave1Features(_ device: MTLDevice, _ cache: CVMetalTextureCache,
+                                  _ flow: FlowEstimator, _ renderer: Renderer, neural: NeuralFlow?) throws -> Bool {
+        print("\nquality gate, HUD lock, HDR and replay")
+        let detector = try ChangeDetector(device: device, pool: flow.pool, queue: flow.queue)
+        renderer.content = .games
+        renderer.engine = .classic
+        var ok = try testQualityGate(device, cache, flow, detector: detector, neural: neural)
+        ok = try testHUDMask(device, cache, flow, renderer, detector: detector) && ok
+        ok = try testHDR(device, flow, detector: detector) && ok
+        ok = try testDumpReplay(device, flow, renderer, detector: detector) && ok
+        ok = try testWave3Features(device: device, flow: flow, neural: neural) && ok
+        return ok
+    }
+
+    // MARK: Wave 3
+
+    private static func testWave3Features(device: MTLDevice, flow: FlowEstimator, neural: NeuralFlow?) throws -> Bool {
+        print("\nWave 3 GPU checks")
+        try testFusedQualityGate(device, flow)
+        print("  fused quality gate and HUD: flash, recovery and eight-pair HUD lock match standalone")
+        let hdrOK: Bool
+        if let neural {
+            hdrOK = try testNeuralHDRShrink(device, neural)
+        } else {
+            hdrOK = NeuralFlow.locateModel(content: nil) == nil
+            print(hdrOK ? "  neural HDR shrink: skipped (MidNet unavailable)"
+                        : "  neural HDR shrink: FAILED to initialize the available MidNet model")
+        }
+        let fallbackOK = try testNeuralConfidenceFallback(device, flow)
+        let learnedFallbackOK = try testLearnedConfidenceFallback(device, flow)
+        return hdrOK && fallbackOK && learnedFallbackOK
+    }
+
+    private static func testFusedQualityGate(_ device: MTLDevice, _ flow: FlowEstimator) throws {
+        let w = 48, h = 32
+        let hudX = 4..<12, hudY = 6..<14
+        let hudCenter = 10 * w + 8
+        let backgroundCenter = 16 * w + 24
+        let fusedGate = try QualityGate(device: device, queue: flow.queue)
+        let standaloneGate = try QualityGate(device: device, queue: flow.queue)
+        let fusedHUD = try HUDMaskTracker(device: device, pool: flow.pool, queue: flow.queue)
+        let standaloneHUD = try HUDMaskTracker(device: device, pool: flow.pool, queue: flow.queue)
+        let motion = [SIMD4<Float16>](repeating: SIMD4(1, 0, 0, 0), count: w * h)
+        let field = try makeWave3Texture(device, .rgba16Float, w, h, motion)
+
+        typealias Scene = (luma: MTLTexture, pixels: [UInt8])
+        func scene(pan: Int, flash: Bool = false) throws -> Scene {
+            var pixels = [UInt8](repeating: 255, count: w * h)
+            if !flash {
+                for y in 0..<h {
+                    for x in 0..<w {
+                        // Shift alternating luma columns one grid cell per pair under a fixed HUD.
+                        let background: UInt8 = (x + pan).isMultiple(of: 2) ? 32 : 96
+                        pixels[y * w + x] = hudX.contains(x) && hudY.contains(y) ? 160 : background
+                    }
+                }
+            }
+            return (try makeWave3Texture(device, .r8Unorm, w, h, pixels), pixels)
+        }
+
+        func check(_ a: Scene, _ b: Scene, label: String, gated: Bool, flash: Bool = false,
+                   locked: Bool = false) throws {
+            let changed = zip(a.pixels, b.pixels).map { $0 == $1 ? UInt8(0) : 255 }
+            let changes = try makeWave3Texture(device, .r8Unorm, w, h, changed)
+            let changedCount = changed.reduce(0) { $0 + ($1 == 0 ? 0 : 1) }
+            let fraction = Double(changedCount) / Double(changed.count)
+            let fused = fusedGate.evaluateAndTrackHUD(hudTracker: fusedHUD, prevLuma: a.luma, curLuma: b.luma,
+                                                      flowA: field, flowB: field, neuralFlow: nil, changeMask: changes,
+                                                      changedFraction: fraction, hasDominantMotion: true,
+                                                      content: .games, evaluateGate: true)
+            let expected = standaloneGate.evaluate(prevLuma: a.luma, curLuma: b.luma, flowA: field, flowB: field,
+                                                   neuralFlow: nil, changeMask: changes, changedFraction: fraction,
+                                                   hasDominantMotion: true, content: .games)
+            let standaloneMask = standaloneHUD.update(prevLuma: a.luma, curLuma: b.luma, changeMask: changes,
+                                                      changedFraction: fraction, hasDominantMotion: true)
+            defer {
+                if let mask = fused.hudMask { flow.pool.recycle(mask) }
+                if let mask = standaloneMask { flow.pool.recycle(mask) }
+            }
+            guard let assessment = fused.assessment, let mask = fused.hudMask, let standaloneMask else {
+                throw FGError("Wave 3 \(label): quality gate or HUD GPU pass produced no result")
+            }
+            guard assessment.shouldGate == gated, assessment.isFadeOrFlash == flash,
+                  assessment.shouldGate == expected.shouldGate, assessment.isFadeOrFlash == expected.isFadeOrFlash,
+                  assessment.meanLumaDelta == expected.meanLumaDelta,
+                  assessment.lowConfidenceFraction == expected.lowConfidenceFraction else {
+                throw FGError("Wave 3 \(label): unexpected quality gate assessment \(assessment), standalone \(expected)")
+            }
+            let fusedBytes = try readBytes(mask, bytesPerPixel: 1, queue: flow.queue)
+            let standaloneBytes = try readBytes(standaloneMask, bytesPerPixel: 1, queue: flow.queue)
+            guard fusedBytes == standaloneBytes, fusedBytes[hudCenter] == (locked ? 255 : 0),
+                  fusedBytes[backgroundCenter] == 0 else {
+                throw FGError("Wave 3 \(label): unexpected HUD mask (HUD \(fusedBytes[hudCenter]), "
+                              + "background \(fusedBytes[backgroundCenter]), matches standalone \(fusedBytes == standaloneBytes))")
+            }
+        }
+
+        let a = try scene(pan: 0), b = try scene(pan: 1), flash = try scene(pan: 2, flash: true)
+        try check(a, b, label: "clean pan", gated: false)
+        try check(b, flash, label: "flash", gated: true, flash: true)
+        try check(a, b, label: "first recovery pair", gated: true)
+        try check(b, a, label: "second recovery pair", gated: false)
+
+        fusedHUD.reset()
+        standaloneHUD.reset()
+        for pair in 1...8 {
+            let odd = !pair.isMultiple(of: 2)
+            try check(odd ? a : b, odd ? b : a, label: "HUD pair \(pair)", gated: false, locked: pair == 8)
+        }
+    }
+
+    private static func testNeuralHDRShrink(_ device: MTLDevice, _ neural: NeuralFlow) throws -> Bool {
+        let w = 16, h = 16
+        func shrinkGray(_ linear: Float16) throws -> UInt8 {
+            let pixels = [SIMD4<Float16>](repeating: SIMD4(linear, linear, linear, 1), count: w * h)
+            let texture = try makeWave3Texture(device, .rgba16Float, w, h, pixels)
+            guard let buffer = neural.shrink(texture),
+                  CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+                  CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+                throw FGError("Wave 3: cannot read neural HDR shrink output at \(linear)")
+            }
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(buffer) else {
+                throw FGError("Wave 3: missing neural HDR shrink buffer bytes")
+            }
+            let x = CVPixelBufferGetWidth(buffer) / 2, y = CVPixelBufferGetHeight(buffer) / 2
+            let texel = base.assumingMemoryBound(to: UInt8.self) + y * CVPixelBufferGetBytesPerRow(buffer) + x * 4
+            guard texel[0] == texel[1], texel[1] == texel[2], texel[3] == 255 else {
+                throw FGError("Wave 3: expected opaque gray from neural HDR shrink at \(linear)")
+            }
+            return texel[0]
+        }
+        let shadow = try shrinkGray(0.05), knee = try shrinkGray(0.75)
+        let diffuseWhite = try shrinkGray(1), highlight = try shrinkGray(3)
+        let ok = (55...75).contains(shadow) && (221...229).contains(knee)
+            && (232...246).contains(diffuseWhite) && (247...254).contains(highlight)
+        print("  neural HDR shrink: gray values \(shadow), \(knee), \(diffuseWhite), \(highlight) "
+              + "for linear 0.05, 0.75, 1, 3 (\(ok ? "ok" : "FAILED"))")
+        return ok
+    }
+
+    private static func testNeuralConfidenceFallback(_ device: MTLDevice, _ flow: FlowEstimator) throws -> Bool {
+        let w = 96, h = 64
+        let bX = 36..<56, objectY = 16..<40
+        var aPixels = [SIMD4<UInt8>](repeating: SIMD4(0, 0, 208, 255), count: w * h)
+        var bPixels = [SIMD4<UInt8>](repeating: SIMD4(245, 30, 0, 255), count: w * h)
+        for y in objectY {
+            for x in bX {
+                aPixels[y * w + x - 20] = SIMD4(0, 0, 240, 255)
+                bPixels[y * w + x] = SIMD4(48, 80, 0, 255)
+            }
+        }
+        let aTexture = try makeWave3Texture(device, .bgra8Unorm, w, h, aPixels)
+        let bTexture = try makeWave3Texture(device, .bgra8Unorm, w, h, bPixels)
+        let nw = w / 4, nh = h / 4
+        // The 5 model-pixel inconsistency reaches full penalty even at 1:1 model scale.
+        let badFlow = [SIMD4<Float16>](repeating: SIMD4(2.5, 0, 2.5, 0), count: nw * nh)
+        let neuralFlow = try makeWave3Texture(device, .rgba16Float, nw, nh, badFlow)
+        let neuralMask = try makeWave3Texture(device, .r8Unorm, nw, nh, [UInt8](repeating: 128, count: nw * nh))
+        let fw = w / FlowEstimator.baseDownscale, fh = h / FlowEstimator.baseDownscale
+        let zeroFlow = try makeWave3Texture(device, .rgba16Float, fw, fh,
+                                            [SIMD4<Float16>](repeating: .zero, count: fw * fh))
+        let a = CapturedFrame(index: 0, texture: aTexture, displayTime: 0, arrivalTime: 0, aux: nil)
+        let renderer = try Renderer(device: device, pixelFormat: .bgra8Unorm)
+        renderer.engine = .neural
+        renderer.content = .games
+
+        func check(_ label: String, globals: [SIMD2<Float>], expectedOffset: Int) throws -> Bool {
+            let aux = FrameAux(pyramid: [], flowFromPrev: nil, tiles: nil, tileCount: 0, tileSetID: 0,
+                               globalMotion: globals, pool: flow.pool)
+            aux.neural = (neuralFlow, neuralMask)
+            let b = CapturedFrame(index: 1, texture: bTexture, displayTime: 1.0 / 60, arrivalTime: 0, aux: aux)
+            let job = Renderer.Job.interpolate(a, b, flow: (zeroFlow, zeroFlow), t: 0.5)
+            let branch = try Eval.render(device, renderer, job, w, h, debugMode: DebugView.branch.mode)
+            let normal = try Eval.render(device, renderer, job, w, h, debugMode: DebugView.off.mode)
+
+            // Straddle B's object edge so a missed pan shifts visibly different pixels.
+            let sampleX = 32..<40, sampleY = 20..<28
+            var pinkCount = 0, maxError = 0
+            for y in sampleY {
+                for x in sampleX {
+                    let pixel = y * w + x, i = pixel * 4
+                    if branch[i + 2] > 235, (45...85).contains(branch[i + 1]), (175...210).contains(branch[i]) {
+                        pinkCount += 1
+                    }
+                    for channel in 0..<3 {
+                        let expected = bPixels[pixel + expectedOffset][channel]
+                        maxError = max(maxError, abs(Int(normal[i + channel]) - Int(expected)))
+                    }
+                }
+            }
+            let sampleCount = sampleX.count * sampleY.count
+            let i = (sampleY.lowerBound * w + sampleX.lowerBound) * 4
+            let ok = pinkCount == sampleCount && maxError <= 2
+            print("  neural confidence fallback (\(label)): \(pinkCount)/\(sampleCount) pink pixels, "
+                  + "sample RGB \(branch[i + 2]),\(branch[i + 1]),\(branch[i]), "
+                  + "max B error \(maxError) (\(ok ? "ok" : "FAILED"))")
+            return ok
+        }
+
+        let stationaryOK = try check("stationary", globals: [], expectedOffset: 0)
+        let panOK = try check("pan", globals: [SIMD2(-16, 0), SIMD2(8, 0)], expectedOffset: 4)
+        return stationaryOK && panOK
+    }
+
+    private static func testLearnedConfidenceFallback(_ device: MTLDevice, _ flow: FlowEstimator) throws -> Bool {
+        let w = 48, h = 32
+        // The left half favors the model. The right half has a clean classic match that qualifies for tier 1.
+        let aRow = [SIMD4<UInt8>](repeating: SIMD4(0, 0, 204, 255), count: w / 2)
+                 + [SIMD4<UInt8>](repeating: SIMD4(64, 64, 64, 255), count: w / 2)
+        let bRow = [SIMD4<UInt8>](repeating: SIMD4(240, 40, 0, 255), count: w / 2)
+                 + [SIMD4<UInt8>](repeating: SIMD4(70, 70, 70, 255), count: w / 2)
+        let aTexture = try makeWave3Texture(device, .bgra8Unorm, w, h, (0..<h).flatMap { _ in aRow })
+        let bTexture = try makeWave3Texture(device, .bgra8Unorm, w, h, (0..<h).flatMap { _ in bRow })
+        let a = CapturedFrame(index: 0, texture: aTexture, displayTime: 0, arrivalTime: 0, aux: nil)
+        let nw = w / 4, nh = h / 4
+        let zeroFlow = try makeWave3Texture(device, .rgba16Float, nw, nh,
+                                            [SIMD4<Float16>](repeating: .zero, count: nw * nh))
+        let renderer = try Renderer(device: device, pixelFormat: .bgra8Unorm)
+        renderer.engine = .neural
+        renderer.content = .games
+
+        func render(confidence: Float16?) throws -> (branch: [UInt8], normal: [UInt8]) {
+            let mask: MTLTexture
+            if let confidence {
+                let values = [SIMD2<Float16>](repeating: SIMD2(Float16(128.0 / 255.0), confidence), count: nw * nh)
+                mask = try makeWave3Texture(device, .rg16Float, nw, nh, values)
+            } else {
+                mask = try makeWave3Texture(device, .r8Unorm, nw, nh, [UInt8](repeating: 128, count: nw * nh))
+            }
+            let aux = FrameAux(pyramid: [], flowFromPrev: nil, tiles: nil, tileCount: 0, tileSetID: 0,
+                               globalMotion: [], pool: flow.pool)
+            aux.neural = (zeroFlow, mask)
+            let b = CapturedFrame(index: 1, texture: bTexture, displayTime: 1.0 / 60, arrivalTime: 0, aux: aux)
+            let job = Renderer.Job.interpolate(a, b, flow: (zeroFlow, zeroFlow), t: 0.5)
+            return (try Eval.render(device, renderer, job, w, h, debugMode: DebugView.branch.mode),
+                    try Eval.render(device, renderer, job, w, h, debugMode: DebugView.off.mode))
+        }
+
+        func maxError(_ pixels: [UInt8], x: Int, rgb: SIMD3<UInt8>) -> Int {
+            var error = 0
+            for y in (h / 2 - 4)..<(h / 2 + 4) {
+                for x in (x - 4)..<(x + 4) {
+                    let i = (y * w + x) * 4
+                    for c in 0..<3 {
+                        error = max(error, abs(Int(pixels[i + 2 - c]) - Int(rgb[c])))
+                    }
+                }
+            }
+            return error
+        }
+
+        let low = try render(confidence: 0.05)
+        let upgraded = try render(confidence: 0.88)
+        let high = try render(confidence: 1)
+        let legacy = try render(confidence: nil)
+        let left = w / 4, right = 3 * w / 4
+        let modelPinkError = maxError(low.branch, x: left, rgb: SIMD3(255, 64, 191))
+        let modelFallbackError = maxError(low.normal, x: left, rgb: SIMD3(0, 40, 240))
+        let modelBranchError = maxError(upgraded.branch, x: left, rgb: SIMD3(0, 153, 0))
+        let upgradedMatches = upgraded.normal == high.normal
+        let classicBranchError = maxError(low.branch, x: right, rgb: SIMD3(51, 102, 255))
+        let classicBlendError = maxError(low.normal, x: right, rgb: SIMD3(repeating: 67))
+        let legacyMatches = legacy.normal == high.normal && legacy.branch == high.branch
+        let ok = modelPinkError == 0 && modelFallbackError == 0 && modelBranchError == 0 && upgradedMatches
+            && classicBranchError == 0 && classicBlendError == 0 && legacyMatches
+        print("  learned confidence fallback: model pink / frame B errors \(modelPinkError)/\(modelFallbackError), "
+              + "0.88 model branch error \(modelBranchError), bit-exact at 0.88: \(upgradedMatches), "
+              + "classic blue / blend errors \(classicBranchError)/\(classicBlendError), "
+              + "legacy bit-exact: \(legacyMatches) (\(ok ? "ok" : "FAILED"))")
+        return ok
+    }
+
+    private static func makeWave3Texture<Pixel>(_ device: MTLDevice, _ format: MTLPixelFormat,
+                                                _ w: Int, _ h: Int, _ pixels: [Pixel]) throws -> MTLTexture {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: w, height: h, mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            throw FGError("Wave 3: cannot allocate \(format) fixture")
+        }
+        pixels.withUnsafeBytes { bytes in
+            texture.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0,
+                            withBytes: bytes.baseAddress!, bytesPerRow: w * MemoryLayout<Pixel>.stride)
+        }
+        return texture
+    }
+
+    private static func preparedFrame(_ device: MTLDevice, _ cache: CVMetalTextureCache, _ flow: FlowEstimator,
+                                      pixels: [UInt8], index: UInt64, prev: CapturedFrame? = nil) throws -> CapturedFrame {
+        let frame = try makeFrame(device, cache, pixels: pixels, index: index)
+        let aux = flow.process(frame: frame.texture, prev: prev?.aux).0
+        return CapturedFrame(index: index, pixelBuffer: frame.pixelBuffer, cvTexture: frame.cvTexture,
+                             texture: frame.texture, displayTime: frame.displayTime, arrivalTime: 0, aux: aux)
+    }
+
+    private static func testQualityGate(_ device: MTLDevice, _ cache: CVMetalTextureCache, _ flow: FlowEstimator,
+                                        detector: ChangeDetector, neural: NeuralFlow?) throws -> Bool {
+        let gate = try QualityGate(device: device, queue: flow.queue)
+        let a = try preparedFrame(device, cache, flow, pixels: hudScene(pan: 0), index: 0)
+        let b = try preparedFrame(device, cache, flow, pixels: hudScene(pan: 60), index: 1, prev: a)
+        if let neural { try attachNeural(neural, a, b) }
+        let white = [UInt8](repeating: 255, count: width * height * 4)
+        let flash = try preparedFrame(device, cache, flow, pixels: white, index: 2, prev: b)
+
+        func assess(_ a: CapturedFrame, _ b: CapturedFrame) throws -> QualityGate.Assessment {
+            guard let aLuma = a.aux?.retainLumaLevel0(), let aux = b.aux,
+                  let bLuma = aux.retainLumaLevel0(), let fields = aux.flowFromPrev else {
+                throw FGError("missing flow or luma for quality gate")
+            }
+            let comparison = detector.compare(a.texture, b.texture)
+            guard let mask = comparison.mask else { throw FGError("missing quality gate change mask") }
+            defer { detector.recycle(mask) }
+            return withExtendedLifetime((aLuma.token, bLuma.token)) {
+                gate.evaluate(prevLuma: aLuma.texture, curLuma: bLuma.texture, flowA: fields.a, flowB: fields.b,
+                              neuralFlow: aux.neural?.flow, changeMask: mask,
+                              changedFraction: Double(comparison.changedBlocks) / Double(mask.width * mask.height),
+                              hasDominantMotion: aux.globalMotion.contains { hypot($0.x, $0.y) >= 0.5 },
+                              content: .games)
+            }
+        }
+
+        let clean = try assess(a, b)
+        let flashed = try assess(b, flash)
+        let firstRecovery = try assess(a, b)
+        let secondRecovery = try assess(a, b)
+        let cleanOK = !clean.shouldGate && !clean.isFadeOrFlash
+        let flashOK = flashed.shouldGate && flashed.isFadeOrFlash && flashed.meanLumaDelta > 0.25
+        let recoveryOK = firstRecovery.shouldGate && !firstRecovery.isFadeOrFlash
+            && !secondRecovery.shouldGate && !secondRecovery.isFadeOrFlash
+        print("  quality gate: clean \(cleanOK ? "ok" : "FAILED"), flash \(flashOK ? "ok" : "FAILED"), "
+              + "two-pair recovery \(recoveryOK ? "ok" : "FAILED") (flash luma Δ \(flashed.meanLumaDelta))")
+        return cleanOK && flashOK && recoveryOK
+    }
+
+    private static func testHUDMask(_ device: MTLDevice, _ cache: CVMetalTextureCache, _ flow: FlowEstimator,
+                                    _ renderer: Renderer, detector: ChangeDetector) throws -> Bool {
+        let tracker = try HUDMaskTracker(device: device, pool: flow.pool, queue: flow.queue)
+        func update(_ a: CapturedFrame, _ b: CapturedFrame) throws -> MTLTexture {
+            guard let aLuma = a.aux?.retainLumaLevel0(), let aux = b.aux,
+                  let bLuma = aux.retainLumaLevel0() else { throw FGError("missing luma for HUD tracker") }
+            let comparison = detector.compare(a.texture, b.texture)
+            guard let changes = comparison.mask else { throw FGError("missing HUD change mask") }
+            defer { detector.recycle(changes) }
+            let mask = withExtendedLifetime((aLuma.token, bLuma.token)) {
+                tracker.update(prevLuma: aLuma.texture, curLuma: bLuma.texture, changeMask: changes,
+                               changedFraction: Double(comparison.changedBlocks) / Double(changes.width * changes.height),
+                               hasDominantMotion: aux.globalMotion.contains { hypot($0.x, $0.y) >= 0.5 })
+            }
+            guard let mask else { throw FGError("HUD tracker produced no mask for panning scene") }
+            return mask
+        }
+
+        var a = try preparedFrame(device, cache, flow, pixels: hudScene(pan: 0), index: 0)
+        var b = a
+        var lastStartPixels: [UInt8] = []
+        var lastEndPixels: [UInt8] = []
+        for step in 1...8 {
+            a = b
+            let pixels = hudScene(pan: Double(step * 20))
+            if step == 7 { lastStartPixels = pixels }
+            if step == 8 { lastEndPixels = pixels }
+            b = try preparedFrame(device, cache, flow, pixels: pixels, index: UInt64(step), prev: a)
+            let mask = try update(a, b)
+            if step == 8 { b.aux?.hudMask = mask }
+            else { flow.pool.recycle(mask) }
+        }
+        guard let mask = b.aux?.hudMask, let fields = b.aux?.flowFromPrev else {
+            throw FGError("missing final HUD mask or flow")
+        }
+
+        let block = FlowEstimator.baseDownscale
+        let lockedBytes = try readBytes(mask, bytesPerPixel: 1, queue: flow.queue)
+        let job = Renderer.Job.interpolate(a, b, flow: fields, t: 0.5)
+        b.aux?.hudMask = nil
+        defer { b.aux?.hudMask = mask }
+        let unmasked = try Eval.render(device, renderer, job, width, height)
+        b.aux?.hudMask = mask
+        let masked = try Eval.render(device, renderer, job, width, height)
+        let truth = hudScene(pan: 150), background = hudScene(pan: 150, withText: false)
+        var textSamples = 0, maskedError = 0.0, unmaskedError = 0.0
+        var lockedBlocks = Set<Int>()
+        for y in hudRect.y0..<hudRect.y1 {
+            for x in hudRect.x0..<hudRect.x1 {
+                let offset = (y * width + x) * 4
+                let channels = offset..<(offset + 3)
+                guard channels.contains(where: { truth[$0] != background[$0] }),
+                      channels.allSatisfy({ truth[$0] == lastStartPixels[$0] && truth[$0] == lastEndPixels[$0] })
+                else { continue }
+                let blockIndex = y / block * mask.width + x / block
+                if lockedBytes[blockIndex] > 0 { lockedBlocks.insert(blockIndex) }
+                for channel in channels {
+                    let maskedDelta = Double(masked[channel]) - Double(truth[channel])
+                    let unmaskedDelta = Double(unmasked[channel]) - Double(truth[channel])
+                    maskedError += maskedDelta * maskedDelta
+                    unmaskedError += unmaskedDelta * unmaskedDelta
+                    textSamples += 1
+                }
+            }
+        }
+        func score(_ squaredError: Double) -> Double {
+            squaredError == 0 ? 99 : 10 * log10(255 * 255 * Double(textSamples) / squaredError)
+        }
+        let plainPSNR = score(unmaskedError), trackedPSNR = score(maskedError)
+
+        // Reveal a flat, contrasting patch under the HUD. The rest of the scene continues
+        // panning, while the patch removes both the old text and any matching background edges.
+        var removed = hudScene(pan: 180, withText: false)
+        for y in (hudRect.y0 - 2 * block)..<(hudRect.y1 + 2 * block) {
+            for x in (hudRect.x0 - 2 * block)..<(hudRect.x1 + 2 * block) {
+                let offset = (y * width + x) * 4
+                removed[offset] = 255
+                removed[offset + 1] = 0
+                removed[offset + 2] = 255
+            }
+        }
+        let next = try preparedFrame(device, cache, flow, pixels: removed, index: 9, prev: b)
+        let releasedMask = try update(b, next)
+        defer { flow.pool.recycle(releasedMask) }
+        let releasedBytes = try readBytes(releasedMask, bytesPerPixel: 1, queue: flow.queue)
+        let rows = (hudRect.y0 / block)...((hudRect.y1 - 1) / block)
+        let columns = (hudRect.x0 / block)...((hudRect.x1 - 1) / block)
+        let remaining = rows.reduce(0) { count, row in
+            count + columns.filter { releasedBytes[row * releasedMask.width + $0] > 0 }.count
+        }
+        let ok = !lockedBlocks.isEmpty && textSamples > 0 && trackedPSNR >= plainPSNR && remaining == 0
+        print(String(format: "  HUD mask: %d locked text blocks, PSNR %.2f → %.2f dB, %d still locked after removal (%@)",
+                     lockedBlocks.count, plainPSNR, trackedPSNR, remaining, ok ? "ok" : "FAILED"))
+        return ok
+    }
+
+    private static func testHDR(_ device: MTLDevice, _ flow: FlowEstimator, detector: ChangeDetector) throws -> Bool {
+        let w = 128, h = 96
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        d.storageMode = .shared
+        d.usage = .shaderRead
+        guard let a = device.makeTexture(descriptor: d), let b = device.makeTexture(descriptor: d) else {
+            throw FGError("cannot allocate HDR fixtures")
+        }
+        var pixels = [SIMD4<Float16>](repeating: SIMD4(0.25, 0.5, 0.75, 1), count: w * h)
+        for y in 24..<72 {
+            for x in 24..<96 { pixels[y * w + x] = SIMD4(3, 3, 3, 1) }
+        }
+        let wholeFrame = MTLRegionMake2D(0, 0, w, h)
+        pixels.withUnsafeBytes { bytes in
+            for texture in [a, b] {
+                texture.replace(region: wholeFrame, mipmapLevel: 0, withBytes: bytes.baseAddress!, bytesPerRow: w * 8)
+            }
+        }
+        let same = detector.compare(a, b)
+        guard let sameMask = same.mask else { throw FGError("missing identical HDR comparison mask") }
+        detector.recycle(sameMask)
+        let editedHighlight = [SIMD4<Float16>](repeating: SIMD4(2, 2, 2, 1), count: 64)
+        editedHighlight.withUnsafeBytes { bytes in
+            b.replace(region: MTLRegionMake2D(64, 32, 8, 8), mipmapLevel: 0,
+                      withBytes: bytes.baseAddress!, bytesPerRow: 8 * 8)
+        }
+        let changed = detector.compare(a, b)
+        guard let changeMask = changed.mask else { throw FGError("missing modified HDR comparison mask") }
+        let auxA = flow.process(frame: a, prev: nil).0
+        let auxB = flow.process(frame: b, prev: auxA, changeMask: changeMask).0
+        guard let copy = auxB.copy, copy.pixelFormat == .rgba16Float, let fields = auxB.flowFromPrev else {
+            print("  HDR: FAILED to produce float copy and flow")
+            return false
+        }
+
+        let renderer = try Renderer(device: device, pixelFormat: .rgba16Float)
+        renderer.engine = .classic
+        d.usage = .renderTarget
+        guard let target = device.makeTexture(descriptor: d), let cmd = renderer.makeCommandBuffer() else {
+            throw FGError("cannot allocate HDR render resources")
+        }
+        let fa = CapturedFrame(index: 0, texture: a, displayTime: 0, arrivalTime: 0, aux: auxA)
+        let fb = CapturedFrame(index: 1, texture: b, displayTime: 1.0 / 30, arrivalTime: 0, aux: auxB)
+        renderer.encode(.interpolate(fa, fb, flow: fields, t: 0.5), into: target, cmd: cmd)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { throw cmd.error ?? FGError("HDR render failed") }
+
+        func red(_ texture: MTLTexture) throws -> Float16 {
+            let bytes = try readBytes(texture, bytesPerPixel: 8, queue: flow.queue)
+            let bits = bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: (48 * w + 48) * 8, as: UInt16.self) }
+            return Float16(bitPattern: bits)
+        }
+        let copied = try red(copy), rendered = try red(target)
+        let ok = same.changedBlocks == 0 && changed.changedBlocks == 1 && copied == 3 && rendered > 2.5
+        print("  HDR: identical/edited blocks \(same.changedBlocks)/\(changed.changedBlocks), "
+              + "copied highlight \(copied), rendered highlight \(rendered) (\(ok ? "ok" : "FAILED"))")
+        return ok
+    }
+
+    private static func testDumpReplay(_ device: MTLDevice, _ flow: FlowEstimator, _ renderer: Renderer,
+                                       detector: ChangeDetector) throws -> Bool {
+        let w = 128, h = 96
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        d.storageMode = .shared
+        d.usage = .shaderRead
+        func makeInput(shift: Int) throws -> MTLTexture {
+            guard let texture = device.makeTexture(descriptor: d) else { throw FGError("cannot allocate dump fixture") }
+            var pixels = [UInt8](repeating: 255, count: w * h * 4)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let shade = UInt8(255 * pattern(Double(x + shift), Double(y), seed: 11))
+                    let offset = (y * w + x) * 4
+                    pixels[offset] = shade
+                    pixels[offset + 1] = shade
+                    pixels[offset + 2] = shade
+                }
+            }
+            pixels.withUnsafeBytes { bytes in
+                texture.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0,
+                                withBytes: bytes.baseAddress!, bytesPerRow: w * 4)
+            }
+            return texture
+        }
+
+        let a = try makeInput(shift: 0), b = try makeInput(shift: 8)
+        let auxA = flow.process(frame: a, prev: nil).0
+        let change = detector.compare(a, b)
+        guard let mask = change.mask else { throw FGError("missing dump fixture change mask") }
+        let auxB = flow.process(frame: b, prev: auxA, changeMask: mask).0
+        guard let fields = auxB.flowFromPrev else { throw FGError("missing dump fixture flow") }
+        let fa = CapturedFrame(index: 0, texture: a, displayTime: 0, arrivalTime: 0, aux: auxA)
+        let fb = CapturedFrame(index: 1, texture: b, displayTime: 1.0 / 30, arrivalTime: 0, aux: auxB)
+
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent("midframe-selftest-\(UUID())", isDirectory: true)
+        defer { try? fm.removeItem(at: directory) }
+        let pair = try FrameDump.write(device: device, renderer: renderer, a: fa, b: fb, flow: fields, t: 0.5,
+                                       content: .games, engine: .classic, statsLine: "selftest", to: directory)
+        let pngs = ["A.png", "B.png", "generated.png", "flow.png", "branch.png", "kind.png"]
+        let missingDump = (pngs + ["meta.json"]).filter { !fm.fileExists(atPath: pair.appendingPathComponent($0).path) }
+        guard missingDump.isEmpty else {
+            print("  dump: FAILED, missing \(missingDump.joined(separator: ", "))")
+            return false
+        }
+        let metadata = try JSONDecoder().decode(FrameDump.Metadata.self,
+                                                from: Data(contentsOf: pair.appendingPathComponent("meta.json")))
+        let output = directory.appendingPathComponent("replay", isDirectory: true)
+        let replayed = try Eval.runReplay(Eval.ReplayOptions(dir: pair, out: output))
+        let missingReplay = ["classic", "neural", "flow", "branch", "kind", "sheet"].filter {
+            !fm.fileExists(atPath: output.appendingPathComponent("replay_\($0).png").path)
+        }
+        let ok = replayed && missingReplay.isEmpty && metadata.width == w && metadata.height == h
+            && metadata.engine == Engine.classic.rawValue && metadata.content == ContentType.games.rawValue && metadata.t == 0.5
+        print(ok ? "  dump and replay: ok" : "  dump and replay: FAILED (missing replay outputs: \(missingReplay))")
         return ok
     }
 
@@ -931,7 +1505,98 @@ enum SelfTest {
         return ok
     }
 
-    /// Bilinear warp of A and B along the exact motion, blended by t. With `keepStatic`, pixels
+    /// 3rd-person character (slowly moving/animating with crisp cel-shaded outlines) in front of a
+    /// fast-panning textured background (64 px/frame, typical of 25–30 fps 3D games).
+    static func thirdPersonScene(pan: Double, charDX: Double, armShift: Double) -> [UInt8] {
+        var px = hudScene(pan: pan, withText: false)
+        draw(into: &px) {
+            let cx = 1728.0 + charDX, cy = 1084.0
+            NSColor.black.setStroke()
+            // Hair / head with crisp cel-shaded outline.
+            NSColor(red: 0.14, green: 0.25, blue: 0.65, alpha: 1).setFill()
+            let hair = NSBezierPath(ovalIn: NSRect(x: cx - 125, y: cy - 355, width: 250, height: 220))
+            hair.lineWidth = 6; hair.fill(); hair.stroke()
+            NSColor(red: 0.96, green: 0.82, blue: 0.72, alpha: 1).setFill()
+            let head = NSBezierPath(ovalIn: NSRect(x: cx - 95, y: cy - 280, width: 190, height: 210))
+            head.lineWidth = 5; head.fill(); head.stroke()
+            // Dark school jacket + white collar (high contrast against background).
+            NSColor(red: 0.10, green: 0.12, blue: 0.20, alpha: 1).setFill()
+            let body = NSBezierPath(roundedRect: NSRect(x: cx - 150, y: cy - 65, width: 300, height: 420),
+                                    xRadius: 36, yRadius: 36)
+            body.lineWidth = 6; body.fill(); body.stroke()
+            NSColor(red: 0.92, green: 0.94, blue: 0.98, alpha: 1).setFill()
+            let arm = NSBezierPath(roundedRect: NSRect(x: cx + 135, y: cy - 30 - armShift, width: 65, height: 290),
+                                   xRadius: 24, yRadius: 24)
+            arm.lineWidth = 6; arm.fill(); arm.stroke()
+        }
+        return px
+    }
+
+    static func testThirdPersonCharacter(_ device: MTLDevice, _ cache: CVMetalTextureCache, _ flow: FlowEstimator,
+                                         _ renderer: Renderer, neural: NeuralFlow?) throws -> Bool {
+        let pa = thirdPersonScene(pan: 0, charDX: 0, armShift: 0)
+        let pb = thirdPersonScene(pan: 64, charDX: 4, armShift: 18)
+        let a = try makeFrame(device, cache, pixels: pa, index: 1, flow: flow)
+        let b = try makeFrame(device, cache, pixels: pb, index: 2, prevAux: a.aux, flow: flow)
+        guard let field = b.aux?.flowFromPrev else { print("  no flow"); return false }
+        let lightweight: (frame: CapturedFrame, field: (a: MTLTexture, b: MTLTexture))?
+        if let neural {
+            try attachNeural(neural, a, b)
+            let detector = try ChangeDetector(device: device, pool: flow.pool, queue: flow.queue)
+            let (aux, pending) = flow.processPipelined(
+                frame: .bgra(b.texture), prev: a.aux, changeMask: detector.compare(a.texture, b.texture).mask,
+                neural: nil, subpixel: false, lightweightFlow: true) { _ in }
+            pending?.wait()
+            guard let fields = aux.flowFromPrev else { print("  no lightweight flow"); return false }
+            // Use the same inference output to isolate the effect of the classic fields.
+            aux.neural = b.aux?.neural
+            let frame = CapturedFrame(index: b.index, texture: b.texture, displayTime: b.displayTime,
+                                      arrivalTime: b.arrivalTime, aux: aux)
+            lightweight = (frame, fields)
+        } else {
+            lightweight = nil
+        }
+
+        let roi = (x0: 1460, y0: 680, x1: 2060, y1: 1500)
+        let prevLowOverhead = renderer.lowOverheadGamesWarp
+        renderer.content = .games
+        renderer.lowOverheadGamesWarp = true
+        defer { renderer.lowOverheadGamesWarp = prevLowOverhead }
+
+        print("\n3rd-person character silhouette (64 px pan, Games lowOverhead; PSNR dB)")
+        print("  phase    classic   neural   neural (lightweight flow)   crossfade  repeat")
+        var ok = true
+        for t in [0.25, 0.50, 0.75] {
+            let want = thirdPersonScene(pan: 64 * t, charDX: 4 * t, armShift: 18 * t)
+            renderer.engine = .classic
+            let gc = readback(device, renderer, .interpolate(a, b, flow: field, t: Float(t)))
+            let pc = psnr(gc, want, roi)
+            let pf = psnr(crossfade(a: pa, b: pb, t: t), want, roi)
+            let pr = psnr(t < 0.5 ? pa : pb, want, roi)
+            let minimum = max(pf, pr) + 3
+            var passed = pc >= minimum
+            var neuralScores = "    n/a                       n/a"
+            if let lightweight {
+                renderer.engine = .neural
+                let gn = readback(device, renderer, .interpolate(a, b, flow: field, t: Float(t)))
+                let gl = withExtendedLifetime(b) {
+                    readback(device, renderer, .interpolate(a, lightweight.frame, flow: lightweight.field, t: Float(t)))
+                }
+                let pn = psnr(gn, want, roi), pl = psnr(gl, want, roi)
+                neuralScores = String(format: "%7.2f  %24.2f", pn, pl)
+                if pl < pn - 0.10 {
+                    print("    ✗ neural with lightweight flow lost more than 0.10 dB")
+                    ok = false
+                }
+                passed = passed && pn >= minimum && pl >= minimum
+            }
+            print(String(format: "   %.2f    %7.2f  %@     %7.2f %7.2f", t, pc, neuralScores, pf, pr))
+            if !passed {
+                print("    ✗ below threshold"); ok = false
+            }
+        }
+        return ok
+    }
     /// identical in A and B (the static layer) are copied instead.
     static func oracle(_ a: [UInt8], _ b: [UInt8], motion: (Double, Double), t: Double, keepStatic: Bool) -> [UInt8] {
         var out = a
@@ -1037,6 +1702,8 @@ enum SelfTest {
         check("3x third", p3.decide(times: times, contentTime: i * 0.4), .interpolate(a: 0, b: 1, t: 1.0 / 3))
         check("3x two-thirds", p3.decide(times: times, contentTime: i * 0.7), .interpolate(a: 0, b: 1, t: 2.0 / 3))
         check("auto continuous", pa.decide(times: times, contentTime: i * 0.25), .interpolate(a: 0, b: 1, t: 0.25))
+        check("2x newest without an interval update", p2.decide(times: times, contentTime: times[2] + i / 4),
+              .single(index: 2, kind: .source))
         check("starved", p2.decide(times: times, contentTime: 0.2), .single(index: 2, kind: .held))
         check("too old", p2.decide(times: times, contentTime: -0.1), .single(index: 0, kind: .source))
         func expect(_ name: String, _ condition: Bool) {
@@ -1230,6 +1897,182 @@ enum SelfTest {
             fixed.updateDelay(interval: i, readyLatency: 0.014, now: 1, target: 1)
             expect("fixed interval \(n)", abs(fixed.intervalPart - i * Double(n - 1) / Double(n)) < 1e-9)
         }
+
+        func simulateFixedCadence(sourceHz: Int, multiplier: Int, steady: Bool, hz: Int = 120) {
+            let refresh = 1 / Double(hz), interval = 1 / Double(sourceHz)
+            let grid = hz / sourceHz, sourceSteps = grid / multiplier
+            let name = "\(sourceHz)→\(hz) Hz \(multiplier)x \(steady ? "Video" : "Games")"
+            let sourceOffset = 0.002
+            let readyJitter = [0.016, 0.010, 0.013, 0.011, 0.014]
+            let leadJitter = [-0.003, 0.003, -0.001, 0.001]
+            let captureTimes = (0..<(8 * sourceHz)).map { Double($0) * interval + sourceOffset }
+            let readyLatencies = captureTimes.indices.map { frame in
+                steady && captureTimes[frame] >= 4 ? 0.010 : readyJitter[frame % readyJitter.count]
+            }
+            let readyTimes = zip(captureTimes, readyLatencies).map(+)
+            var p = Pacer(multiplier: multiplier, steady: steady)
+            var newest = -1, initialSteps = 0, initialGridTick = 0
+            var holds = 0, flips = 0, cadenceErrors = 0, draws = 0, newestSourceTicks = 0
+            var previousDraw: Int?
+            let firstTick = 2 * hz, endTick = 8 * hz
+
+            for tick in 0..<endTick {
+                let target = Double(tick) * refresh
+                let lead = refresh + (steady && target >= 4 ? -0.003 : leadJitter[tick % leadJitter.count])
+                let now = target - lead
+                while newest + 1 < readyTimes.count, readyTimes[newest + 1] <= now { newest += 1 }
+                guard newest >= 0 else { continue }
+                let first = max(0, newest - 4)
+                let frames = Array(captureTimes[first...newest])
+                p.updateDelay(interval: interval, readyLatency: readyLatencies[newest], now: now,
+                              target: target, refresh: refresh, times: frames)
+                // Qualify from actual arrivals, then count draws over six seconds of locked output.
+                guard tick >= firstTick - 1 else { continue }
+                let r = target - p.delay
+                let decision = p.decide(times: frames, contentTime: r)
+                var draw: Int?
+                switch decision {
+                case .single(let index, let kind):
+                    draw = (first + index) * multiplier
+                    if kind == .source, index == frames.count - 1, tick >= firstTick { newestSourceTicks += 1 }
+                    if kind == .held { holds += 1; p.noteStarved() }
+                    else { p.noteFed() }
+                case .interpolate(let a, _, let phase):
+                    draw = (first + a) * multiplier + Int((phase * Double(multiplier)).rounded())
+                    p.noteFed()
+                case nil:
+                    break
+                }
+                if tick == firstTick {
+                    initialSteps = p.lockedSteps
+                    initialGridTick = Int(((r - sourceOffset) / refresh).rounded())
+                }
+                if tick >= firstTick {
+                    if p.lockedRefresh != refresh || p.lockedSteps != initialSteps { flips += 1 }
+                    let gridTick = initialGridTick + tick - firstTick
+                    let source = gridTick / grid - first
+                    let phase = gridTick % grid / sourceSteps
+                    let expected: Pacer.Decision = phase == 0 ? .single(index: source, kind: .source)
+                        : .interpolate(a: source, b: source + 1, t: Double(phase) / Double(multiplier))
+                    if decision != expected || abs(r - sourceOffset - Double(gridTick) * refresh) > 1e-6 {
+                        cadenceErrors += 1
+                    }
+                    if let draw, draw != previousDraw { draws += 1 }
+                }
+                previousDraw = draw
+            }
+            let expectedDraws = (endTick - firstTick) * sourceHz * multiplier / hz
+            expect("\(name) interval reserve", abs(p.intervalPart - Double(grid - sourceSteps) * refresh) < 1e-9)
+            expect("\(name) no holds", holds == 0)
+            expect("\(name) constant locked steps", initialSteps > 0 && flips == 0)
+            expect("\(name) exact cadence", cadenceErrors == 0)
+            expect("\(name) consecutive distinct draws", draws == expectedDraws)
+            if sourceHz == 60 { expect("\(name) presents the newest frame before its successor is ready", newestSourceTicks > 0) }
+
+            let frames = Array(captureTimes[(newest - 4)...newest])
+            for step in 0..<grid {
+                let phase = step / sourceSteps
+                let expected: Pacer.Decision = phase == 0 ? .single(index: 1, kind: .source)
+                    : .interpolate(a: 1, b: 2, t: Double(phase) / Double(multiplier))
+                for jitter in [-0.49, 0.49] {
+                    check("\(name) grid step \(step) jitter \(jitter)",
+                          p.decide(times: frames, contentTime: frames[1] + (Double(step) + jitter) * refresh), expected)
+                }
+            }
+            for step in 0..<sourceSteps {
+                check("\(name) newest source step \(step)",
+                      p.decide(times: frames, contentTime: frames[4] + Double(step) * refresh), .single(index: 4, kind: .source))
+            }
+            check("\(name) missing next frame", p.decide(times: frames, contentTime: frames[4] + Double(sourceSteps) * refresh),
+                  .single(index: 4, kind: .held))
+
+            if steady {
+                let wanted = p.intervalPart + p.readyPart + p.leadPart + p.jitterMargin
+                expect("\(name) smaller budget would lower Games delay", wanted <= p.delay - refresh - 0.002)
+                // A duplicate is filtered out of the store, leaving a gap in the source times.
+                let before = p.delay
+                let target = Double(endTick) * refresh
+                p.updateDelay(interval: interval, readyLatency: 0.010, now: target - refresh + 0.003,
+                              target: target, refresh: refresh, times: [frames[0], frames[1], frames[2], frames[4]])
+                expect("\(name) duplicate clears lock", p.lockedRefresh == 0 && p.lockedSteps == 0)
+                expect("\(name) duplicate resumes steady tracking", abs(p.delay - (before + 0.003 * (wanted - before))) < 1e-9)
+                // Resume steady source frames after the duplicate and verify relocking doesn't dip and bounce.
+                var resumed = [frames[0], frames[1], frames[2], frames[4]]
+                var relocked = false, relockJumped = false
+                for extra in 1...(2 * hz) {
+                    let t = Double(endTick + extra) * refresh
+                    let lead = refresh + leadJitter[extra % leadJitter.count]
+                    let now = t - lead
+                    let nextFrame = resumed.last! + interval
+                    if nextFrame + 0.014 <= now {
+                        resumed.append(nextFrame)
+                        if resumed.count > 5 { resumed.removeFirst() }
+                    }
+                    let prevDelay = p.delay
+                    let wasLocked = p.lockedRefresh > 0
+                    p.updateDelay(interval: interval, readyLatency: readyJitter[extra % readyJitter.count],
+                                  now: now, target: t, refresh: refresh, times: resumed)
+                    if !wasLocked && p.lockedRefresh > 0 {
+                        relocked = true
+                        if abs(p.delay - prevDelay) > refresh * 0.5 + 1e-6 { relockJumped = true }
+                    }
+                    if relocked && p.delay < prevDelay - 1e-9 { relockJumped = true }
+                }
+                expect("\(name) relocks smoothly without dip", relocked && !relockJumped)
+            }
+            print("  pacing \(name): 6 s, steps \(initialSteps), flips \(flips), holds \(holds), cadence errors \(cadenceErrors), draws \(draws)/\(expectedDraws)")
+        }
+        simulateFixedCadence(sourceHz: 60, multiplier: 2, steady: false)
+        simulateFixedCadence(sourceHz: 60, multiplier: 2, steady: true)
+        simulateFixedCadence(sourceHz: 30, multiplier: 2, steady: false)
+        simulateFixedCadence(sourceHz: 30, multiplier: 2, steady: false, hz: 60)
+        simulateFixedCadence(sourceHz: 40, multiplier: 3, steady: false)
+
+        let displayRefresh = 1.0 / 120
+        for (sourceHz, multiplier) in [(50, 2), (24, 2), (30, 3), (60, 3)] {
+            let interval = 1 / Double(sourceHz)
+            let phase0 = interval / Double(multiplier)
+            let name = "\(sourceHz)→120 Hz \(multiplier)x"
+            var p = Pacer(multiplier: multiplier)
+            var latest = 0.0
+            var sourceTicks = 0, holds = 0
+            for tick in 1...240 {
+                let target = Double(tick) * displayRefresh, now = target - displayRefresh
+                let newest = Int(floor((now - 0.012) / interval))
+                guard newest >= 0 else { continue }
+                let frames = (max(0, newest - 4)...newest).map { Double($0) * interval }
+                latest = frames.last!
+                p.updateDelay(interval: interval, readyLatency: 0.012, now: now, target: target,
+                              refresh: displayRefresh, times: frames)
+                expect("\(name) incompatible cadence stays unlocked", p.lockedRefresh == 0)
+                let r = target - p.delay
+                let decision = p.decide(times: frames, contentTime: r)
+                if r >= latest, r < latest + phase0 - 1e-6 {
+                    check("\(name) unlocked source tick \(tick)", decision, .single(index: frames.count - 1, kind: .source))
+                    sourceTicks += 1
+                }
+                if case .single(_, .held) = decision { holds += 1 }
+            }
+            expect("\(name) unlocked cadence presents the newest frame without holds", sourceTicks > 0 && holds == 0)
+            // A single retained frame still uses the last measured interval.
+            for elapsed in [0, phase0 * 0.5, phase0 * 0.9] {
+                check("\(name) unlocked source phase", p.decide(times: [latest], contentTime: latest + elapsed),
+                      .single(index: 0, kind: .source))
+            }
+            check("\(name) unlocked starvation boundary", p.decide(times: [latest], contentTime: latest + phase0 * 1.05),
+                  .single(index: 0, kind: .held))
+            print("  pacing \(name): unlocked, newest-frame source ticks \(sourceTicks), holds \(holds)")
+        }
+        var unlockedAuto = Pacer(multiplier: 0)
+        let interval60 = 1.0 / 60
+        unlockedAuto.updateDelay(interval: interval60, readyLatency: 0.014, now: 0, target: displayRefresh,
+                                 refresh: displayRefresh)
+        let autoBudget = interval60 + 0.014 + displayRefresh + unlockedAuto.jitterMargin
+        expect("60→120 Hz unlocked Auto reserves the full pipeline", unlockedAuto.lockedRefresh == 0
+               && autoBudget > 2 * interval60 && abs(unlockedAuto.delay - autoBudget) < 1e-9)
+        print(String(format: "  pacing 60→120 Hz unlocked Auto: delay %.2f ms (2 intervals %.2f ms)",
+                     unlockedAuto.delay * 1000, 2 * interval60 * 1000))
+
         var margins: [Double] = []
         for hz in [60, 120] {
             var p = Pacer(multiplier: 2)

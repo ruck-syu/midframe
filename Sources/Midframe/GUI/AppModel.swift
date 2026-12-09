@@ -1,15 +1,66 @@
 import AppKit
 import ScreenCaptureKit
+import ServiceManagement
 import SwiftUI
 
 extension ContentType: Codable {}
 extension Engine: Codable {}
+
+enum RenderScale: String, CaseIterable, Codable, Identifiable {
+    case native = "1.0"
+    case quality = "0.75"
+    case performance = "0.67"
+    case half = "0.5"
+
+    var id: String { rawValue }
+
+    var factor: Double {
+        switch self {
+        case .native: 1.0
+        case .quality: 0.75
+        case .performance: 0.67
+        case .half: 0.5
+        }
+    }
+
+    var shortLabel: String { "\(Int((factor * 100).rounded()))%" }
+
+    var label: String {
+        let name = switch self {
+        case .native: "Native"
+        case .quality: "Quality"
+        case .performance: "Performance"
+        case .half: "Half"
+        }
+        return "\(name) (\(shortLabel))"
+    }
+}
 
 struct AppProfile: Codable, Equatable {
     var content: ContentType
     var mode: AppModel.Mode
     var engine: Engine
     var halfResolution: Bool
+    var renderScale: RenderScale? = nil
+    var autoStart: Bool = false
+
+    func effectiveRenderScale(isRetina: Bool) -> RenderScale {
+        if let renderScale { return renderScale }
+        if content == .games { return isRetina ? .quality : .native }
+        return halfResolution ? .half : .native
+    }
+}
+
+extension AppProfile {
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        content = try container.decode(ContentType.self, forKey: .content)
+        mode = try container.decode(AppModel.Mode.self, forKey: .mode)
+        engine = try container.decode(Engine.self, forKey: .engine)
+        halfResolution = try container.decode(Bool.self, forKey: .halfResolution)
+        renderScale = try container.decodeIfPresent(RenderScale.self, forKey: .renderScale)
+        autoStart = try container.decodeIfPresent(Bool.self, forKey: .autoStart) ?? false
+    }
 }
 
 private struct LossyAppProfile: Decodable {
@@ -28,7 +79,7 @@ final class TelemetryModel: ObservableObject {
     @Published fileprivate(set) var copiedAudioDelay = false
 }
 
-/// State behind the settings window and menu bar item. Settings persist in UserDefaults.
+/// State behind the settings window and menu bar item.
 @MainActor
 final class AppModel: ObservableObject {
     enum TargetKind: String, CaseIterable, Identifiable {
@@ -56,6 +107,7 @@ final class AppModel: ObservableObject {
         let title: String
         let size: CGSize
         let onScreen: Bool
+        let backingScaleFactor: CGFloat?
         var id: CGWindowID { windowID }
     }
 
@@ -65,6 +117,7 @@ final class AppModel: ObservableObject {
         let name: String
         let pid: pid_t
         let windows: [TargetWindow]
+        let preferredWindowID: CGWindowID?
         let icon: NSImage?
         var id: String { key }
         var onCurrentDesktop: Bool { windows.contains { $0.onScreen } }
@@ -75,12 +128,25 @@ final class AppModel: ObservableObject {
         let name: String
         let size: CGSize
         let hz: Int
+        let backingScaleFactor: CGFloat?
         var id: CGDirectDisplayID { displayID }
     }
 
-    private let defaults = UserDefaults.standard
+    private static let autoStartAppsDefaultsKey = "midframe.autoStartApps"
+    private static let keepANEWarmDefaultsKey = "midframe.keepANEWarm"
+    private static let dumpShortcutDefaultsKey = "midframe.shortcut.dump"
+    private static let renderScaleDefaultsKey = "midframe.renderScale"
+    static let defaultDumpDirectory: URL = {
+        let files = FileManager.default
+        let pictures = files.urls(for: .picturesDirectory, in: .userDomainMask).first
+            ?? files.homeDirectoryForCurrentUser.appendingPathComponent("Pictures", isDirectory: true)
+        return pictures.appendingPathComponent("Midframe Dumps", isDirectory: true)
+    }()
+
+    private let defaults: UserDefaults
     private var defaultProfile: AppProfile
     private var appProfiles: [String: AppProfile]
+    private var autoStartKeys: Set<String>
     private var applyingProfile = false
     private var restartScheduled = false
     private var pendingRestart = false
@@ -88,11 +154,14 @@ final class AppModel: ObservableObject {
     private var sessionOperations = 0
     private var runningProfileKey: String?
     private var runningTarget: TargetSpec?
+    private var sessionTargetIsRetina: Bool?
     private var latestStats: Stats.Snapshot?
     private var fpsHistory: [(source: Double, output: Double)] = []
     private var lastTelemetryPublish: ContinuousClock.Instant?
     private var copyFeedbackTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
+    private var autoAttachObservers: [NSObjectProtocol] = []
+    private var autoStartTask: (pid: pid_t, task: Task<Void, Never>)?
     private var isRefreshingTargets = false
     private var targetRefreshWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -129,8 +198,17 @@ final class AppModel: ObservableObject {
     @Published var engine: Engine {
         didSet { if oldValue != engine { profileSettingsDidChange() } }
     }
-    @Published var halfResolution: Bool {
-        didSet { if oldValue != halfResolution { profileSettingsDidChange() } }
+    @Published private var halfResolution: Bool
+    @Published private var profileRenderScale: RenderScale?
+    var renderScale: RenderScale {
+        get { currentProfile.effectiveRenderScale(isRetina: isCurrentTargetRetina) }
+        set {
+            let usesHalfResolution = newValue == .half
+            guard profileRenderScale != newValue || halfResolution != usesHalfResolution else { return }
+            profileRenderScale = newValue
+            halfResolution = usesHalfResolution
+            profileSettingsDidChange()
+        }
     }
     @Published var perAppProfilesEnabled: Bool {
         didSet {
@@ -140,6 +218,31 @@ final class AppModel: ObservableObject {
         }
     }
     @Published private(set) var hasSavedProfileForCurrentTarget = false
+    @Published var autoStartForSelectedApp = false {
+        didSet {
+            guard targetKind == .app, !selectedApp.isEmpty else { return }
+            guard autoStartKeys.contains(selectedApp) != autoStartForSelectedApp else { return }
+            if autoStartForSelectedApp {
+                autoStartKeys.insert(selectedApp)
+            } else {
+                autoStartKeys.remove(selectedApp)
+            }
+            saveAutoStartKeys()
+
+            let savedProfile = appProfiles[selectedApp]
+            guard savedProfile != nil || perAppProfilesEnabled else { return }
+            var profile = savedProfile ?? defaultProfile
+            profile.autoStart = autoStartForSelectedApp
+            appProfiles[selectedApp] = profile
+            saveProfiles()
+            hasSavedProfileForCurrentTarget = perAppProfilesEnabled
+        }
+    }
+    @Published private(set) var launchAtLogin = false
+    @Published private(set) var launchAtLoginStatusNote: String?
+    @Published var hdrMode: HDRMode = .auto {
+        didSet { defaults.set(hdrMode.rawValue, forKey: "midframe.hdrMode") }
+    }
     @Published var showHUD: Bool {
         didSet { defaults.set(showHUD, forKey: "showHUD"); session?.setHUDVisible(showHUD) }
     }
@@ -155,9 +258,30 @@ final class AppModel: ObservableObject {
             session?.setHUDCorner(hudCorner)
         }
     }
-    @Published var showFlow: Bool {
-        didSet { defaults.set(showFlow, forKey: "showFlow"); session?.setDebugFlow(showFlow) }
+    @Published var debugView: DebugView = .off {
+        didSet {
+            guard oldValue != debugView else { return }
+            session?.setDebugView(debugView)
+        }
     }
+    var showFlow: Bool {
+        get { debugView != .off }
+        set {
+            guard newValue != showFlow else { return }
+            debugView = newValue ? .flow : .off
+        }
+    }
+    @Published var keepANEWarm: Bool = false {
+        didSet {
+            guard oldValue != keepANEWarm else { return }
+            defaults.set(keepANEWarm, forKey: Self.keepANEWarmDefaultsKey)
+            session?.setKeepANEWarm(keepANEWarm)
+        }
+    }
+    @Published private(set) var lastDumpURL: URL?
+    @Published private(set) var dumpStatus: String?
+    @Published private var isCapturingFrameDump = false
+    var onOpenDumpInspector: ((URL?) -> Void)?
     @Published private(set) var startStopShortcut: KeyShortcut {
         didSet { defaults.set(try? JSONEncoder().encode(startStopShortcut), forKey: "startStopShortcut") }
     }
@@ -165,11 +289,21 @@ final class AppModel: ObservableObject {
         // JSON null records that the user cleared the shortcut.
         didSet { defaults.set(try? JSONEncoder().encode(toggleHUDShortcut), forKey: "toggleHUDShortcut") }
     }
+    @Published private(set) var dumpShortcut: KeyShortcut? {
+        didSet {
+            defaults.set(dumpShortcut.flatMap { try? JSONEncoder().encode($0) },
+                         forKey: Self.dumpShortcutDefaultsKey)
+        }
+    }
     @Published var hotkeyWarning: String?
     @Published var shortcutConflictMessage: String?
     @Published var isRecordingShortcut = false {
         didSet {
-            if !isRecordingShortcut { shortcutConflictMessage = nil }
+            if isRecordingShortcut {
+                cancelAutoStart()
+            } else {
+                shortcutConflictMessage = nil
+            }
         }
     }
     let telemetry = TelemetryModel()
@@ -177,7 +311,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var apps: [TargetApp] = []
     @Published private(set) var displays: [TargetDisplay] = []
     @Published private(set) var running = false {
-        didSet { updateTargetPolling() }
+        didSet {
+            if running { cancelAutoStart() }
+            updateTargetPolling()
+        }
     }
     var settingsVisible = false {
         didSet {
@@ -191,14 +328,17 @@ final class AppModel: ObservableObject {
             updateTargetPolling()
         }
     }
-    @Published private(set) var busy = false
+    @Published private(set) var busy = false {
+        didSet { if busy { cancelAutoStart() } }
+    }
     @Published private(set) var status = "Idle"
     @Published private(set) var statusKind: StatusKind = .idle
     @Published private(set) var needsPermission = false
 
     private var session: Session?
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         targetKind = TargetKind(rawValue: defaults.string(forKey: "targetKind") ?? "") ?? .app
         selectedApp = defaults.string(forKey: "selectedApp") ?? ""
         selectedDisplay = CGDirectDisplayID(defaults.integer(forKey: "selectedDisplay"))
@@ -206,18 +346,25 @@ final class AppModel: ObservableObject {
             content: ContentType(rawValue: defaults.string(forKey: "content") ?? "") ?? .games,
             mode: Mode(rawValue: defaults.integer(forKey: "mode")) ?? .auto,
             engine: Engine(rawValue: defaults.string(forKey: "engine") ?? "") ?? .neural,
-            halfResolution: defaults.bool(forKey: "halfResolution")
+            halfResolution: defaults.bool(forKey: "halfResolution"),
+            renderScale: defaults.string(forKey: Self.renderScaleDefaultsKey).flatMap(RenderScale.init(rawValue:))
         )
         self.defaultProfile = defaultProfile
         mode = defaultProfile.mode
         content = defaultProfile.content
         engine = defaultProfile.engine
         halfResolution = defaultProfile.halfResolution
+        profileRenderScale = defaultProfile.renderScale
 
         let decoder = JSONDecoder()
-        appProfiles = defaults.data(forKey: "appProfiles")
+        let savedProfiles = defaults.data(forKey: "appProfiles")
             .flatMap { try? decoder.decode([String: LossyAppProfile].self, from: $0) }?
             .compactMapValues(\.profile) ?? [:]
+        appProfiles = savedProfiles
+        let savedAutoStartApps = defaults.stringArray(forKey: Self.autoStartAppsDefaultsKey)
+        autoStartKeys = Set(savedAutoStartApps ?? savedProfiles.compactMap { key, profile in
+            profile.autoStart ? key : nil
+        })
         perAppProfilesEnabled = defaults.object(forKey: "perAppProfilesEnabled") as? Bool ?? true
         startStopShortcut = defaults.data(forKey: "startStopShortcut")
             .flatMap { try? decoder.decode(KeyShortcut.self, from: $0) } ?? .defaultStartStop
@@ -230,16 +377,25 @@ final class AppModel: ObservableObject {
         } else {
             toggleHUDShortcut = .defaultToggleHUD
         }
+        dumpShortcut = defaults.data(forKey: Self.dumpShortcutDefaultsKey)
+            .flatMap { try? decoder.decode(KeyShortcut.self, from: $0) }
 
         showHUD = defaults.object(forKey: "showHUD") as? Bool ?? true
+        hdrMode = defaults.string(forKey: "midframe.hdrMode").flatMap(HDRMode.init(rawValue:)) ?? .auto
         hudStyle = HUDStyle(rawValue: defaults.string(forKey: "hudStyle") ?? "") ?? .compact
         hudCorner = HUDCorner(rawValue: defaults.string(forKey: "hudCorner") ?? "") ?? .topLeft
-        showFlow = defaults.bool(forKey: "showFlow")
+        keepANEWarm = defaults.bool(forKey: Self.keepANEWarmDefaultsKey)
+        if savedAutoStartApps == nil { saveAutoStartKeys() }
         if startStopShortcut == toggleHUDShortcut {
             toggleHUDShortcut = nil
             defaults.set(try? JSONEncoder().encode(toggleHUDShortcut), forKey: "toggleHUDShortcut")
         }
+        if let dumpShortcut, dumpShortcut == startStopShortcut || dumpShortcut == toggleHUDShortcut {
+            self.dumpShortcut = nil
+            defaults.removeObject(forKey: Self.dumpShortcutDefaultsKey)
+        }
         loadCurrentProfile()
+        refreshLaunchAtLoginStatus()
 
         // Refresh rates and arrangement shown in the display list change with System Settings.
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
@@ -252,6 +408,51 @@ final class AppModel: ObservableObject {
 
     var canStart: Bool {
         !busy && !needsPermission && (targetKind == .display ? !displays.isEmpty : !selectedApp.isEmpty)
+    }
+
+    // MARK: Launch at login
+
+    var canSetLaunchAtLogin: Bool {
+        Bundle.main.bundleURL.pathExtension.lowercased() == "app" && Bundle.main.bundleIdentifier != nil
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        guard canSetLaunchAtLogin, enabled != launchAtLogin else { return }
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            refreshLaunchAtLoginStatus()
+            if launchAtLogin != enabled {
+                let action = enabled ? "enable" : "disable"
+                launchAtLoginStatusNote = "Couldn’t \(action) Launch at Login. \(error.localizedDescription)"
+            }
+            return
+        }
+        refreshLaunchAtLoginStatus()
+    }
+
+    func refreshLaunchAtLoginStatus() {
+        guard canSetLaunchAtLogin else {
+            launchAtLogin = false
+            launchAtLoginStatusNote = "Launch at Login is available when you run Midframe.app."
+            return
+        }
+        let serviceStatus = SMAppService.mainApp.status
+        launchAtLogin = serviceStatus == .enabled || serviceStatus == .requiresApproval
+        switch serviceStatus {
+        case .enabled, .notRegistered:
+            launchAtLoginStatusNote = nil
+        case .requiresApproval:
+            launchAtLoginStatusNote = "Approve Midframe in System Settings → General → Login Items."
+        case .notFound:
+            launchAtLoginStatusNote = "macOS couldn’t find Midframe’s login item."
+        @unknown default:
+            launchAtLoginStatusNote = "macOS couldn’t determine Midframe’s login item status."
+        }
     }
 
     // MARK: Profiles
@@ -271,7 +472,8 @@ final class AppModel: ObservableObject {
     }
 
     private var currentProfile: AppProfile {
-        AppProfile(content: content, mode: mode, engine: engine, halfResolution: halfResolution)
+        AppProfile(content: content, mode: mode, engine: engine,
+                   halfResolution: halfResolution, renderScale: profileRenderScale)
     }
 
     func resetCurrentProfile() {
@@ -296,8 +498,12 @@ final class AppModel: ObservableObject {
         }
         let savedProfile = key.flatMap { appProfiles[$0] }
         hasSavedProfileForCurrentTarget = perAppProfilesEnabled && savedProfile != nil
+        let autoStart = targetKind == .app && autoStartKeys.contains(selectedApp)
+        if autoStartForSelectedApp != autoStart { autoStartForSelectedApp = autoStart }
         guard runningTarget == nil || key == runningProfileKey else { return }
-        let profile = (perAppProfilesEnabled ? savedProfile : nil) ?? defaultProfile
+        var profile = (perAppProfilesEnabled ? savedProfile : nil) ?? defaultProfile
+        // Only capture settings affect the running session.
+        profile.autoStart = false
         guard profile != currentProfile else { return }
 
         applyingProfile = true
@@ -305,6 +511,7 @@ final class AppModel: ObservableObject {
         if mode != profile.mode { mode = profile.mode }
         if engine != profile.engine { engine = profile.engine }
         if halfResolution != profile.halfResolution { halfResolution = profile.halfResolution }
+        if profileRenderScale != profile.renderScale { profileRenderScale = profile.renderScale }
         applyingProfile = false
         if running && key == runningProfileKey {
             scheduleRestart()
@@ -318,7 +525,9 @@ final class AppModel: ObservableObject {
         let profile = currentProfile
         let key = runningTarget == nil ? currentProfileKey : runningProfileKey
         if perAppProfilesEnabled, let key {
-            appProfiles[key] = profile
+            var savedProfile = profile
+            savedProfile.autoStart = autoStartKeys.contains(key)
+            appProfiles[key] = savedProfile
             saveProfiles()
         }
         hasSavedProfileForCurrentTarget = perAppProfilesEnabled && currentProfileKey.flatMap { appProfiles[$0] } != nil
@@ -327,7 +536,86 @@ final class AppModel: ObservableObject {
         defaults.set(profile.mode.rawValue, forKey: "mode")
         defaults.set(profile.engine.rawValue, forKey: "engine")
         defaults.set(profile.halfResolution, forKey: "halfResolution")
+        defaults.set(profile.renderScale?.rawValue, forKey: Self.renderScaleDefaultsKey)
         scheduleRestart()
+    }
+
+    // MARK: App auto-start
+
+    private func saveAutoStartKeys() {
+        defaults.set(autoStartKeys.sorted(), forKey: Self.autoStartAppsDefaultsKey)
+    }
+
+    func startAutoAttachMonitoring() {
+        guard autoAttachObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        let launchObserver = center.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            MainActor.assumeIsolated {
+                self?.scheduleAutoStart(for: app)
+            }
+        }
+        let terminationObserver = center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            MainActor.assumeIsolated {
+                guard let self, self.autoStartTask?.pid == app.processIdentifier else { return }
+                self.cancelAutoStart()
+            }
+        }
+        autoAttachObservers = [launchObserver, terminationObserver]
+    }
+
+    func stopAutoAttachMonitoring() {
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in autoAttachObservers { center.removeObserver(observer) }
+        autoAttachObservers.removeAll()
+        cancelAutoStart()
+    }
+
+    private func cancelAutoStart() {
+        autoStartTask?.task.cancel()
+        autoStartTask = nil
+    }
+
+    private var canAutoStart: Bool { !running && !busy && !isRecordingShortcut }
+
+    private func scheduleAutoStart(for app: NSRunningApplication) {
+        let keys = [app.bundleIdentifier, app.localizedName.map { "name:" + $0 }].compactMap { $0 }
+        guard canAutoStart, !app.isTerminated, keys.contains(where: autoStartKeys.contains) else { return }
+
+        cancelAutoStart()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let matchedKey = await self.waitForAutoStartTarget(app, keys: keys)
+            guard !Task.isCancelled else { return }
+            self.autoStartTask = nil
+            guard let matchedKey, self.canAutoStart, !app.isTerminated else { return }
+            self.targetKind = .app
+            self.selectedApp = matchedKey
+            await self.start()
+        }
+        autoStartTask = (app.processIdentifier, task)
+    }
+
+    private func waitForAutoStartTarget(_ app: NSRunningApplication, keys: [String]) async -> String? {
+        let pid = app.processIdentifier
+        for delay in [1.5, 1.5, 3.0, 6.0, 8.0] {
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, canAutoStart, !app.isTerminated,
+                  keys.contains(where: autoStartKeys.contains) else { return nil }
+            await refreshTargets()
+            guard !Task.isCancelled, canAutoStart, !app.isTerminated else { return nil }
+            if !needsPermission, let target = apps.first(where: {
+                $0.pid == pid && keys.contains($0.key) && autoStartKeys.contains($0.key)
+            }) {
+                return target.key
+            }
+        }
+        return nil
     }
 
     // MARK: HUD and shortcuts
@@ -338,6 +626,10 @@ final class AppModel: ObservableObject {
     func setStartStopShortcut(_ shortcut: KeyShortcut) -> Bool {
         guard shortcut != toggleHUDShortcut else {
             shortcutConflictMessage = "That shortcut is already assigned to Toggle HUD."
+            return false
+        }
+        guard shortcut != dumpShortcut else {
+            shortcutConflictMessage = "That shortcut is already assigned to Capture frame dump."
             return false
         }
         shortcutConflictMessage = nil
@@ -351,13 +643,35 @@ final class AppModel: ObservableObject {
             shortcutConflictMessage = "That shortcut is already assigned to Start / Stop."
             return false
         }
+        if let shortcut, shortcut == dumpShortcut {
+            shortcutConflictMessage = "That shortcut is already assigned to Capture frame dump."
+            return false
+        }
         shortcutConflictMessage = nil
         if toggleHUDShortcut != shortcut { toggleHUDShortcut = shortcut }
         return true
     }
 
+    @discardableResult
+    func setDumpShortcut(_ shortcut: KeyShortcut?) -> Bool {
+        if let shortcut {
+            if shortcut == startStopShortcut {
+                shortcutConflictMessage = "That shortcut is already assigned to Start / Stop."
+                return false
+            }
+            if shortcut == toggleHUDShortcut {
+                shortcutConflictMessage = "That shortcut is already assigned to Toggle HUD."
+                return false
+            }
+        }
+        shortcutConflictMessage = nil
+        if dumpShortcut != shortcut { dumpShortcut = shortcut }
+        return true
+    }
+
     func resetShortcuts() {
         hotkeyWarning = nil
+        setDumpShortcut(nil)
         if toggleHUDShortcut == .defaultStartStop { toggleHUDShortcut = nil }
         setStartStopShortcut(.defaultStartStop)
         setToggleHUDShortcut(.defaultToggleHUD)
@@ -385,6 +699,30 @@ final class AppModel: ObservableObject {
     var shouldPollTargets: Bool { (settingsVisible || popoverVisible) && !running }
     var currentTargetApp: TargetApp? { apps.first { $0.key == selectedApp } }
     var currentTargetDisplay: TargetDisplay? { displays.first { $0.displayID == selectedDisplay } }
+
+    private var isCurrentTargetRetina: Bool {
+        if let sessionTargetIsRetina { return sessionTargetIsRetina }
+
+        let scale: CGFloat?
+        switch targetKind {
+        case .app:
+            let app = currentTargetApp
+            let windowID = selectedWindow == 0 ? app?.preferredWindowID : selectedWindow
+            scale = app?.windows.first { $0.windowID == windowID }?.backingScaleFactor
+        case .display:
+            scale = currentTargetDisplay?.backingScaleFactor
+        }
+        return isRetina(backingScaleFactor: scale)
+    }
+
+    private func isRetina(backingScaleFactor: CGFloat?) -> Bool {
+        (backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0) >= 2.0
+    }
+
+    private func screen(forWindowFrame frame: CGRect) -> NSScreen? {
+        let cocoaFrame = Targeting.cocoaRect(fromCG: frame)
+        return NSScreen.screens.first { $0.frame.intersects(cocoaFrame) }
+    }
 
     private func updateTargetPolling() {
         guard shouldPollTargets else {
@@ -447,7 +785,11 @@ final class AppModel: ObservableObject {
                         ($0.isOnScreen ? 0 : 1, -$0.frame.width * $0.frame.height, $0.windowID)
                             < ($1.isOnScreen ? 0 : 1, -$1.frame.width * $1.frame.height, $1.windowID)
                     }
-                    .map { TargetWindow(windowID: $0.windowID, title: $0.title ?? "", size: $0.frame.size, onScreen: $0.isOnScreen) }
+                    .map {
+                        TargetWindow(windowID: $0.windowID, title: $0.title ?? "", size: $0.frame.size,
+                                     onScreen: $0.isOnScreen,
+                                     backingScaleFactor: screen(forWindowFrame: $0.frame)?.backingScaleFactor)
+                    }
                 let pid = v.app.processID
                 let icon: NSImage?
                 if let previous = previousApps[key], previous.pid == pid {
@@ -456,7 +798,8 @@ final class AppModel: ObservableObject {
                     icon = NSRunningApplication(processIdentifier: pid)?.icon?.copy() as? NSImage
                     icon?.size = NSSize(width: 16, height: 16)
                 }
-                return TargetApp(key: key, name: Targeting.appName(v.app), pid: pid, windows: wins, icon: icon)
+                return TargetApp(key: key, name: Targeting.appName(v.app), pid: pid, windows: wins,
+                                 preferredWindowID: Targeting.preferredWindow(v.windows)?.windowID, icon: icon)
             }
             .sorted {
                 let order = $0.name.localizedCaseInsensitiveCompare($1.name)
@@ -472,7 +815,8 @@ final class AppModel: ObservableObject {
                 let screen = Targeting.screen(for: d)
                 return TargetDisplay(displayID: d.displayID, name: screen?.localizedName ?? "Display \(d.displayID)",
                                      size: CGSize(width: d.width, height: d.height),
-                                     hz: screen?.maximumFramesPerSecond ?? 60)
+                                     hz: screen?.maximumFramesPerSecond ?? 60,
+                                     backingScaleFactor: screen?.backingScaleFactor)
             }
             if newDisplays != displays { displays = newDisplays }
             if currentTargetDisplay == nil {
@@ -494,6 +838,48 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: Session control
+
+    var canCaptureFrameDump: Bool {
+        running && !busy && !isCapturingFrameDump && currentProfile.mode.rawValue != 1
+    }
+
+    func captureFrameDump() {
+        guard canCaptureFrameDump, let activeSession = session else { return }
+        isCapturingFrameDump = true
+        dumpStatus = "Capturing frame dump…"
+        activeSession.requestDump(to: Self.defaultDumpDirectory) { [weak self, weak activeSession] result in
+            Task { @MainActor in
+                guard let self, let activeSession, self.session === activeSession else { return }
+                self.isCapturingFrameDump = false
+                switch result {
+                case .success(let url):
+                    self.lastDumpURL = url.resolvingSymlinksInPath()
+                    self.dumpStatus = "Saved frame dump"
+                case .failure(let error):
+                    self.dumpStatus = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func revealLastDump() {
+        guard let lastDumpURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([lastDumpURL])
+    }
+
+    func openDumpInspector() {
+        openDumpInspector(selecting: nil)
+    }
+
+    func openDumpInspector(selecting url: URL? = nil) {
+        onOpenDumpInspector?(url ?? lastDumpURL)
+    }
+
+    func frameDumpDidDelete(_ url: URL) {
+        guard lastDumpURL?.path == url.path else { return }
+        lastDumpURL = nil
+        if dumpStatus == "Saved frame dump" { dumpStatus = nil }
+    }
 
     private func updateStatus(_ kind: StatusKind, _ message: String) {
         if statusKind != kind { statusKind = kind }
@@ -541,8 +927,7 @@ final class AppModel: ObservableObject {
         options.multiplier = profile.mode.rawValue
         options.content = profile.content
         options.engine = profile.engine
-        // Games always run at native resolution.
-        options.renderScale = (profile.halfResolution && profile.content != .games) ? 0.5 : 1.0
+        options.hdrMode = hdrMode
 
         do {
             let target = try await Targeting.resolve(spec)
@@ -551,10 +936,17 @@ final class AppModel: ObservableObject {
                case .display(let display, _) = target, display.displayID != expectedID {
                 throw FGError("The selected display is no longer available")
             }
+            let targetScreen: NSScreen? = switch target {
+            case .window(let window): screen(forWindowFrame: window.frame)
+            case .display(_, let displayScreen): displayScreen
+            }
+            let targetIsRetina = isRetina(backingScaleFactor: targetScreen?.backingScaleFactor)
+            options.renderScale = profile.effectiveRenderScale(isRetina: targetIsRetina).factor
             options.showHUD = showHUD
             options.hudStyle = hudStyle
             options.hudCorner = hudCorner
-            options.debugFlow = showFlow
+            options.debugView = debugView
+            options.keepANEWarm = keepANEWarm
             let s = try Session(target: target, options: options)
             s.onStats = { [weak self, weak s] snap in
                 guard let self, let s, self.session === s else { return }
@@ -578,6 +970,7 @@ final class AppModel: ObservableObject {
                 throw error
             }
             guard generation == sessionGeneration, session === s else { return }
+            sessionTargetIsRetina = targetIsRetina
             running = true
             updateStatus(.running, "Running on \(s.targetDescription) · \(profile.content.label) · \(profile.mode.label) · \(profile.engine.label)")
         } catch {
@@ -611,7 +1004,10 @@ final class AppModel: ObservableObject {
     private func finishSession(_ kind: StatusKind, status: String) {
         runningTarget = nil
         runningProfileKey = nil
+        sessionTargetIsRetina = nil
         running = false
+        isCapturingFrameDump = false
+        dumpStatus = nil
         clearTelemetry()
         updateStatus(kind, status)
         loadCurrentProfile()

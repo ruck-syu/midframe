@@ -30,8 +30,8 @@ struct SettingsView: View {
         var subtitle: String {
             switch self {
             case .general: "Choose what Midframe captures and how it generates frames."
-            case .display: "Choose where the HUD appears and what it shows."
-            case .shortcuts: "Set global shortcuts for frame generation and the HUD."
+            case .display: "Set up the on-screen HUD and HDR output."
+            case .shortcuts: "Set global shortcuts for frame generation, the HUD, and frame dumps."
             }
         }
     }
@@ -136,9 +136,16 @@ struct SettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Capture target")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        Text("Capture target")
+                        if model.targetKind == .app && model.autoStartForSelectedApp {
+                            Image(systemName: "bolt.fill")
+                                .accessibilityLabel("Auto-start on launch")
+                                .help("Auto-start when app launches")
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                     Text(targetTitle)
                         .font(.callout.weight(.medium))
                         .lineLimit(1)
@@ -342,6 +349,17 @@ struct SettingsView: View {
                     }
                 }
 
+                if model.targetKind == .app {
+                    rowDivider
+                    settingsRow {
+                        Toggle("Auto-start when app launches", isOn: $model.autoStartForSelectedApp)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .disabled(model.selectedApp.isEmpty)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+
                 rowDivider
 
                 settingsRow {
@@ -388,20 +406,64 @@ struct SettingsView: View {
                 rowDivider
 
                 settingsRow {
-                    Toggle(isOn: $model.halfResolution) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent("Resolution Scale") {
+                            Picker("Resolution Scale", selection: $model.renderScale) {
+                                ForEach(RenderScale.allCases) { scale in
+                                    Text(scale.label).tag(scale)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .labelsHidden()
+                            .controlSize(.small)
+                        }
+                        Text(model.content == .games
+                             ? "On Retina, 75% renders 44% fewer pixels. Try 67% for demanding games."
+                             : "Lower scales reduce GPU load with a softer image.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 3)
+                }
+
+                rowDivider
+
+                settingsRow {
+                    Toggle(isOn: $model.keepANEWarm) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Half resolution")
-                            Text(model.content == .games
-                                 ? "Games use native resolution."
-                                 : "Reduces GPU load with a softer image.")
+                            Text("Keep Neural Engine warm (Games, plugged in)")
+                            Text("Reduces inference latency in 30 fps games. Pauses on battery or under thermal pressure.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     .toggleStyle(.switch)
                     .controlSize(.small)
-                    .disabled(model.content == .games)
                     .padding(.vertical, 3)
+                }
+            }
+
+            settingsSection("Application") {
+                settingsRow {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Launch at Login", isOn: Binding(
+                            get: { model.launchAtLogin },
+                            set: model.setLaunchAtLogin
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .disabled(!model.canSetLaunchAtLogin)
+
+                        if let note = model.launchAtLoginStatusNote {
+                            Text(note)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
@@ -591,16 +653,61 @@ struct SettingsView: View {
                         }
                     }
                 }
+            }
+
+            settingsSection("Display") {
+                settingsRow {
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent("HDR / EDR") {
+                            segmentedPicker("HDR / EDR", selection: $model.hdrMode) {
+                                ForEach(HDRMode.allCases) { mode in Text(mode.label).tag(mode) }
+                            }
+                        }
+                        Text("Preserves 10-bit HDR highlights on XDR displays. Auto enables HDR only on HDR-capable screens.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            settingsSection("Diagnostics") {
+                settingsRow {
+                    LabeledContent("Debug Overlay") {
+                        Picker("Debug Overlay", selection: $model.debugView) {
+                            ForEach(DebugView.allCases) { view in Text(view.label).tag(view) }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .controlSize(.small)
+                    }
+                }
 
                 rowDivider
 
                 settingsRow {
-                    LabeledContent("Diagnostics") {
-                        Toggle("Tint by motion (debug)", isOn: $model.showFlow)
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-                            .help("Colors the overlay to show detected motion.")
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Button("Capture Frame Dump", action: model.captureFrameDump)
+                                .settingsButtonStyle()
+                                .disabled(!model.canCaptureFrameDump)
+                            if model.lastDumpURL != nil {
+                                Button("Reveal in Finder", action: model.revealLastDump)
+                                    .settingsButtonStyle()
+                            }
+                            Button("Inspect Dumps…", action: model.openDumpInspector)
+                                .settingsButtonStyle()
+                        }
+                        .controlSize(.small)
+
+                        if let status = model.dumpStatus {
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
@@ -629,6 +736,19 @@ struct SettingsView: View {
                                              conflictMessage: $model.shortcutConflictMessage,
                                              onRecord: { model.setToggleHUDShortcut($0) },
                                              onClear: { model.setToggleHUDShortcut(nil) })
+                    }
+                }
+
+                rowDivider
+
+                settingsRow {
+                    LabeledContent("Capture frame dump") {
+                        ShortcutRecorderView(actionName: "Capture frame dump",
+                                             shortcut: model.dumpShortcut, allowClear: true,
+                                             isRecordingGlobally: $model.isRecordingShortcut,
+                                             conflictMessage: $model.shortcutConflictMessage,
+                                             onRecord: { model.setDumpShortcut($0) },
+                                             onClear: { model.setDumpShortcut(nil) })
                     }
                 }
             }

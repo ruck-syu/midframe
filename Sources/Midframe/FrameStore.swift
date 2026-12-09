@@ -89,7 +89,13 @@ final class FrameStore {
             base = sorted[sorted.count / 4]
         }
         let recent = recentIntervals.suffix(8).sorted()
-        let game = recent.isEmpty ? interval : recent[recent.count / 2]
+        let median = recent.isEmpty ? interval : recent[recent.count / 2]
+        var game = median
+        if recent.count >= 6 {
+            let p75 = recent[(recent.count * 3) / 4]
+            // Follow common slower frames while excluding doubled gaps from dropped frames.
+            if p75 > median * 1.12, p75 < median * 2.0 - 1e-9 { game = p75 }
+        }
         return (interval, readyLatency, base, game)
     }
 

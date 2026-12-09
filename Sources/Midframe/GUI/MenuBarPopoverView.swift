@@ -43,7 +43,8 @@ struct MenuBarPopoverView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
+        let scale = model.renderScale
+        return HStack(spacing: 8) {
             Image(systemName: "square.stack.3d.forward.dottedline")
                 .font(.system(size: 18, weight: .medium))
                 .accessibilityHidden(true)
@@ -54,6 +55,11 @@ struct MenuBarPopoverView: View {
             statusPill
                 .lineLimit(1)
                 .fixedSize()
+            if scale != .native {
+                infoPill("\(scale.shortLabel)", symbol: "arrow.up.left.and.arrow.down.right")
+                    .accessibilityLabel("Resolution Scale, \(scale.label)")
+                    .help("Resolution Scale: \(scale.label)")
+            }
             Spacer(minLength: 0)
             iconButton("Settings…", symbol: "gearshape", action: openSettings)
             iconButton("Quit Midframe", symbol: "power", action: quit)
@@ -131,20 +137,34 @@ struct MenuBarPopoverView: View {
                     }
                     .pickerStyle(.menu)
                 }
-                if model.hasSavedProfileForCurrentTarget {
-                    Label("Saved profile", systemImage: "bookmark.fill")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .menuBarGlassPill()
+                let showsAutoStart = model.targetKind == .app && model.autoStartForSelectedApp
+                if model.hasSavedProfileForCurrentTarget || showsAutoStart {
+                    HStack(spacing: 6) {
+                        if model.hasSavedProfileForCurrentTarget {
+                            infoPill("Saved profile", symbol: "bookmark.fill")
+                        }
+                        if showsAutoStart {
+                            infoPill("Auto", symbol: "bolt.fill")
+                                .accessibilityLabel("Auto-start on launch")
+                                .help("Auto-start when app launches")
+                        }
+                    }
                 }
             }
             .controlSize(.small)
             .disabled(model.running || model.busy)
         }
+    }
+
+    private func infoPill(_ title: LocalizedStringKey, symbol: String) -> some View {
+        Label(title, systemImage: symbol)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .menuBarGlassPill()
     }
 
     private var appPicker: some View {
@@ -225,6 +245,31 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .fixedSize()
+            }
+
+            HStack(spacing: 8) {
+                if model.running {
+                    Button("Dump Frame", action: model.captureFrameDump)
+                        .menuBarGlassButton(fallback: .bordered)
+                        .disabled(!model.canCaptureFrameDump)
+                        .fixedSize()
+                }
+                if model.lastDumpURL != nil {
+                    Button("Reveal Dump", action: model.revealLastDump)
+                        .buttonStyle(.borderless)
+                        .fixedSize()
+                }
+                Button("Inspect", action: model.openDumpInspector)
+                    .buttonStyle(.borderless)
+                    .fixedSize()
+                Spacer(minLength: 0)
+                if let status = model.dumpStatus {
+                    Text(status)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help(status)
+                }
             }
         }
         .font(.caption)
@@ -367,11 +412,16 @@ private struct MenuBarTelemetryCard: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
-                    FrameRateSparkline(output: telemetry.recentOutputFPS, source: telemetry.recentSourceFPS)
-                        .frame(width: 84, height: 27)
-                        .accessibilityHidden(true)
+                    VStack(alignment: .trailing, spacing: 4) {
+                        if let reason = stats?.powerThrottle {
+                            powerThrottlePill(reason)
+                        }
+                        FrameRateSparkline(output: telemetry.recentOutputFPS, source: telemetry.recentSourceFPS)
+                            .frame(width: 84, height: 27)
+                            .accessibilityHidden(true)
+                    }
                 }
-                .frame(height: 34)
+                .frame(minHeight: 34)
 
                 HStack(spacing: 6) {
                     metric("Latency", value: latency > 0 ? String(format: "%.0f ms", latency) : "—")
@@ -428,6 +478,23 @@ private struct MenuBarTelemetryCard: View {
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
         .accessibilityElement(children: .combine)
+    }
+
+    private func powerThrottlePill(_ reason: String) -> some View {
+        Label {
+            Text(reason)
+        } icon: {
+            Image(systemName: reason == "Thermal" ? "thermometer.medium" : "bolt.badge.clock")
+                .foregroundStyle(.orange)
+        }
+        .font(.caption2.weight(.medium))
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .menuBarGlassPill(tint: .orange.opacity(0.16))
+        .accessibilityLabel("Efficiency protection active. \(reason)")
+        .help("Efficiency protection is active")
     }
 
     private func audioDelayPill(_ delay: Double) -> some View {

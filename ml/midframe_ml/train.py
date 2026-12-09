@@ -42,12 +42,18 @@ from .student import MidNet, count_params, synthesize
 class Triplets(Dataset):
     """Yields the three JPEGs of a triplet as raw bytes; decoding/augmentation run on the device."""
 
-    def __init__(self, root: Path, split: str, contents: set[str] | None = None):
+    def __init__(self, root: Path, split: str, contents: set[str] | None = None,
+                 manifest: str | Path = "manifest.jsonl"):
+        def normalize(content: str) -> str:
+            return "game" if content == "games" else content
+
         self.root = root
-        rows = [json.loads(l) for l in (root / "manifest.jsonl").read_text().splitlines() if l.strip()]
-        self.rows = [r for r in rows if r["split"] == split and (not contents or r["content"] in contents)]
+        path = root / manifest
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        wanted = {normalize(content) for content in contents} if contents else set()
+        self.rows = [r for r in rows if r["split"] == split and (not wanted or normalize(r["content"]) in wanted)]
         if not self.rows:
-            raise SystemExit(f"no {split} triplets in {root}")
+            raise SystemExit(f"no {split} triplets in {path}")
 
     def __len__(self):
         return len(self.rows)
@@ -105,6 +111,10 @@ def charbonnier(x, y, eps=1e-3):
     return torch.sqrt((x - y) ** 2 + eps * eps).mean()
 
 
+def _confidence_target(err):
+    return 1.0 - ((err - 0.015).clamp(min=0.0) / 0.135).clamp(0.0, 1.0)
+
+
 def laplacian_loss(x, y, levels=4):
     loss = 0.0
     for _ in range(levels):
@@ -119,6 +129,38 @@ def laplacian_loss(x, y, levels=4):
 
 def psnr(x, y):
     return (10 * torch.log10(1.0 / F.mse_loss(x.clamp(0, 1), y).clamp_min(1e-10))).item()
+
+
+def _teacher_targets(teacher, x0, xm, x1, t, real, teacher_rows, *, amp, amp_dtype):
+    a = x0[teacher_rows]
+    if a.shape[0] == 0:
+        return xm, None
+
+    inputs = (a, x1[teacher_rows], t[teacher_rows])
+    with torch.autocast(device_type=x0.device.type, dtype=amp_dtype, enabled=amp):
+        t_flow, t_mask, t_img = teacher(*inputs)
+    t_flow, t_mask, t_img = t_flow.float(), t_mask.float(), t_img.float()
+    if not (torch.isfinite(t_flow).all() and torch.isfinite(t_img).all()):
+        t_flow, t_mask, t_img = teacher(*inputs)  # rare: redo at full precision
+
+    target = torch.where(real[teacher_rows].view(-1, 1, 1, 1), xm[teacher_rows], t_img)
+    if a.shape[0] != x0.shape[0]:
+        target_rows = target
+        target = xm.clone()
+        target[teacher_rows] = target_rows
+    return target, (t_flow, t_mask, t_img)
+
+
+def _teacher_matching_losses(fields, flow_up, mask_up, teacher_rows, distill):
+    if fields is None:
+        zero = flow_up.new_zeros(())
+        return zero, zero
+
+    t_flow, t_mask, _ = fields
+    count = t_flow.shape[0]
+    loss_flow = (flow_up[teacher_rows] - t_flow).abs().mean((1, 2, 3)).sum() / count * 0.01 * distill
+    loss_mask = (mask_up[teacher_rows] - t_mask).abs().mean((1, 2, 3)).sum() / count * 0.01 * distill
+    return loss_flow, loss_mask
 
 
 # ----------------------------------------------------------------------------- training
@@ -155,6 +197,7 @@ def evaluate(student, teacher, loader, device, max_batches=40):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", type=Path, default=Path("data/triplets"))
+    ap.add_argument("--manifest", default="manifest.jsonl", help="JSONL manifest relative to --data")
     ap.add_argument("--teacher", type=Path, default=Path("third_party/rife425/flownet.pkl"))
     ap.add_argument("--run", type=Path, required=True)
     ap.add_argument("--steps", type=int, default=100_000)
@@ -167,6 +210,7 @@ def main():
     ap.add_argument("--init", type=Path, help="start from this checkpoint (fine-tuning)")
     ap.add_argument("--widths", default="24,48,96,128,160",
                     help="MidNet channel widths per level (base: 24,48,96,128,160; M: 32,64,128,176,224)")
+    ap.add_argument("--confidence-head", action="store_true", help="learn per-pixel synthesis confidence")
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--save-every", type=int, default=500)
@@ -184,18 +228,28 @@ def main():
 
     if device.type != "cuda":
         a.workers = 0   # macOS spawns DataLoader workers (slow/fragile); decoding is cheap at smoke-test size
-    train_ds = Triplets(a.data, "train", contents)
-    val_ds = Triplets(a.data, "val", contents)
+    train_ds = Triplets(a.data, "train", contents, manifest=a.manifest)
+    val_ds = Triplets(a.data, "val", contents, manifest=a.manifest)
     loader = DataLoader(train_ds, batch_size=a.batch, shuffle=True, num_workers=a.workers, collate_fn=collate,
-                        drop_last=True, persistent_workers=a.workers > 0)
+                        drop_last=len(train_ds) >= a.batch, persistent_workers=a.workers > 0)
     # A fixed, evenly spread validation subset so scores are comparable across runs.
     val_idx = list(range(0, len(val_ds), max(1, len(val_ds) // 40)))[:40]
     val_loader = DataLoader(torch.utils.data.Subset(val_ds, val_idx), batch_size=1, collate_fn=collate)
 
     widths = tuple(int(w) for w in a.widths.split(","))
-    student = MidNet(widths).to(device)
-    if a.init:
-        student.load_state_dict(torch.load(a.init, map_location="cpu", weights_only=True)["student"])
+    resume = a.run / "last.pt"
+    resuming = resume.exists()
+    checkpoint = resume if resuming else a.init
+    ck = torch.load(checkpoint, map_location="cpu", weights_only=not resuming) if checkpoint else None
+    confidence_head = a.confidence_head
+    if ck is not None:
+        if resuming and tuple(ck.get("widths", widths)) != widths:
+            raise SystemExit(f"checkpoint was trained with widths {ck['widths']}, not {widths}")
+        student_state = ck["student"]
+        confidence_head = confidence_head or bool(ck.get("confidence_head")) or student_state["head.weight"].shape[0] == 6
+    student = MidNet(widths, confidence_head=confidence_head).to(device)
+    if ck is not None:
+        student.load_compatible_state_dict(student_state)
     teacher = RIFETeacher(a.teacher).to(device)
     opt = torch.optim.AdamW(student.parameters(), lr=a.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.LambdaLR(
@@ -208,19 +262,28 @@ def main():
     scaler = torch.amp.GradScaler("cuda", enabled=amp and amp_dtype == torch.float16)
 
     best, step = -1.0, 0
-    resume = a.run / "last.pt"
-    if resume.exists():
-        ck = torch.load(resume, map_location="cpu", weights_only=False)
-        if tuple(ck.get("widths", widths)) != widths:
-            raise SystemExit(f"checkpoint was trained with widths {ck['widths']}, not {widths}")
-        student.load_state_dict(ck["student"])
+    if resuming:
         if "opt" in ck:
             opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"]); scaler.load_state_dict(ck["scaler"])
+            if student.confidence_head and student_state["head.weight"].shape[0] == 5:
+                # Retain the old moments and step. Start the new channel with zero first moment
+                # and the mean second moment to avoid an inflated update at the inherited step.
+                for param in (student.head.weight, student.head.bias):
+                    moments = opt.state[param]
+                    for name, value in moments.items():
+                        if torch.is_tensor(value) and value.shape == param[:5].shape:
+                            new_channel = (
+                                value.mean(dim=0, keepdim=True) if name == "exp_avg_sq" else torch.zeros_like(value[:1])
+                            )
+                            moments[name] = torch.cat((value, new_channel), dim=0)
         step, best = ck["step"], ck.get("best", -1.0)
         print(f"resumed from {resume} at step {step} (best {best:.2f} dB)", flush=True)
+    if ck is not None:
+        del ck, student_state
 
     def save(path):
-        torch.save({"student": student.state_dict(), "widths": widths, "opt": opt.state_dict(),
+        torch.save({"student": student.state_dict(), "widths": widths, "confidence_head": student.confidence_head,
+                    "opt": opt.state_dict(),
                     "sched": sched.state_dict(), "scaler": scaler.state_dict(), "step": step, "best": best}, path)
 
     print(f"widths {widths} | device {device} | student {count_params(student) / 1e6:.2f}M params | "
@@ -274,34 +337,39 @@ def main():
             t = torch.rand(bsz, device=device) * 0.9 + 0.05
             real = (torch.rand(bsz, device=device) < 0.5) | is_syn    # synthetic samples: exact ground truth
             t = torch.where(real, tm, t).view(bsz, 1, 1, 1)
-            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
-                t_flow, t_mask, t_img = teacher(x0, x1, t)
-            t_flow, t_mask, t_img = t_flow.float(), t_mask.float(), t_img.float()
-            if not (torch.isfinite(t_flow).all() and torch.isfinite(t_img).all()):
-                t_flow, t_mask, t_img = teacher(x0, x1, t)          # rare: redo at full precision
-            target = torch.where(real.view(bsz, 1, 1, 1), xm, t_img)
+            # Gather the non-synthetic rows once for both inference and loss computation.
+            teacher_rows = (~is_syn).nonzero(as_tuple=True)[0] if synth is not None else slice(None)
+            target, teacher_fields = _teacher_targets(teacher, x0, xm, x1, t, real, teacher_rows,
+                                                      amp=amp, amp_dtype=amp_dtype)
 
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
-                flow, mask = student(x0, x1, t)
+                flow, mask, conf = student(x0, x1, t, return_confidence=True)
             flow, mask = flow.float(), mask.float()
             out, flow_up, mask_up = synthesize(x0, x1, flow, mask)
 
             distill = max(0.1, 1.0 - step / (0.5 * a.steps))   # fade teacher matching to 10%
             loss_img = charbonnier(out, target) + 0.5 * laplacian_loss(out, target)
-            # Teacher matching only on real footage (RIFE is weak on the synthetic content).
-            keep = (~is_syn).float()
-            loss_flow = ((flow_up - t_flow).abs().mean((1, 2, 3)) * keep).sum() / keep.sum().clamp(min=1) * 0.01 * distill
-            loss_mask = ((mask_up - t_mask).abs().mean((1, 2, 3)) * keep).sum() / keep.sum().clamp(min=1) * 0.01 * distill
+            loss_flow, loss_mask = _teacher_matching_losses(teacher_fields, flow_up, mask_up, teacher_rows, distill)
             loss = loss_img + loss_flow + loss_mask
+            conf_loss = None
+            if conf is not None:
+                err = (out - target).abs().mean(dim=1, keepdim=True).detach()
+                target_conf = _confidence_target(err)
+                conf_up = F.interpolate(conf.float(), size=target_conf.shape[-2:], mode="bilinear", align_corners=False)
+                conf_loss = F.l1_loss(conf_up, target_conf)
+                loss = loss + 0.1 * conf_loss
 
             opt.zero_grad(set_to_none=True)
             if not torch.isfinite(loss):
                 # Never let a bad batch reach the weights; report where it came from.
                 bad_steps += 1
                 parts = {"inputs": torch.isfinite(torch.stack((x0, xm, x1))).all().item(),
-                         "teacher": torch.isfinite(t_img).all().item(), "student_flow": torch.isfinite(flow).all().item(),
+                         "teacher": teacher_fields is None or torch.isfinite(teacher_fields[2]).all().item(),
+                         "student_flow": torch.isfinite(flow).all().item(),
                          "student_mask": torch.isfinite(mask).all().item(), "params": all(
                              torch.isfinite(p).all().item() for p in student.parameters())}
+                if conf is not None:
+                    parts["student_confidence"] = torch.isfinite(conf).all().item()
                 print(json.dumps({"step": step, "skipped_nonfinite": parts}), flush=True)
                 if bad_steps > 50 or not parts["params"]:
                     raise SystemExit("too many non-finite steps / corrupted weights; stopping")
@@ -321,6 +389,8 @@ def main():
                 rec = {"step": step, "loss": loss.item(), "img": loss_img.item(), "flow": loss_flow.item(),
                        "mask": loss_mask.item(), "lr": sched.get_last_lr()[0],
                        "samples_per_s": a.log_every * a.batch / (time.time() - t0)}
+                if conf_loss is not None:
+                    rec["conf_loss"] = conf_loss.item()
                 print(json.dumps(rec), flush=True)
                 log.write(json.dumps(rec) + "\n"); log.flush()
                 t0 = time.time()
@@ -335,9 +405,11 @@ def main():
                 log.write(json.dumps(rec) + "\n"); log.flush()
                 if score > best:
                     best = score
-                    torch.save({"student": student.state_dict(), "widths": widths, "step": step, "val_psnr": s},
+                    torch.save({"student": student.state_dict(), "widths": widths,
+                                "confidence_head": student.confidence_head, "step": step, "val_psnr": s},
                                a.run / "best.pt")
                 save(a.run / "last.pt")
+    log.close()
     if not out_of_time:
         print(f"done; best val PSNR {best:.2f} dB", flush=True)
 

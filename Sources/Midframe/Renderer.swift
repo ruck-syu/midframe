@@ -1,6 +1,30 @@
 import Metal
 import QuartzCore
 
+enum DebugView: String, CaseIterable, Codable, Identifiable {
+    case off, flow, branch, kind
+
+    var id: String { rawValue }
+
+    var mode: Int32 {
+        switch self {
+        case .off: return 0
+        case .flow: return 1
+        case .branch: return 2
+        case .kind: return 3
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .flow: return "Motion Tint"
+        case .branch: return "Branch Map"
+        case .kind: return "Classic Kind"
+        }
+    }
+}
+
 /// Draws either a single source frame or a motion-compensated in-between frame.
 final class Renderer {
     let device: MTLDevice
@@ -13,12 +37,21 @@ final class Renderer {
     private let interpFastPipeline: MTLRenderPipelineState
     private let interpComplexPipeline: MTLRenderPipelineState
     private let neuralFastPipeline: MTLRenderPipelineState
+    private let neuralFastConfidencePipeline: MTLRenderPipelineState
     private let neuralComplexPipeline: MTLRenderPipelineState
     private let fastStencilState: MTLDepthStencilState
     private let complexStencilState: MTLDepthStencilState
     private let stencilLock = NSLock()
     private var stencilTexture: MTLTexture?
     private let sampler: MTLSamplerState
+    private let inFlightLock = NSLock()
+    private var inFlightRenders = 0
+    private var inFlightRenderLimit = 3
+
+    var maxInFlightRenders: Int {
+        get { inFlightLock.withLock { inFlightRenderLimit } }
+        set { inFlightLock.withLock { inFlightRenderLimit = newValue } }
+    }
 
     struct InterpParams {
         var t: Float
@@ -28,6 +61,8 @@ final class Renderer {
         var hasMask: Int32
         var content: Int32       // 0 games, 1 video, 2 anime
         var tol: Float           // colour-match tolerance scale (grain/compression noise)
+        var hasHUDMask: Int32
+        var lowOverhead: Int32
     }
 
     struct NeuralParams {
@@ -39,6 +74,9 @@ final class Renderer {
         var content: Int32
         var tol: Float
         var fscale: SIMD2<Float>      // full-res px per classic flow px
+        var hasHUDMask: Int32
+        var hasLearnedConf: Int32
+        var lowOverhead: Int32
     }
 
     static let shaderSource = """
@@ -62,11 +100,31 @@ final class Renderer {
         return half4(tex.sample(s, in.uv).rgb, 1.0h);
     }
 
-    struct InterpParams { float t; int debugFlow; float2 flowScale; int globalCount; int hasMask; int content; float tol; };
-    struct NeuralParams { float t; int debugFlow; float2 scale; int globalCount; int hasMask; int content; float tol; float2 fscale; };
+    struct InterpParams { float t; int debugFlow; float2 flowScale; int globalCount; int hasMask; int content; float tol; int hasHUDMask; int lowOverhead; };
+    struct NeuralParams { float t; int debugFlow; float2 scale; int globalCount; int hasMask; int content; float tol; float2 fscale; int hasHUDMask; int hasLearnedConf; int lowOverhead; };
     constant bool diagnostics [[function_constant(0)]];
+    constant bool hdr [[function_constant(1)]];
+    constant bool fastLearnedConfidence [[function_constant(2)]];
+    constant half cleanConfidenceThreshold = 0.80h;
 
-    inline half cdiff(half3 x, half3 y) { half3 d = abs(x - y); return max(d.x, max(d.y, d.z)); }
+    inline half cdiff(half3 x, half3 y) {
+        half3 d = abs(x - y);
+        half m = max(d.x, max(d.y, d.z));
+        if (!hdr) return m;
+        half hi = max(max(x.x, max(x.y, x.z)), max(y.x, max(y.y, y.z)));
+        return hi > 1.0h ? m / hi : m;
+    }
+
+    inline bool hudColor(float2 uv, float t, int hasHUDMask, half tol, texture2d<half> HUD,
+                         texture2d<half> A, texture2d<half> B, sampler s, thread half3& color) {
+        constexpr sampler ns(coord::normalized, filter::nearest, address::clamp_to_edge);
+        if (hasHUDMask == 0 || HUD.sample(ns, uv).r <= 0.5h) return false;
+        half3 a = A.sample(s, uv).rgb, b = B.sample(s, uv).rgb;
+        half diff = cdiff(a, b);
+        if (diff >= 0.06h * tol) return false;
+        color = diff < 0.01h ? a : mix(a, b, half(t));
+        return true;
+    }
 
     inline bool inFrame(float2 uv, float2 px) {
         return all(uv >= 0.5 * px) && all(uv <= 1.0 - 0.5 * px);
@@ -87,6 +145,10 @@ final class Renderer {
         return n;
     }
 
+    inline uint2 flowCorner(int2 base, int2 limit, int corner) {
+        return uint2(clamp(base + int2(corner & 1, corner >> 1), int2(0), limit));
+    }
+
     // Gather-warp with occlusion reasoning from forward/backward consistency.
     //
     // FA: motion A→B defined on A's grid; FB: motion A→B defined on B's grid (full-res px after
@@ -100,10 +162,39 @@ final class Renderer {
     // Candidates are the two fields' vectors at p, then at neighbours if none is consistent.
     struct Cand { float score; half3 c; int kind; float2 v; };
 
+    inline int globalRank(float2 v, int gc, constant float2* globals, float tolPx = 1.0) {
+        for (int g = 0; g < gc; g++) {
+            if (length(v - globals[g]) < tolPx) return g == 0 ? 0 : 1;
+        }
+        return 2;
+    }
+
+    inline half3 compensatedNearest(float2 uv, float t, float2 px, float2 v, int gc, constant float2* globals,
+                                    texture2d<half> A, texture2d<half> B, sampler s, half3 a0, half3 b0) {
+        half3 nearest = t < 0.5 ? a0 : b0;
+        float2 g = float2(0.0);
+        float bd = 12.0;
+        for (int k = 0; k < gc; k++) {
+            float2 motion = globals[k];
+            if (length(motion) < 0.5) continue;
+            float d = length(v - motion);
+            if (d < bd || length(g) < 0.5) {
+                bd = min(bd, d);
+                g = motion;
+            }
+        }
+        if (length(g) >= 0.5) {
+            float2 fbUV = t < 0.5 ? uv - t * g * px : uv + (1.0 - t) * g * px;
+            if (inFrame(fbUV, px)) nearest = t < 0.5 ? A.sample(s, fbUV).rgb : B.sample(s, fbUV).rgb;
+        }
+        return nearest;
+    }
+
     inline Cand evalCand(float2 v, float2 uv, float t, float2 px, float2 fscale, half tol,
                          texture2d<half> A, texture2d<half> B,
                          texture2d<half> FA, texture2d<half> FB, sampler s,
-                         bool requireBoth = false, float scoreLimit = 100.0f, bool cleanOnly = false) {
+                         bool requireBoth = false, float scoreLimit = 100.0f, bool cleanOnly = false,
+                         int gRank = 2) {
         float2 xa = uv - t * v * px;
         float2 xb = uv + (1.0 - t) * v * px;
         bool validA = inFrame(xa, px), validB = inFrame(xb, px);
@@ -123,10 +214,18 @@ final class Renderer {
         float vtol = 6.0 + 0.1 * mag;
         bool okA = length(float2(FA.sample(s, xa).xy) * fscale - v) < vtol;
         bool okB = length(float2(FB.sample(s, xb).xy) * fscale - v) < vtol;
+        // Let the fast path issue the color reads before branching on the flow checks.
+        half3 a, b;
+        if (cleanOnly) {
+            a = A.sample(s, xa).rgb;
+            b = B.sample(s, xb).rgb;
+        }
         if ((requireBoth && !(okA && okB)) || (!okA && !okB && scoreLimit < 2.0f))
             return { scoreLimit, half3(0.0h), -1, v };
-        half3 a = A.sample(s, xa).rgb;
-        half3 b = B.sample(s, xb).rgb;
+        if (!cleanOnly) {
+            a = A.sample(s, xa).rgb;
+            b = B.sample(s, xb).rgb;
+        }
         half d = cdiff(a, b);
         if (cleanOnly) {
             // Keep a threshold tie distinct from a candidate that failed validation.
@@ -150,26 +249,32 @@ final class Renderer {
         }
         Cand r;
         r.v = v;
+        // Prefer the area-dominant background motion (globals[0]) over foreground bleed on
+        // one-sided disocclusions, while keeping every one-sided score in [1.0, 1.5).
+        float occBase = gRank == 0 ? 1.0f : 1.12f;
+        float occScale = gRank == 0 ? 0.0002f : 0.0005f;
         // A two-sided match whose colours disagree is not credible: rank it below a clean one-sided
         // (occlusion) explanation, but above no explanation at all.
         if (okA && okB) { r.kind = 3; r.score = d < 0.1h * tol ? float(d) : 1.5f + float(d); r.c = mix(a, b, half(t)); }
-        else if (okB)   { r.kind = 2; r.score = 1.0f + 0.001f * mag; r.c = b; }
-        else if (okA)   { r.kind = 1; r.score = 1.0f + 0.001f * mag; r.c = a; }
+        else if (okB)   { r.kind = 2; r.score = min(1.49f, occBase + occScale * mag); r.c = b; }
+        else if (okA)   { r.kind = 1; r.score = min(1.49f, occBase + occScale * mag); r.c = a; }
         else            { r.kind = 0; r.score = 2.0f + float(d); r.c = t < 0.5 ? a : b; }
         return r;
     }
 
     // Candidate vector i (full-res px): 0 = FA(p), 1 = FB(p), then the dominant motions, then the
-    // fields' vectors at neighbours in 3 rings (motion boundaries are blurred at 1/8 res, and
-    // occlusion bands need the background layer's vector from further away).
+    // fields' vectors at neighbours (motion boundaries are blurred at 1/8 res, and occlusion bands
+    // need the background layer's vector from further away).
     inline float2 candidate(int i, float2 uv, float2 fsize, float2 fscale, int gc, constant float2* globals,
-                            texture2d<half> FA, texture2d<half> FB, sampler s) {
+                            texture2d<half> FA, texture2d<half> FB, sampler s, bool lowOverhead = false) {
         if (i < 2) return float2((i == 0 ? FA : FB).sample(s, uv).xy) * fscale;
         if (i < 2 + gc) return globals[i - 2];
         int j = i - 2 - gc;
         const float2 dirs[4] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1) };
-        const float radii[3] = { 1.5, 4.0, 10.0 };
-        float2 o = dirs[(j % 8) >> 1] * radii[j / 8] / fsize;
+        const float radiiFull[3] = { 1.5, 4.0, 10.0 };
+        const float radiiLow[2] = { 2.0, 7.0 };
+        float radius = lowOverhead ? radiiLow[min(j / 8, 1)] : radiiFull[min(j / 8, 2)];
+        float2 o = dirs[(j % 8) >> 1] * radius / fsize;
         return float2(((j & 1) == 0 ? FA : FB).sample(s, uv + o).xy) * fscale;
     }
 
@@ -222,15 +327,25 @@ final class Renderer {
     inline half4 fastWarp(float2 uv, float t, float2 px, float2 fscale, int hasMask, int content,
                           half tol, int gc, constant float2* globals, texture2d<half> A,
                           texture2d<half> B, texture2d<half> FA, texture2d<half> FB,
-                          texture2d<half> M, sampler s, bool neural, texture2d<half> N, float2 scale) {
+                          texture2d<half> M, texture2d<half> HUD, int hasHUDMask,
+                          sampler s, bool neural, texture2d<half> N, float2 scale,
+                          bool hasLearnedConf, texture2d<half> K) {
         constexpr sampler ns(coord::normalized, filter::nearest, address::clamp_to_edge);
+        float2 q;
+        half4 n;
+        if (hasLearnedConf) {
+            n = midpointFlow(uv, t, px, scale, N, s, q);
+            if (K.sample(s, q).g < cleanConfidenceThreshold) discard_fragment();
+        }
+        half3 hud;
+        if (hudColor(uv, t, hasHUDMask, tol, HUD, A, B, s, hud)) return half4(hud, 1.0h);
         if (hasMask != 0 && M.sample(ns, uv).r == 0.0h) return half4(A.sample(s, uv).rgb, 1.0h);
         half3 a0 = A.sample(s, uv).rgb, b0 = B.sample(s, uv).rgb;
+        float2 va = float2(FA.sample(s, uv).xy) * fscale;
         half center = cdiff(a0, b0);
 
         // Resolve static overlays before checking the neural edge or trying moving matches.
         if (center < 0.01h && staticPixel(uv, px, a0, b0, content, gc, globals, A, B, s)) {
-            float2 va = float2(FA.sample(s, uv).xy) * fscale;
             float2 vb = float2(FB.sample(s, uv).xy) * fscale;
             for (int i = 0; i < 2; i++) {
                 float2 v = i == 0 ? va : vb;
@@ -247,10 +362,16 @@ final class Renderer {
             return half4(a0, 1.0h);
         }
 
+        // Fetch the model coordinates independently of the first classic match.
+        float2 xa, xb;
+        if (neural) {
+            if (!hasLearnedConf) n = midpointFlow(uv, t, px, scale, N, s, q);
+            xa = q + float2(n.xy) * scale * px;
+            xb = q + float2(n.zw) * scale * px;
+        }
 
         half cleanScore = 0.03h * tol;
         half exactScore = 0.01h * tol;
-        float2 va = float2(FA.sample(s, uv).xy) * fscale;
         float2 vb = va;
         bool stationary = all(va == float2(0.0));
         half3 color = half3(0.0h);
@@ -268,16 +389,24 @@ final class Renderer {
         if (!neural && best < exactScore) return half4(color, 1.0h);
 
         // The neural shader checks its sample bounds before considering any moving match.
-        // Its shorter search must still try FB and all distinct global motions.
         bool longSearch = !neural;
         half earlyScore = 0.0h;
         if (neural) {
-            float2 q;
-            half4 n = midpointFlow(uv, t, px, scale, N, s, q);
-            float2 xa = q + float2(n.xy) * scale * px, xb = q + float2(n.zw) * scale * px;
             if (!inFrame(xa, px) || !inFrame(xb, px)) discard_fragment();
+            bool mayRefineConfidence = hasLearnedConf && t != 0.5;
+            half agree = 0.0h;
+            if (mayRefineConfidence) {
+                agree = cdiff(A.sample(s, xa).rgb, B.sample(s, xb).rgb);
+                // Tier 2 can refine the flow and sample confidence at a different coordinate.
+                if (agree >= cleanScore) discard_fragment();
+            }
             if (best == 0.0h) return half4(color, 1.0h);
-            half agree = cdiff(A.sample(s, xa).rgb, B.sample(s, xb).rgb);
+            // With no globals and identical local vectors, agreement cannot change the winner.
+            if (gc == 0 && all(va == float2(FB.sample(s, uv).xy) * fscale)) {
+                if (best >= cleanScore) discard_fragment();
+                return half4(color, 1.0h);
+            }
+            if (!mayRefineConfidence) agree = cdiff(A.sample(s, xa).rgb, B.sample(s, xb).rgb);
             longSearch = agree >= 0.04h * tol;
             if (longSearch) earlyScore = max(exactScore, min(cleanScore, 0.25h * agree));
             if (best < earlyScore) return half4(color, 1.0h);
@@ -293,9 +422,7 @@ final class Renderer {
             if (best == 0.0h || (longSearch && best < max(earlyScore, exactScore))) break;
             float2 cv = globals[g];
             if (all(cv == va) || (triedB && all(cv == vb))) continue;
-            bool duplicate = false;
-            for (int j = 0; j < g; j++) duplicate |= all(cv == globals[j]);
-            if (duplicate) continue;
+            // An earlier global with the same vector cannot improve the now lower or equal score.
             half score = fastMatch(cv, uv, t, px, fscale, tol, A, B, FA, FB, s, best, color);
             best = min(score, best);
         }
@@ -310,27 +437,32 @@ final class Renderer {
                                   texture2d<half> FA [[texture(2)]],
                                   texture2d<half> FB [[texture(3)]],
                                   texture2d<half> M [[texture(4)]],
+                                  texture2d<half> HUD [[texture(5)]],
                                   sampler s [[sampler(0)]],
                                   constant InterpParams& P [[buffer(0)]],
                                   constant float2* globals [[buffer(1)]]) {
         float2 px = 1.0 / float2(A.get_width(), A.get_height());
         return fastWarp(in.uv, P.t, px, P.flowScale, P.hasMask, P.content, half(P.tol),
-                        P.globalCount, globals, A, B, FA, FB, M, s, false, FA, float2(0.0));
+                        P.globalCount, globals, A, B, FA, FB, M, HUD, P.hasHUDMask, s,
+                        false, FA, float2(0.0), false, FA);
     }
 
     fragment half4 fg_neural_fast(VOut in [[stage_in]],
                                   texture2d<half> A [[texture(0)]],
                                   texture2d<half> B [[texture(1)]],
                                   texture2d<half> N [[texture(2)]],
+                                  texture2d<half> K [[texture(3)]],
                                   texture2d<half> M [[texture(4)]],
                                   texture2d<half> FA [[texture(5)]],
                                   texture2d<half> FB [[texture(6)]],
+                                  texture2d<half> HUD [[texture(7)]],
                                   sampler s [[sampler(0)]],
                                   constant NeuralParams& P [[buffer(0)]],
                                   constant float2* globals [[buffer(1)]]) {
         float2 px = 1.0 / float2(A.get_width(), A.get_height());
         return fastWarp(in.uv, P.t, px, P.fscale, P.hasMask, P.content, half(P.tol),
-                        P.globalCount, globals, A, B, FA, FB, M, s, true, N, P.scale);
+                        P.globalCount, globals, A, B, FA, FB, M, HUD, P.hasHUDMask, s,
+                        true, N, P.scale, fastLearnedConfidence, K);
     }
 
     // Written as one candidate loop with a single evalCand call site: the shader stays small, which
@@ -341,6 +473,7 @@ final class Renderer {
                               texture2d<half> FA [[texture(2)]],
                               texture2d<half> FB [[texture(3)]],
                               texture2d<half> M [[texture(4)]],
+                              texture2d<half> HUD [[texture(5)]],
                               sampler s [[sampler(0)]],
                               constant InterpParams& P [[buffer(0)]],
                               constant float2* globals [[buffer(1)]]) {
@@ -348,8 +481,11 @@ final class Renderer {
         float2 px = 1.0 / size;
         float2 fsize = float2(FA.get_width(), FA.get_height());
         float t = P.t;
+        half tol = half(P.tol);
         int gc = P.globalCount;
         int debug = diagnostics ? P.debugFlow : 0;
+        half3 hud;
+        if (hudColor(in.uv, t, P.hasHUDMask, tol, HUD, A, B, s, hud)) return half4(hud, 1.0h);
 
         // Fast path: no change anywhere content could have travelled from (the mask is grown by
         // half the largest dominant motion + 16 px) → static region; one read.
@@ -398,20 +534,23 @@ final class Renderer {
         // Anime: only rigid camera/layer motion (the dominant motions, or none) is interpolated.
         // Candidates 2 … 2+gc-1 are the dominant motions; index 2+gc stands for zero motion.
         bool anime = P.content == 2 && !isStatic;
-        half tol = half(P.tol);
         Cand best;
         best.kind = -1; best.score = 100.0f; best.c = a0; best.v = float2(0.0);
+        bool lowOverhead = P.lowOverhead != 0;
         int start = anime ? 2 : 0;
-        int count = isStatic ? 2 : (anime ? 3 + gc : 2 + gc + 24);
+        int localCount = 2 + gc;
+        int count = isStatic ? 2 : (anime ? localCount + 1 : localCount + (lowOverhead ? 16 : 24));
         for (int i = start; i < count; i++) {
             if (!isStatic && !anime) {
                 // Stop as soon as a good explanation is found.
                 if (i == 1 && best.kind == 3 && best.score <= 0.03h * tol) i = 2;
-                if (i >= 2 && i < 2 + gc && best.kind == 3 && best.score < 0.01h * tol) i = 2 + gc;
-                if (i >= 2 + gc && ((i - 2 - gc) % 8) == 0 && best.kind == 3 && best.score <= 0.08h * tol) break;
+                if (i >= 2 && i < localCount && best.kind == 3 && best.score < 0.01h * tol) i = localCount;
+                if (i >= localCount && ((i - localCount) % 8) == 0 && best.kind == 3) {
+                    if (best.score <= 0.08h * tol) break;
+                }
             }
             float2 v = (anime && i == 2 + gc) ? float2(0.0)
-                                             : candidate(i, in.uv, fsize, P.flowScale, gc, globals, FA, FB, s);
+                                             : candidate(i, in.uv, fsize, P.flowScale, gc, globals, FA, FB, s, lowOverhead);
             if (isStatic) {
                 if (length(v) < 1.0) continue;
                 bool dominant = false;
@@ -419,7 +558,8 @@ final class Renderer {
                     dominant = dominant || (length(globals[g]) >= 0.5 && length(v - globals[g]) < 6.0);
                 if (dominant) continue;
             }
-            Cand c = evalCand(v, in.uv, t, px, P.flowScale, tol, A, B, FA, FB, s);
+            Cand c = evalCand(v, in.uv, t, px, P.flowScale, tol, A, B, FA, FB, s,
+                              false, 100.0f, false, globalRank(v, gc, globals));
             if (isStatic) {
                 if (c.kind == 3 && c.score < 0.03h * tol && cdiff(c.c, a0) > 0.05h) { best = c; break; }
                 continue;
@@ -455,6 +595,14 @@ final class Renderer {
             const half3 k[4] = { half3(1, 0, 0), half3(1, 0, 1), half3(0.2, 0.4, 1), half3(0, 0.6, 0) };
             return half4(k[max(best.kind, 0)], 1.0);
         }
+        // Avoid warping with badly mismatched unvalidated flow or cross-fading mismatched silhouettes.
+        if (!anime && (best.kind == 0 || (best.kind == 3 && best.score >= 1.5f))) {
+            half mismatch = half(best.score - (best.kind == 0 ? 2.0f : 1.5f));
+            if (mismatch > 0.16h * tol) {
+                half3 fallback = compensatedNearest(in.uv, t, px, best.v, gc, globals, A, B, s, a0, b0);
+                c = mix(best.c, fallback, smoothstep(0.16h * tol, 0.30h * tol, mismatch));
+            }
+        }
         if (debug == 1) {
             float2 v = best.v;
             float mag = length(v);
@@ -477,6 +625,7 @@ final class Renderer {
                               texture2d<half> M [[texture(4)]],
                               texture2d<half> FA [[texture(5)]],
                               texture2d<half> FB [[texture(6)]],
+                              texture2d<half> HUD [[texture(7)]],
                               sampler s [[sampler(0)]],
                               constant NeuralParams& P [[buffer(0)]],
                               constant float2* globals [[buffer(1)]]) {
@@ -485,6 +634,8 @@ final class Renderer {
         half tol = half(P.tol);
         int gc = P.globalCount;
         int debug = diagnostics ? P.debugFlow : 0;
+        half3 hud;
+        if (hudColor(in.uv, t, P.hasHUDMask, tol, HUD, A, B, s, hud)) return half4(hud, 1.0h);
 
         if (P.hasMask != 0) {
             constexpr sampler ns(coord::normalized, filter::nearest, address::clamp_to_edge);
@@ -502,14 +653,23 @@ final class Renderer {
 
         half agree = 0.0h;
         half m = 0.0h;
+        half minWeight = 0.0h;
+        half learnedConf = 1.0h;
         half3 c = half3(0.0h);
         int branch = 0;
+        bool refined = false;
+        half4 activeN = half4(0.0h);
         float2 v = float2(0.0);
+        float flowDiv = 0.0;
+        float fpErrPx = 0.0;
         if (!isStatic) {
             float2 q;
-            half4 n = midpointFlow(in.uv, t, px, P.scale, N, s, q);
-            float2 fa = float2(n.xy) * P.scale, fb = float2(n.zw) * P.scale;
+            activeN = midpointFlow(in.uv, t, px, P.scale, N, s, q);
+            float2 fa = float2(activeN.xy) * P.scale, fb = float2(activeN.zw) * P.scale;
             v = fb - fa;
+            if (abs(t - 0.5) > 0.01) {
+                fpErrPx = length(((q + (t - 0.5) * v * px) - in.uv) / px);
+            }
             float2 xa = q + fa * px, xb = q + fb * px;
             bool validA = inFrame(xa, px), validB = inFrame(xb, px);
             if (!validA || !validB) {
@@ -522,10 +682,72 @@ final class Renderer {
             }
             half3 a = A.sample(s, xa).rgb, b = B.sample(s, xb).rgb;
             agree = cdiff(a, b);
-            // Finish the model blend here so the sample coordinates die before the search.
-            m = K.sample(s, q).r;
+            // A poor bilinear match at a motion boundary can straddle two distinct surfaces.
+            if (agree >= 0.03h * tol) {
+                float2 nsz = float2(N.get_width(), N.get_height());
+                int2 base = int2(floor(q * nsz - 0.5));
+                int2 limit = int2(nsz) - 1;
+                half4 n00 = N.read(flowCorner(base, limit, 0));
+                half4 n10 = N.read(flowCorner(base, limit, 1));
+                half4 n01 = N.read(flowCorner(base, limit, 2));
+                half4 n11 = N.read(flowCorner(base, limit, 3));
+                float2 v00 = (float2(n00.zw) - float2(n00.xy)) * P.scale;
+                float2 v10 = (float2(n10.zw) - float2(n10.xy)) * P.scale;
+                float2 v01 = (float2(n01.zw) - float2(n01.xy)) * P.scale;
+                float2 v11 = (float2(n11.zw) - float2(n11.xy)) * P.scale;
+                float div = max(max(length(v00 - v10), length(v00 - v01)),
+                                max(length(v11 - v10), length(v11 - v01)));
+                flowDiv = div;
+                if (div > 2.0) {
+                    half bestDiff = agree * 0.75h;
+                    int2 nearest = int2(floor(q * nsz));
+                    // Search two texels beyond each edge of the bilinear footprint when
+                    // its local taps still disagree across a strong motion boundary.
+                    #pragma clang loop unroll(disable)
+                    for (int i = 0; i < 8; i++) {
+                        if (i == 4 && (div <= 6.0 || bestDiff < 0.08h * tol)) break;
+                        bool odd = (i & 1) != 0;
+                        half4 nc;
+                        if (i < 4) {
+                            nc = i < 2 ? (odd ? n10 : n00) : (odd ? n11 : n01);
+                        } else {
+                            int offset = odd ? 3 : -2;
+                            int2 coord = i < 6 ? int2(base.x + offset, nearest.y)
+                                               : int2(nearest.x, base.y + offset);
+                            nc = N.read(uint2(clamp(coord, int2(0), limit)));
+                        }
+                        float2 vc = (float2(nc.zw) - float2(nc.xy)) * P.scale;
+                        float2 qc = in.uv - (t - 0.5) * vc * px;
+                        float2 xac = qc + float2(nc.xy) * P.scale * px;
+                        float2 xbc = qc + float2(nc.zw) * P.scale * px;
+                        if (!inFrame(xac, px) || !inFrame(xbc, px)) continue;
+                        half3 ac = A.sample(s, xac).rgb, bc = B.sample(s, xbc).rgb;
+                        half dc = cdiff(ac, bc);
+                        if (dc >= bestDiff) continue;
+                        bestDiff = dc;
+                        refined = true;
+                        activeN = nc;
+                        v = vc;
+                        q = qc;
+                        xa = xac;
+                        xb = xbc;
+                        a = ac;
+                        b = bc;
+                    }
+                    if (refined) {
+                        agree = bestDiff;
+                        fpErrPx = 0.0;
+                    }
+                }
+            }
+            // Sample visibility and confidence at the midpoint of the selected trajectory.
+            half2 mk = K.sample(s, q).rg;
+            m = mk.r;
+            learnedConf = P.hasLearnedConf != 0 ? clamp(mk.g, 0.0h, 1.0h) : 1.0h;
             half wa = m * half(1.0 - t), wb = (1.0h - m) * half(t);
-            c = (a * wa + b * wb) / max(wa + wb, 1e-4h);
+            half wsum = max(wa + wb, 1e-4h);
+            minWeight = min(wa, wb) / wsum;
+            c = (a * wa + b * wb) / wsum;
             // A sample on a static overlay is occluded. Use the other side alone.
             if (agree >= 0.03h * tol && length(v) > 1.0) {
                 float2 d1 = float2(1.5, 1.5) * px, d2 = float2(-1.5, 1.5) * px;
@@ -546,13 +768,16 @@ final class Renderer {
         // no clean answer (deforming, blurred, noisy real content) the model decides.
         bool fullSearch = agree >= 0.04h * tol;
         bool optimized = debug == 0;
+        bool lowOverhead = P.lowOverhead != 0;
         int localCount = 2 + gc;
-        int count = isStatic ? 2 : localCount + (fullSearch ? 24 : 0);
+        int neighborCount = lowOverhead ? 16 : 24;
+        int count = isStatic ? 2 : localCount + (fullSearch ? neighborCount : 0);
         float2 fsize = float2(FA.get_width(), FA.get_height());
         Cand best = { 100.0f, half3(0.0h), -1, float2(0.0) };
         half cleanScore = 0.03h * tol;
         half exactScore = 0.01h * tol;
         half earlyScore = max(exactScore, min(cleanScore, 0.25h * agree));
+        float2 previousNeighbor = float2(0.0);
         for (int i = 0; i < count; i++) {
             if (!isStatic && best.kind == 3) {
                 if (fullSearch && i == 1 && best.score <= cleanScore) i = 2;
@@ -560,7 +785,7 @@ final class Renderer {
                 if (fullSearch && i >= 2 && i < localCount && best.score < exactScore) i = localCount;
                 if (fullSearch && i >= localCount && ((i - localCount) % 8) == 0 && best.score <= 0.08h * tol) break;
             }
-            float2 cv = candidate(i, in.uv, fsize, P.fscale, gc, globals, FA, FB, s);
+            float2 cv = candidate(i, in.uv, fsize, P.fscale, gc, globals, FA, FB, s, lowOverhead);
             if (isStatic) {
                 if (length(cv) < 1.0) continue;
                 bool dominant = false;
@@ -573,10 +798,16 @@ final class Renderer {
                 bool duplicate = false;
                 for (int j = 2; j < i; j++) duplicate |= all(cv == globals[j - 2]);
                 if (duplicate) continue;
+            } else if (optimized && lowOverhead) {
+                // A repeated motion has already faced an equal or looser score limit.
+                bool duplicate = (best.kind >= 0 && all(cv == best.v))
+                    || (i > localCount && all(cv == previousNeighbor));
+                previousNeighbor = cv;
+                if (duplicate) continue;
             }
             bool requireBoth = isStatic || (optimized && (!fullSearch || best.score < 1.0f));
             Cand cc = evalCand(cv, in.uv, t, px, P.fscale, tol, A, B, FA, FB, s,
-                               requireBoth, optimized ? best.score : 100.0f);
+                               requireBoth, optimized ? best.score : 100.0f, false, globalRank(cv, gc, globals));
             if (isStatic) {
                 if (cc.kind == 3 && cc.score < cleanScore && cdiff(cc.c, A.sample(s, in.uv).rgb) > 0.05h) {
                     if (debug == 2) return half4(0.2, 0.4, 1.0, 1.0);
@@ -614,7 +845,13 @@ final class Renderer {
             if (!oneSided) {
                 // Only a possible one-sided repair needs an individual model color.
                 float2 q;
-                half4 n = midpointFlow(in.uv, t, px, P.scale, N, s, q);
+                half4 n;
+                if (refined) {
+                    n = activeN;
+                    q = in.uv - (t - 0.5) * v * px;
+                } else {
+                    n = midpointFlow(in.uv, t, px, P.scale, N, s, q);
+                }
                 float2 x = q + float2(sideA ? n.xy : n.zw) * P.scale * px;
                 half3 side = (sideA ? A : B).sample(s, x, level(0)).rgb;
                 oneSided = cdiff(best.c, side) < 0.05h * tol;
@@ -637,6 +874,32 @@ final class Renderer {
             return half4(t < 0.5 ? A.sample(s, in.uv - t * g * px).rgb : B.sample(s, in.uv + (1.0 - t) * g * px).rgb, 1.0);
         }
 
+        // Use the same nearest frame across the output and carry it along dominant motion.
+        bool lowLearnedConf = learnedConf < cleanConfidenceThreshold;
+        if (branch == 0 && (agree > 0.14h * tol || lowLearnedConf)) {
+            float bidirErr = length(float2(activeN.xy) + float2(activeN.zw));
+            half bidirBad = clamp(half((bidirErr - 1.5) / 3.5), 0.0h, 1.0h);
+            // Suppress blurred silhouette halos and non-0.5 fixed-point oscillation when the
+            // model blends two disagreeing surfaces using a non-dominant (blurred) motion vector.
+            half blendMix = smoothstep(0.15h, 0.38h, minWeight);
+            bool nonGlobal = globalRank(v, gc, globals, 6.0) == 2;
+            half divBad = nonGlobal ? clamp(half((flowDiv - 8.0) / 14.0), 0.0h, 1.0h) * blendMix : 0.0h;
+            half fpBad = clamp(half((fpErrPx - 3.5) / 8.0), 0.0h, 1.0h) * blendMix;
+            half ghostBad = (nonGlobal && length(v) > 4.0 && agree > 0.22h * tol) ? blendMix : 0.0h;
+            half geomBad = max(max(bidirBad, ghostBad), max(divBad, fpBad));
+            half agreeBad = clamp((agree - 0.14h * tol) / (0.22h * tol), 0.0h, 1.0h);
+            half conf = 1.0h - (geomBad * agreeBad);
+            if (lowLearnedConf) {
+                half learnedGate = smoothstep(0.45h, cleanConfidenceThreshold, learnedConf);
+                conf = min(conf, learnedGate);
+            }
+            if (debug == 2 && conf < 0.5h) return half4(1.0h, 0.25h, 0.75h, 1.0h);
+            if (conf < 0.999h) {
+                half3 nearest = compensatedNearest(in.uv, t, px, v, gc, globals, A, B, s, a0, b0);
+                c = mix(nearest, c, conf);
+            }
+        }
+
         if (debug == 2) return branch == 1 ? half4(0.2, 0.4, 1.0, 1.0) : (branch == 2 ? half4(1.0, 0.0, 1.0, 1.0) : half4(0.0, 0.6, 0.0, 1.0));
         if (debug == 1) {
             float mag = length(v);
@@ -653,12 +916,20 @@ final class Renderer {
         queue = q
 
         let library = try device.makeLibrary(source: Self.shaderSource, options: nil)
-        func pipeline(_ frag: String, stencil: Bool = false, diagnostics: Bool? = nil) throws -> MTLRenderPipelineState {
+        func pipeline(_ frag: String, stencil: Bool = false, diagnostics: Bool? = nil,
+                      needsHDR: Bool = true, learnedConfidence: Bool? = nil) throws -> MTLRenderPipelineState {
             let desc = MTLRenderPipelineDescriptor()
             desc.vertexFunction = library.makeFunction(name: "fg_vertex")
-            if var diagnostics {
+            if needsHDR {
                 let constants = MTLFunctionConstantValues()
-                constants.setConstantValue(&diagnostics, type: .bool, index: 0)
+                if var diagnostics {
+                    constants.setConstantValue(&diagnostics, type: .bool, index: 0)
+                }
+                var isHDR = pixelFormat == .rgba16Float
+                constants.setConstantValue(&isHDR, type: .bool, index: 1)
+                if var learnedConfidence {
+                    constants.setConstantValue(&learnedConfidence, type: .bool, index: 2)
+                }
                 desc.fragmentFunction = try library.makeFunction(name: frag, constantValues: constants)
             } else {
                 desc.fragmentFunction = library.makeFunction(name: frag)
@@ -667,14 +938,15 @@ final class Renderer {
             if stencil { desc.stencilAttachmentPixelFormat = .stencil8 }
             return try device.makeRenderPipelineState(descriptor: desc)
         }
-        blitPipeline = try pipeline("fg_blit")
+        blitPipeline = try pipeline("fg_blit", needsHDR: false)
         interpPipeline = try pipeline("fg_interp", diagnostics: true)
         neuralPipeline = try pipeline("fg_neural", diagnostics: true)
         interpNoDebugPipeline = try pipeline("fg_interp", diagnostics: false)
         neuralNoDebugPipeline = try pipeline("fg_neural", diagnostics: false)
         interpFastPipeline = try pipeline("fg_interp_fast", stencil: true)
         interpComplexPipeline = try pipeline("fg_interp", stencil: true, diagnostics: false)
-        neuralFastPipeline = try pipeline("fg_neural_fast", stencil: true)
+        neuralFastPipeline = try pipeline("fg_neural_fast", stencil: true, learnedConfidence: false)
+        neuralFastConfidencePipeline = try pipeline("fg_neural_fast", stencil: true, learnedConfidence: true)
         neuralComplexPipeline = try pipeline("fg_neural", stencil: true, diagnostics: false)
 
         func stencilState(compare: MTLCompareFunction, pass: MTLStencilOperation) throws -> MTLDepthStencilState {
@@ -716,10 +988,19 @@ final class Renderer {
         }
     }
 
-    /// Present one job to the layer. Returns false if no drawable was available this vsync.
+    /// Present one job to the layer if a render slot, drawable and command buffer are available.
     @discardableResult
     func draw(_ job: Job, to layer: CAMetalLayer, debugFlow: Bool = false, debugMode: Int32? = nil,
               targetTime: Double? = nil, stats: Stats? = nil) -> Bool {
+        guard inFlightLock.withLock({
+            guard inFlightRenders < inFlightRenderLimit else { return false }
+            inFlightRenders += 1
+            return true
+        }) else {
+            stats?.recordDrawable(wait: 0, available: false)
+            return false
+        }
+
         let tex: MTLTexture
         switch job {
         case .single(let f): tex = f.texture
@@ -732,7 +1013,10 @@ final class Renderer {
         let next = layer.nextDrawable()
         stats?.recordDrawable(wait: CACurrentMediaTime() - waitStart, available: next != nil)
         guard let drawable = next,
-              let cmd = queue.makeCommandBuffer() else { return false }
+              let cmd = queue.makeCommandBuffer() else {
+            releaseRenderSlot()
+            return false
+        }
         encode(job, into: drawable.texture, cmd: cmd, debugFlow: debugFlow, debugMode: debugMode)
         if let targetTime, let stats {
             drawable.addPresentedHandler { d in
@@ -740,8 +1024,13 @@ final class Renderer {
             }
         }
         cmd.present(drawable)
+        cmd.addCompletedHandler { [self] _ in releaseRenderSlot() }
         cmd.commit()
         return true
+    }
+
+    private func releaseRenderSlot() {
+        inFlightLock.withLock { inFlightRenders -= 1 }
     }
 
     /// Encode a job into an arbitrary render target (also used by the self-test).
@@ -751,6 +1040,7 @@ final class Renderer {
     var engine: Engine = .neural
     /// Anime uses the classic warp unless the model was fine-tuned on anime.
     var neuralForAnime = false
+    var lowOverheadGamesWarp = false
 
     private func stencilTexture(width: Int, height: Int) -> MTLTexture? {
         stencilLock.withLock {
@@ -766,8 +1056,9 @@ final class Renderer {
     }
 
     func encode(_ job: Job, into target: MTLTexture, cmd: MTLCommandBuffer, debugFlow: Bool = false, debugMode: Int32? = nil) {
-        let debug = debugMode ?? (debugFlow ? 1 : 0)
+        let debug = debugMode ?? (debugFlow ? DebugView.flow : .off).mode
         let content = self.content
+        let lowOverhead: Int32 = content == .games && lowOverheadGamesWarp ? 1 : 0
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = target
         pass.colorAttachments[0].loadAction = .dontCare
@@ -811,6 +1102,8 @@ final class Renderer {
             enc.setFragmentTexture(mask ?? nf.mask, index: 4)
             enc.setFragmentTexture(flow.a, index: 5)
             enc.setFragmentTexture(flow.b, index: 6)
+            let hudMask = b.aux?.hudMask
+            enc.setFragmentTexture(hudMask ?? mask ?? nf.mask, index: 7)
             var p = NeuralParams(
                 t: t, debugFlow: debug,
                 scale: SIMD2(Float(a.texture.width) / Float(nf.flow.width * 4),
@@ -819,7 +1112,10 @@ final class Renderer {
                 hasMask: mask == nil ? 0 : 1,
                 content: content == .games ? 0 : (content == .video ? 1 : 2),
                 tol: content.matchTolerance,
-                fscale: SIMD2(Float(a.texture.width) / Float(flow.a.width), Float(a.texture.height) / Float(flow.a.height)))
+                fscale: SIMD2(Float(a.texture.width) / Float(flow.a.width), Float(a.texture.height) / Float(flow.a.height)),
+                hasHUDMask: hudMask == nil ? 0 : 1,
+                hasLearnedConf: nf.mask.pixelFormat == .rg16Float ? 1 : 0,
+                lowOverhead: lowOverhead)
             if globals.isEmpty { globals = [SIMD2(0, 0)] }
             enc.setFragmentBytes(&p, length: MemoryLayout<NeuralParams>.stride, index: 0)
             enc.setFragmentBytes(&globals, length: MemoryLayout<SIMD2<Float>>.stride * globals.count, index: 1)
@@ -833,6 +1129,8 @@ final class Renderer {
             var globals = b.aux?.globalMotion ?? []
             let mask = b.aux?.changeMask
             enc.setFragmentTexture(mask ?? flow.a, index: 4)
+            let hudMask = b.aux?.hudMask
+            enc.setFragmentTexture(hudMask ?? mask ?? flow.a, index: 5)
             var p = InterpParams(
                 t: t, debugFlow: debug,
                 flowScale: SIMD2(Float(a.texture.width) / Float(flow.a.width),
@@ -840,7 +1138,9 @@ final class Renderer {
                 globalCount: Int32(globals.count),
                 hasMask: mask == nil ? 0 : 1,
                 content: content == .games ? 0 : (content == .video ? 1 : 2),
-                tol: content.matchTolerance)
+                tol: content.matchTolerance,
+                hasHUDMask: hudMask == nil ? 0 : 1,
+                lowOverhead: lowOverhead)
             if globals.isEmpty { globals = [SIMD2(0, 0)] }
             enc.setFragmentBytes(&p, length: MemoryLayout<InterpParams>.stride, index: 0)
             enc.setFragmentBytes(&globals, length: MemoryLayout<SIMD2<Float>>.stride * globals.count, index: 1)
@@ -848,7 +1148,12 @@ final class Renderer {
         }
         if useStencil {
             // Only pixels written by the fast shader replace stencil. Discards leave it at zero.
-            enc.setRenderPipelineState(neural != nil ? neuralFastPipeline : interpFastPipeline)
+            let fastPipeline = if let neural {
+                neural.mask.pixelFormat == .rg16Float ? neuralFastConfidencePipeline : neuralFastPipeline
+            } else {
+                interpFastPipeline
+            }
+            enc.setRenderPipelineState(fastPipeline)
             enc.setDepthStencilState(fastStencilState)
             enc.setStencilReferenceValue(1)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)

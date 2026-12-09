@@ -11,7 +11,24 @@ final class Session: NSObject {
     private let device: MTLDevice
     private let store = FrameStore()
     private let stats = Stats()
-    private let renderer: Renderer
+    private var renderer: Renderer
+    private var sdrRenderer: Renderer?
+    private var hdrRenderer: Renderer?
+    private var pendingHDRRendererTask: Task<Void, Never>?
+    private var useHDR: Bool
+    private var currentScreenID: CGDirectDisplayID?
+    private var pendingHDRToggle: (target: Bool, count: Int)?
+    private var failedHDRAutoTarget: (displayID: CGDirectDisplayID, targetHDR: Bool)?
+    private var dumpDir: URL?
+    private var dumpPlaybackStartedAt: CFTimeInterval?
+    private struct DumpRequest: Sendable {
+        let id: UInt64
+        let directory: URL
+        let completion: (@Sendable (Result<URL, Error>) -> Void)?
+    }
+    private var dumpRequestID: UInt64 = 0
+    private var dumpRequests: [DumpRequest] = []
+    private var dumpTimeouts: [UInt64: DispatchWorkItem] = [:]
     private var capture: Capture?
     private var displayFilter: SCContentFilter?
     private let window: OverlayWindow
@@ -19,9 +36,75 @@ final class Session: NSObject {
     private var maxFPS: Int
     private var effectiveCaptureFPS: Int
     private var steadyCaptureWindows = 0
+    private var effectiveDisplayFPS: Int
+    private var steadyDisplayWindows = 0
+    private var unevenDisplayWindows = 0
+
+    struct GPUContentionRelief {
+        private(set) var isActive = false
+        private var cleanWindows = 0
+
+        mutating func update(drawableWaitMs: Double, drawableMisses: Int = 0, flowMs: Double,
+                             captureLatencyMs: Double, sourceFPS: Double, maxFPS: Int) -> Bool {
+            // Low-FPS (<=40 fps) games have a >=25 ms frame budget, so only treat flow as
+            // overloaded above 8 ms unless drawables are already waiting or missing.
+            let lowFPS = sourceFPS > 0 && sourceFPS <= 40.0
+            let flowOverload = lowFPS ? 8.0 : 5.0
+            let flowClean = lowFPS ? 5.5 : 3.5
+            let overloaded = drawableWaitMs > 3.5
+                || drawableMisses > 0
+                || flowMs > flowOverload
+                || captureLatencyMs > 12.0
+                || sourceFPS > Double(maxFPS) * 0.65
+            if overloaded {
+                isActive = true
+                cleanWindows = 0
+                return true
+            }
+            if isActive {
+                let clean = drawableWaitMs < 2.0
+                    && drawableMisses == 0
+                    && flowMs < flowClean
+                    && captureLatencyMs < 6.0
+                    && sourceFPS <= Double(maxFPS) * 0.58
+                if clean {
+                    cleanWindows += 1
+                    if cleanWindows >= 6 {
+                        isActive = false
+                        cleanWindows = 0
+                    }
+                } else {
+                    cleanWindows = 0
+                }
+            }
+            return isActive
+        }
+
+        mutating func reset() { self = GPUContentionRelief() }
+    }
+    private var gpuRelief = GPUContentionRelief()
 
     private var pointPixelScale: CGFloat = 2
     private var displayLink: CADisplayLink?
+    private final class DisplayLinkTarget: NSObject {
+        private weak var session: Session?
+
+        init(session: Session) { self.session = session }
+
+        @MainActor @objc func tick(_ link: CADisplayLink) { session?.tick(link) }
+    }
+    private struct LateLatch {
+        let id: UInt64
+        let target: CFTimeInterval
+        let contentTime: Double
+        let generation: UInt64
+        let fallback: CapturedFrame
+        let period: Double
+        let timeout: DispatchSourceTimer
+    }
+    private static let renderBudget: CFTimeInterval = 0.0038
+    private var lateLatch: LateLatch?
+    private var lateLatchID: UInt64 = 0
     private var displayLinkIdle = false
     private var emptyStoreSince: CFTimeInterval?
     private var pipelinePaused = false
@@ -46,7 +129,7 @@ final class Session: NSObject {
     private var hudCorner: HUDCorner
     private var latestHUD: (snapshot: Stats.Snapshot, summary: String, details: String)?
     private var hasSeenFrame = false
-    private var debugFlow: Bool
+    private var debugView: DebugView
     private var phase: Double = 0
     private var pacerGeneration: UInt64 = 0
     private var pacer: Pacer
@@ -54,8 +137,11 @@ final class Session: NSObject {
     private var lastJob = ""
     private var ended = false
     private var spaceObserver: NSObjectProtocol?
+    private var screenObserver: NSObjectProtocol?
     private var engine: Engine
     private var engineNote = ""
+    private var powerMonitor: PowerMonitor?
+    private var keepANEWarmRequested: Bool
 
     /// Called once when the session ends on its own (target closed, capture failed). nil = normal.
     var onEnded: ((String?) -> Void)?
@@ -65,42 +151,71 @@ final class Session: NSObject {
     init(target: ResolvedTarget, options: Options) throws {
         self.target = target
         self.options = options
+        dumpDir = options.dumpDir
         hudVisible = options.showHUD
         hudStyle = options.hudStyle
         hudCorner = options.hudCorner
-        debugFlow = options.debugFlow
+        debugView = options.debugView
+        keepANEWarmRequested = options.keepANEWarm
         pacer = Pacer(multiplier: options.multiplier, steady: options.content.steadyPacing)
         engine = options.multiplier == 1 ? .classic : options.engine
 
         guard let device = MTLCreateSystemDefaultDevice() else { throw FGError("no Metal device") }
         self.device = device
-        renderer = try Renderer(device: device, pixelFormat: .bgra8Unorm)
-        renderer.content = options.content
-
         let frame: NSRect
         let level: NSWindow.Level
+        let screen: NSScreen?
         switch target {
         case .window(let w):
             frame = Targeting.cocoaRect(fromCG: w.frame)
             // Above the target, which may itself be raised (a Wine game in exclusive fullscreen).
             level = NSWindow.Level(rawValue: max(NSWindow.Level.floating.rawValue, w.windowLayer + 1))
-            let screen = NSScreen.screens.first { $0.frame.intersects(frame) } ?? NSScreen.main
-            maxFPS = screen?.maximumFramesPerSecond ?? 60
-        case .display(_, let screen):
-            frame = screen.frame
+            screen = NSScreen.screens.first { $0.frame.intersects(frame) } ?? NSScreen.main
+        case .display(_, let targetScreen):
+            screen = targetScreen
+            frame = targetScreen.frame
             level = .screenSaver
-            maxFPS = screen.maximumFramesPerSecond
         }
+        currentScreenID = Self.screenID(for: screen)
+        maxFPS = screen?.maximumFramesPerSecond ?? 60
         effectiveCaptureFPS = maxFPS
+        effectiveDisplayFPS = maxFPS
+
+        let useHDR: Bool
+        switch options.hdrMode {
+        case .on: useHDR = true
+        case .off: useHDR = false
+        case .auto: useHDR = OverlayWindow.screenSupportsHDR(screen)
+        }
+        self.useHDR = useHDR
+        renderer = try Renderer(device: device, pixelFormat: useHDR ? .rgba16Float : .bgra8Unorm)
+        renderer.content = options.content
+        renderer.lowOverheadGamesWarp = options.content == .games
+        renderer.maxInFlightRenders = options.content == .games ? 2 : 3
+        if useHDR {
+            hdrRenderer = renderer
+        } else {
+            sdrRenderer = renderer
+        }
 
         let allSpaces: Bool
         if case .display = target { allSpaces = true } else { allSpaces = false }
-        let overlay = OverlayWindow(frame: frame, level: level, allSpaces: allSpaces)
+        let overlay = OverlayWindow(frame: frame, level: level, allSpaces: allSpaces, hdr: useHDR)
         window = overlay
         hudWindow = HUDWindow(overlay: overlay, corner: options.hudCorner)
         overlay.metalView.metalLayer.device = device
 
         super.init()
+    }
+
+    deinit {
+        pendingHDRRendererTask?.cancel()
+        powerMonitor?.stop()
+        displayLink?.invalidate()
+        trackTimer?.invalidate()
+        hudTimer?.invalidate()
+        if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
     }
 
     func start() async throws {
@@ -160,13 +275,19 @@ final class Session: NSObject {
             frame = screen.frame
         }
         guard !ended else { return }
-        // Half resolution: capture at e.g. 1x instead of 2x Retina (¼ of the pixels to process);
-        // the overlay's layer is scaled up to the window by the compositor.
+        // At reduced resolution, the compositor scales the overlay layer up to the window.
         pointPixelScale = CGFloat(filter.pointPixelScale) * CGFloat(options.renderScale)
 
         let pixelSize = CGSize(width: frame.width * pointPixelScale, height: frame.height * pointPixelScale)
         let flow = options.multiplier == 1 ? nil : try FlowEstimator(device: device)
         var neural: NeuralFlow?
+        if engine == .neural, options.content == .anime,
+           NeuralFlow.locateModel(content: .anime)?.deletingPathExtension().lastPathComponent != "MidNet-anime" {
+            // Anime rendering only uses neural fields from the anime model.
+            renderer.neuralForAnime = false
+            engine = .classic
+            engineNote = " (no anime model)"
+        }
         if engine == .neural {
             do {
                 let n = try NeuralFlow(device: device, content: options.content)
@@ -183,7 +304,8 @@ final class Session: NSObject {
         // Start at the full refresh rate to measure source cadence before considering a lower cap.
         let capture = try Capture(device: device, filter: filter, pixelSize: pixelSize, maxFPS: effectiveCaptureFPS,
                                   store: store, stats: stats, flow: flow, neural: neural,
-                                  useNV12: options.content != .games && flow != nil)
+                                  useNV12: shouldUseNV12(hdr: useHDR),
+                                  useHDR: useHDR, content: options.content)
         capture.crop = crop
         if case .window(let w) = target, Targeting.liveBounds(of: w.windowID)?.onScreen != true {
             pipelinePaused = true
@@ -206,13 +328,51 @@ final class Session: NSObject {
                 }
             }
         }
-        try await capture.start()
+        capture.onFormatUpdateFailed = { [weak self, weak capture] appliedHDR, appliedNV12 in
+            Task { @MainActor in
+                guard let self, let capture, !self.ended, self.capture === capture,
+                      self.useHDR != appliedHDR,
+                      capture.hasDesiredPixelFormats(useNV12: appliedNV12, useHDR: appliedHDR),
+                      let renderer = appliedHDR ? self.hdrRenderer : self.sdrRenderer else { return }
+                let failedTarget = self.useHDR
+                if let screenID = self.currentScreenID {
+                    self.failedHDRAutoTarget = (displayID: screenID, targetHDR: failedTarget)
+                }
+                self.cancelPendingHDRSwitch()
+                self.applyHDRRenderer(appliedHDR, renderer: renderer)
+                self.resetPresentation()
+            }
+        }
+        let powerMonitor = PowerMonitor()
+        self.powerMonitor = powerMonitor
+        self.capture = capture
+        powerMonitor.onChange = { [weak self] state in
+            MainActor.assumeIsolated { self?.applyPowerState(state) }
+        }
+        applyPowerState(powerMonitor.current)
+        do {
+            try await capture.start()
+        } catch {
+            powerMonitor.stop()
+            self.powerMonitor = nil
+            self.capture = nil
+            throw error
+        }
         guard !ended else {
             await capture.stop()
             hideOverlay()
             return
         }
-        self.capture = capture
+        capture.onNewFrame = { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.ended, !self.pipelinePaused else { return }
+                if self.lateLatch != nil {
+                    self.finishLateLatch(arrivedEarly: true)
+                } else if self.displayLinkIdle {
+                    self.setDisplayLinkIdle(false)
+                }
+            }
+        }
 
         installDisplayLink()
         if case .window(let w) = target {
@@ -230,6 +390,10 @@ final class Session: NSObject {
         spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.spaceChanged() }
+        }
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateDisplayConfiguration() }
         }
     }
 
@@ -291,20 +455,30 @@ final class Session: NSObject {
     }
 
     private func resetPresentation() {
+        cancelLateLatch()
         lastJob = ""
         lastShownIndex = 0
         phase = 0
         emptyStoreSince = nil
         pacer.reset()
+        capture?.setNeuralDeadlineBudget(nil)
+        resetGPUContentionRelief()
         setDisplayLinkIdle(false)
+    }
+
+    private func resetGPUContentionRelief() {
+        gpuRelief.reset()
+        capture?.setGPUContentionRelief(false)
     }
 
     private func setPipelinePaused(_ paused: Bool) {
         guard case .window = target, pipelinePaused != paused else { return }
         pipelinePaused = paused
+        if paused { cancelLateLatch() }
         // Capture clears the store and invalidates in-flight frames under the same lock.
         capture?.setPaused(paused)
         if paused {
+            resetGPUContentionRelief()
             hideOverlay()
             resetCaptureFPS()
             cancelResumeFallback()
@@ -361,6 +535,8 @@ final class Session: NSObject {
             guard !ended, let w = content.windows.first(where: { $0.windowID == old.windowID }) else { return }
             if resumeFallback && (pipelinePaused || !awaitingFreshFrame) { return }
             let (filter, crop) = Self.windowFilter(w, content: content)
+            let newScale = CGFloat(filter.pointPixelScale) * CGFloat(options.renderScale)
+            if abs(newScale - pointPixelScale) > 1e-3 { pointPixelScale = newScale }
             resetTimeline()
             let frame = Targeting.liveBounds(of: w.windowID).map { Targeting.cocoaRect(fromCG: $0.rect) } ?? window.frame
             capture.resize(to: CGSize(width: frame.width * pointPixelScale, height: frame.height * pointPixelScale))
@@ -402,14 +578,33 @@ final class Session: NSObject {
     func stop() async {
         guard !ended else { return }
         ended = true
+        cancelPendingHDRSwitch()
+        powerMonitor?.stop()
+        powerMonitor = nil
+        let pendingDumps = dumpRequests
+        dumpRequests.removeAll()
+        for timeout in dumpTimeouts.values { timeout.cancel() }
+        dumpTimeouts.removeAll()
+        for request in pendingDumps {
+            request.completion?(.failure(FGError("session stopped before an interpolated frame was available")))
+        }
+        cancelLateLatch()
         displayLink?.invalidate()
+        displayLink = nil
         capture?.onNewFrame = nil
         trackTimer?.invalidate()
         refreshWork?.cancel()
         displaySpaceRefresh?.cancel()
         displaySpaceRefresh = nil
         hudTimer?.invalidate()
-        if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
+        if let spaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
+            self.spaceObserver = nil
+        }
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
         hideOverlay()
         await capture?.stop()
         store.clear()
@@ -462,17 +657,59 @@ final class Session: NSObject {
         }
     }
 
-    func setDebugFlow(_ on: Bool) {
-        debugFlow = on
+    func setDebugView(_ view: DebugView) {
+        guard debugView != view else { return }
+        debugView = view
         lastJob = ""
         setDisplayLinkIdle(false)
     }
 
+    func setDebugFlow(_ on: Bool) { setDebugView(on ? .flow : .off) }
+
+    func setKeepANEWarm(_ on: Bool) {
+        keepANEWarmRequested = on
+        if let powerMonitor { applyPowerState(powerMonitor.current) }
+    }
+
+    private func applyPowerState(_ state: PowerState) {
+        stats.setPowerThrottle(state.statusBadge)
+        guard let capture else { return }
+        if engine == .neural {
+            capture.neuralEnabled = !state.preferClassicForEfficiency
+        }
+        capture.setKeepANEWarm(keepANEWarmRequested && state.allowANEKeepWarm)
+    }
+
+    func requestDump(to directory: URL, completion: (@Sendable (Result<URL, Error>) -> Void)? = nil) {
+        guard !ended, options.multiplier != 1 else {
+            completion?(.failure(FGError("an active interpolation session is required to dump a frame pair")))
+            return
+        }
+        dumpRequestID &+= 1
+        let id = dumpRequestID
+        dumpRequests.append(DumpRequest(id: id, directory: directory, completion: completion))
+        setDisplayLinkIdle(false)
+        let timeout = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let index = self.dumpRequests.firstIndex(where: { $0.id == id }) else { return }
+                let request = self.dumpRequests.remove(at: index)
+                self.dumpTimeouts.removeValue(forKey: id)
+                request.completion?(.failure(FGError("no interpolated frame within 3 s")))
+            }
+        }
+        dumpTimeouts[id] = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: timeout)
+    }
+
     // MARK: Per-vsync
 
-    @objc private func tick(_ link: CADisplayLink) {
+    private func tick(_ link: CADisplayLink) {
+        guard link === displayLink else { return }
+        if let pending = lateLatch {
+            cancelLateLatch()
+            recordUndrawnHold(frame: pending.fallback, period: pending.period)
+        }
         guard !pipelinePaused, !displayLinkIdle, !displaySpaceSettling, !ended else { return }
-        let layer = window.metalView.metalLayer
         let target = link.targetTimestamp
 
         let awaitingDisplayFrame = awaitingFreshFrame && displayFilter != nil
@@ -485,7 +722,8 @@ final class Session: NSObject {
             emptyStoreSince = nil
             let isNew = f.index != lastShownIndex
             if isNew {
-                guard renderer.draw(.single(f), to: layer, targetTime: target, stats: stats) else { return }
+                guard renderer.draw(.single(f), to: window.metalView.metalLayer, targetTime: target, stats: stats)
+                else { return }
                 lastShownIndex = f.index
                 showOverlayAfterFreshDraw()
             } else {
@@ -501,33 +739,141 @@ final class Session: NSObject {
             pacerGeneration = snapshot.generation
         }
         let frames = snapshot.frames
-        guard let newest = frames.last else {
+        guard !frames.isEmpty else {
             idleIfStatic(since: nil)
             return
         }
         emptyStoreSince = nil
         let cadence = store.cadence()
-        pacer.updateDelay(interval: options.content.steadyPacing ? cadence.baseInterval : cadence.gameInterval,
+        let period = options.content.steadyPacing ? cadence.baseInterval : cadence.gameInterval
+        let times = frames.map(\.displayTime)
+        pacer.updateDelay(interval: period,
                           readyLatency: cadence.readyLatency, now: CACurrentMediaTime(), target: target,
-                          refresh: link.targetTimestamp - link.timestamp, times: frames.map(\.displayTime))
+                          refresh: target - link.timestamp, times: times)
+        if engine == .neural, options.content == .games {
+            capture?.setNeuralDeadlineBudget(min(0.018, max(0.006, period * 0.50)))
+        }
         let r = target - pacer.delay
-        guard let decision = pacer.decide(times: frames.map(\.displayTime), contentTime: r) else { return }
+        guard let decision = pacer.decide(times: times, contentTime: r) else { return }
+        if !options.content.steadyPacing, case .single(let i, .held) = decision,
+           scheduleLateLatch(target: target, contentTime: r, generation: snapshot.generation,
+                             fallback: frames[i], period: period) {
+            return
+        }
+        present(decision, frames: frames, target: target, period: period)
+    }
 
+    private func scheduleLateLatch(target: CFTimeInterval, contentTime: Double, generation: UInt64,
+                                   fallback: CapturedFrame, period: Double) -> Bool {
+        let waitBudget = target - CACurrentMediaTime() - Self.renderBudget
+        guard waitBudget > 0.001, lateLatch == nil else { return false }
+
+        lateLatchID &+= 1
+        let id = lateLatchID
+        let deadline = DispatchTime.now() + min(waitBudget, 0.0045)
+        let timeout = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        timeout.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.lateLatch?.id == id else { return }
+                self.finishLateLatch(arrivedEarly: false)
+            }
+        }
+        lateLatch = LateLatch(id: id, target: target, contentTime: contentTime, generation: generation,
+                              fallback: fallback, period: period, timeout: timeout)
+        timeout.schedule(deadline: deadline, leeway: .microseconds(250))
+        timeout.activate()
+        // A frame may have arrived after the tick's snapshot.
+        if store.latest()?.index != fallback.index {
+            finishLateLatch(arrivedEarly: true)
+        }
+        return true
+    }
+
+    private func cancelLateLatch() {
+        guard let lateLatch else { return }
+        lateLatch.timeout.cancel()
+        self.lateLatch = nil
+    }
+
+    private func finishLateLatch(arrivedEarly: Bool) {
+        guard let pending = lateLatch else { return }
+        guard !ended, !pipelinePaused, !displayLinkIdle, !displaySpaceSettling else {
+            cancelLateLatch()
+            return
+        }
+        guard CACurrentMediaTime() < pending.target else {
+            cancelLateLatch()
+            recordUndrawnHold(frame: pending.fallback, period: pending.period)
+            return
+        }
+        let snapshot = store.snapshot()
+        if snapshot.generation != pacerGeneration {
+            pacer.reset()
+            pacerGeneration = snapshot.generation
+        }
+        let canDrawFallback = snapshot.generation == pending.generation
+        let cutoff = pending.target - Self.renderBudget
+        guard CACurrentMediaTime() <= cutoff else {
+            finishLateLatchWithFallback(pending, canDraw: canDrawFallback)
+            return
+        }
+        let frames = snapshot.frames
+        guard let decision = pacer.decide(times: frames.map(\.displayTime), contentTime: pending.contentTime) else {
+            cancelLateLatch()
+            return
+        }
+        guard CACurrentMediaTime() <= cutoff else {
+            finishLateLatchWithFallback(pending, canDraw: canDrawFallback)
+            return
+        }
+        if case .single(_, .held) = decision {
+            guard !arrivedEarly else { return }
+            cancelLateLatch()
+            present(decision, frames: frames, target: pending.target, period: pending.period)
+        } else {
+            cancelLateLatch()
+            if present(decision, frames: frames, target: pending.target, period: pending.period) {
+                stats.recordLateLatchSave()
+            }
+        }
+    }
+
+    private func finishLateLatchWithFallback(_ pending: LateLatch, canDraw: Bool) {
+        cancelLateLatch()
+        if canDraw, CACurrentMediaTime() < pending.target {
+            if !present(.single(index: 0, kind: .held), frames: [pending.fallback],
+                        target: pending.target, period: pending.period) {
+                stats.recordPresent(.held, drew: false, glassLatency: nil)
+            }
+        } else {
+            recordUndrawnHold(frame: pending.fallback, period: pending.period)
+        }
+    }
+
+    private func recordUndrawnHold(frame: CapturedFrame, period: Double) {
+        noteStarvationIfOverdue(frame: frame, period: period)
+        stats.recordPresent(.held, drew: false, glassLatency: nil)
+    }
+
+    private func noteStarvationIfOverdue(frame: CapturedFrame, period: Double) {
+        // Long gaps usually come from duplicate content, where holding is correct.
+        let limit = options.content.steadyPacing ? 1.5 : 2.0
+        let phaseOffset = options.multiplier >= 2 ? period / Double(options.multiplier) : 0
+        if CACurrentMediaTime() - frame.arrivalTime - phaseOffset < limit * period { pacer.noteStarved() }
+    }
+
+    @discardableResult
+    private func present(_ decision: Pacer.Decision, frames: [CapturedFrame], target: CFTimeInterval,
+                         period: Double) -> Bool {
         let job: Renderer.Job
         let kind: Stats.PresentKind
-        var contentTime: Double? = r
+        var contentTime: Double?
         phase = 0
         switch decision {
         case .single(let i, let k):
             job = .single(frames[i]); kind = k
             if k == .held {
-                // Starvation only matters while the source is moving; a static app "holds" forever
-                // and has no meaningful latency.
-                // A real late frame is overdue by less than ~1.5 frame periods; longer gaps are
-                // duplicates (static shots, drawings on twos/threes) where holding is correct.
-                let period = options.content.steadyPacing ? cadence.baseInterval : cadence.gameInterval
-                let limit = options.content.steadyPacing ? 1.5 : 2.0
-                if CACurrentMediaTime() - frames[i].arrivalTime < limit * period { pacer.noteStarved() }
+                noteStarvationIfOverdue(frame: frames[i], period: period)
                 contentTime = nil
             } else {
                 pacer.noteFed()
@@ -548,17 +894,74 @@ final class Session: NSObject {
         }
         // Same frames at the same phase as last vsync (source slower than the output steps, or static):
         // the layer still shows that image, so skip the GPU work entirely.
-        let debugMode = options.debugView != 0 ? options.debugView : (debugFlow ? 1 : 0)
+        let debugMode = debugView.mode
         let identity = job.identity + "d\(debugMode)"
         let drew = identity != lastJob
         if drew {
-            guard renderer.draw(job, to: layer, debugMode: debugMode, targetTime: target, stats: stats) else { return }
+            guard renderer.draw(job, to: window.metalView.metalLayer, debugMode: debugMode, targetTime: target, stats: stats)
+            else { return false }
             lastJob = identity
             showOverlayAfterFreshDraw()
         } else {
-            idleIfStatic(since: newest)
+            idleIfStatic(since: frames.last)
         }
+        dumpPairIfRequested(job, drew: drew)
         stats.recordPresent(kind, drew: drew, glassLatency: contentTime.map { target - $0 })
+        return true
+    }
+
+    // Published frames keep their render textures alive and read-only for the dump queue.
+    private struct DumpPair: @unchecked Sendable {
+        let a: CapturedFrame
+        let b: CapturedFrame
+        let flow: (a: MTLTexture, b: MTLTexture)
+        let t: Float
+    }
+
+    private func dumpPairIfRequested(_ job: Renderer.Job, drew: Bool) {
+        var cliDirectory: URL?
+        if drew, let dumpDir {
+            let now = CACurrentMediaTime()
+            let started = dumpPlaybackStartedAt ?? now
+            dumpPlaybackStartedAt = started
+            if hasSeenFrame, now - started >= 0.5, let snapshot = latestHUD?.snapshot, snapshot.presentFPS > 0 {
+                cliDirectory = dumpDir
+            }
+        }
+        guard cliDirectory != nil || !dumpRequests.isEmpty,
+              case .interpolate(let a, let b, let flow, let t) = job else { return }
+        var requests = dumpRequests
+        dumpRequests.removeAll()
+        for request in requests {
+            dumpTimeouts.removeValue(forKey: request.id)?.cancel()
+        }
+        if let cliDirectory {
+            dumpDir = nil
+            requests.append(DumpRequest(id: 0, directory: cliDirectory, completion: nil))
+        }
+        var snapshot = latestHUD?.snapshot ?? Stats.Snapshot()
+        snapshot.delayMs = pacer.delay * 1000
+        let line = statsLine(snapshot, summary: statsSummary(snapshot))
+        let content = options.content
+        let engine = engine
+        let neuralForAnime = renderer.neuralForAnime
+        let pair = DumpPair(a: a, b: b, flow: flow, t: t)
+        DispatchQueue.global(qos: .utility).async { [device, requests] in
+            for request in requests {
+                let result = Result {
+                    try FrameDump.write(device: device, a: pair.a, b: pair.b, flow: pair.flow, t: pair.t,
+                                        content: content, engine: engine, neuralForAnime: neuralForAnime,
+                                        statsLine: line, to: request.directory)
+                }
+                switch result {
+                case .success(let path): fputs("dumped frame pair to \(path.path)\n", stderr)
+                case .failure(let error): fputs("error: could not dump frame pair: \(error)\n", stderr)
+                }
+                if let completion = request.completion {
+                    DispatchQueue.main.async { completion(result) }
+                }
+            }
+        }
     }
 
     private func idleIfStatic(since frame: CapturedFrame?) {
@@ -568,22 +971,15 @@ final class Session: NSObject {
         let lastActivity = frame?.arrivalTime ?? emptyStoreSince ?? now
         guard now - lastActivity > 1 else { return }
         setDisplayLinkIdle(true)
-        // A frame may have been published between the tick's snapshot and arming the callback.
+        // A frame may have been published between the tick's snapshot and pausing the link.
         if store.latest()?.index != frame?.index { setDisplayLinkIdle(false) }
     }
 
     private func setDisplayLinkIdle(_ idle: Bool) {
         guard displayLinkIdle != idle else { return }
         displayLinkIdle = idle
-        if idle {
-            capture?.onNewFrame = { [weak self] in
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.pipelinePaused, !self.ended else { return }
-                    self.setDisplayLinkIdle(false)
-                }
-            }
-        } else {
-            capture?.onNewFrame = nil
+        if !idle, options.content == .games, effectiveCaptureFPS < min(60, maxFPS) {
+            setCaptureFPS(maxFPS)
         }
         updatePipelineScheduling()
     }
@@ -594,10 +990,12 @@ final class Session: NSObject {
     }
 
     private func installDisplayLink(on screen: NSScreen? = nil) {
+        cancelLateLatch()
         displayLink?.invalidate()
-        let selector = #selector(tick(_:))
-        let link = screen?.displayLink(target: self, selector: selector)
-            ?? window.metalView.displayLink(target: self, selector: selector)
+        let target = DisplayLinkTarget(session: self)
+        let selector = #selector(DisplayLinkTarget.tick(_:))
+        let link = screen?.displayLink(target: target, selector: selector)
+            ?? window.metalView.displayLink(target: target, selector: selector)
         displayLink = link
         link.isPaused = pipelinePaused || displayLinkIdle
         updateDisplayLinkRate()
@@ -605,8 +1003,9 @@ final class Session: NSObject {
     }
 
     private func updateDisplayLinkRate() {
-        let hz = Float(maxFPS)
-        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, hz), maximum: hz, preferred: hz)
+        let targetHz = Float(min(effectiveDisplayFPS, maxFPS))
+        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, targetHz), maximum: targetHz,
+                                                               preferred: targetHz)
     }
 
     // MARK: Window tracking
@@ -647,25 +1046,23 @@ final class Session: NSObject {
         // Follow the observed origin while the overlay stays at its last settled position.
         // WindowServer can report the target as on screen while it slides onto a neighboring display.
         let previousOrigin = lastObservedSlideOrigin ?? window.frame.origin
-        if newFrame.origin != previousOrigin,
-           lastObservedSlideOrigin != nil || (live.onScreen && newFrame.size == window.frame.size && NSEvent.pressedMouseButtons == 0) {
+        let stillMoving = newFrame.origin != previousOrigin
+        if stillMoving, lastObservedSlideOrigin != nil || (live.onScreen && NSEvent.pressedMouseButtons == 0) {
             lastAnimatedMove = now
             lastObservedSlideOrigin = newFrame.origin
             setPipelinePaused(true)
             updateTrackingRate()
-            return
         }
-        guard live.onScreen, NSScreen.screens.contains(where: { $0.frame.intersects(newFrame) }) else {
-            setPipelinePaused(true)
-            return
-        }
+        let intersectsAnyScreen = NSScreen.screens.contains { $0.frame.intersects(newFrame) }
         if let t = lastAnimatedMove {
-            guard now - t >= 0.25,
-                  newFrame.origin == window.frame.origin || NSScreen.screens.contains(where: {
-                      $0.frame.insetBy(dx: -4, dy: -4).contains(newFrame)
-                  }) else { return }
+            guard Self.canSettleAnimatedMove(elapsed: now - t, onScreen: live.onScreen,
+                                            intersectsAnyScreen: intersectsAnyScreen, stillMoving: stillMoving)
+            else { return }
             lastAnimatedMove = nil
             lastObservedSlideOrigin = nil
+        } else if !live.onScreen || !intersectsAnyScreen {
+            setPipelinePaused(true)
+            return
         }
 
         // Stay above the target. Wine games raise their window (level 26) only while focused, so the
@@ -676,14 +1073,20 @@ final class Session: NSObject {
             hudWindow.level = NSWindow.Level(rawValue: level.rawValue + 1)
         }
 
-        if newFrame != window.frame {
-            if newFrame.size != window.frame.size {
-                resetTimeline()
-                capture?.resize(to: CGSize(width: newFrame.width * pointPixelScale,
-                                           height: newFrame.height * pointPixelScale))
-                scheduleRefresh()
-            }
-            setOverlayFrame(newFrame)
+        let sizeChanged = newFrame.size != window.frame.size
+        if newFrame != window.frame { setOverlayFrame(newFrame) }
+        let screen = currentScreen()
+        let expectedScale = screen.map { $0.backingScaleFactor * CGFloat(options.renderScale) } ?? pointPixelScale
+        let scaleChanged = abs(expectedScale - pointPixelScale) > 1e-3
+        if scaleChanged { pointPixelScale = expectedScale }
+        if sizeChanged || scaleChanged {
+            capture?.resize(to: CGSize(width: newFrame.width * pointPixelScale,
+                                       height: newFrame.height * pointPixelScale))
+            resetTimeline()
+            if sizeChanged { scheduleRefresh() }
+        }
+        if let screenID = Self.screenID(for: screen), screenID != currentScreenID {
+            updateDisplayConfiguration()
         }
         setPipelinePaused(false)
         if window.isVisible {
@@ -693,23 +1096,136 @@ final class Session: NSObject {
         }
     }
 
+    nonisolated static func canSettleAnimatedMove(elapsed: CFTimeInterval, onScreen: Bool,
+                                                 intersectsAnyScreen: Bool, stillMoving: Bool) -> Bool {
+        !stillMoving && elapsed >= 0.25 && onScreen && intersectsAnyScreen
+    }
+
     private func setOverlayFrame(_ frame: NSRect) {
         window.setFrame(frame, display: false)
         hudWindow.position(relativeTo: window.frame, corner: hudCorner)
     }
 
+    private func currentScreen() -> NSScreen? {
+        switch target {
+        case .window: return window.screen ?? NSScreen.screens.first { $0.frame.intersects(window.frame) }
+        case .display(let display, let fallbackScreen): return Targeting.screen(for: display) ?? fallbackScreen
+        }
+    }
+
+    private static func screenID(for screen: NSScreen?) -> CGDirectDisplayID? {
+        (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+
+    nonisolated static func nextHDRState(current: Bool, desired: Bool, screenChanged: Bool,
+                                        pending: inout (target: Bool, count: Int)?) -> Bool {
+        guard !screenChanged, desired != current else {
+            pending = nil
+            return desired
+        }
+        let previousCount = pending?.target == desired ? pending?.count : nil
+        let count = (previousCount ?? 0) + 1
+        if count >= 6 {
+            pending = nil
+            return desired
+        }
+        pending = (target: desired, count: count)
+        return current
+    }
+
+    private func updateDisplayConfiguration(pollHDR: Bool = false) {
+        guard !ended else { return }
+        guard let screen = currentScreen(), let screenID = Self.screenID(for: screen) else {
+            cancelPendingHDRSwitch()
+            return
+        }
+        let screenChanged = currentScreenID != nil && currentScreenID != screenID
+        currentScreenID = screenID
+        if screenChanged { failedHDRAutoTarget = nil }
+        guard options.hdrMode == .auto else { return }
+        let desired = OverlayWindow.screenSupportsHDR(screen, currentlyHDR: useHDR)
+        guard desired != useHDR else {
+            failedHDRAutoTarget = nil
+            cancelPendingHDRSwitch()
+            return
+        }
+        if let failed = failedHDRAutoTarget, failed.displayID == screenID, failed.targetHDR == desired {
+            return
+        }
+        // Only timed polls advance same-display hysteresis. Screen changes can switch immediately.
+        guard pendingHDRRendererTask == nil, screenChanged || pollHDR else { return }
+        let newHDR = Self.nextHDRState(current: useHDR, desired: desired, screenChanged: screenChanged,
+                                      pending: &pendingHDRToggle)
+        guard newHDR != useHDR else { return }
+        if let cached = newHDR ? hdrRenderer : sdrRenderer {
+            applyHDRSwitch(newHDR, renderer: cached)
+            return
+        }
+
+        let device = self.device
+        pendingHDRRendererTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let result = Result {
+                try Renderer(device: device, pixelFormat: newHDR ? .rgba16Float : .bgra8Unorm)
+            }
+            await self?.finishHDRRendererCompilation(result, hdr: newHDR)
+        }
+    }
+
+    private func cancelPendingHDRSwitch() {
+        pendingHDRToggle = nil
+        pendingHDRRendererTask?.cancel()
+        pendingHDRRendererTask = nil
+    }
+
+    private func finishHDRRendererCompilation(_ result: sending Result<Renderer, Error>, hdr: Bool) {
+        guard !Task.isCancelled, !ended else { return }
+        pendingHDRRendererTask = nil
+        guard useHDR != hdr, let screen = currentScreen(),
+              OverlayWindow.screenSupportsHDR(screen, currentlyHDR: useHDR) == hdr else { return }
+        switch result {
+        case .success(let compiled):
+            if hdr {
+                hdrRenderer = compiled
+            } else {
+                sdrRenderer = compiled
+            }
+            applyHDRSwitch(hdr, renderer: compiled)
+        case .failure(let error):
+            fputs("warning: could not switch the overlay to \(hdr ? "HDR" : "SDR"): \(error)\n", stderr)
+        }
+    }
+
+    private func shouldUseNV12(hdr: Bool) -> Bool {
+        !hdr && !options.forceBGRA && options.multiplier != 1
+    }
+
+    private func applyHDRSwitch(_ hdr: Bool, renderer newRenderer: Renderer) {
+        applyHDRRenderer(hdr, renderer: newRenderer)
+        capture?.setPixelFormats(useNV12: shouldUseNV12(hdr: hdr), useHDR: hdr)
+        resetTimeline()
+    }
+
+    private func applyHDRRenderer(_ hdr: Bool, renderer newRenderer: Renderer) {
+        newRenderer.content = renderer.content
+        newRenderer.engine = renderer.engine
+        newRenderer.neuralForAnime = renderer.neuralForAnime
+        newRenderer.lowOverheadGamesWarp = renderer.lowOverheadGamesWarp
+        newRenderer.maxInFlightRenders = renderer.maxInFlightRenders
+
+        useHDR = hdr
+        renderer = newRenderer
+        window.configureHDR(hdr)
+    }
+
     /// Follow refresh-rate changes (System Settings → Displays, or the overlay moving to another
     /// monitor): the display link's range and the capture rate are both set from it.
     private func updateRefreshRate() {
-        let screen: NSScreen?
-        switch target {
-        case .window: screen = window.screen ?? NSScreen.screens.first { $0.frame.intersects(window.frame) }
-        case .display(_, let s): screen = NSScreen.screens.first { $0.frame == s.frame } ?? s
+        if let hz = currentScreen()?.maximumFramesPerSecond, hz > 0, hz != maxFPS {
+            maxFPS = hz
+            resetCaptureFPS()
         }
-        guard let hz = screen?.maximumFramesPerSecond, hz > 0, hz != maxFPS else { return }
-        maxFPS = hz
-        updateDisplayLinkRate()
-        resetCaptureFPS()
+        updateDisplayConfiguration(pollHDR: true)
     }
 
     private func setCaptureFPS(_ fps: Int) {
@@ -721,15 +1237,105 @@ final class Session: NSObject {
     private func resetCaptureFPS() {
         steadyCaptureWindows = 0
         setCaptureFPS(maxFPS)
+        steadyDisplayWindows = 0
+        unevenDisplayWindows = 0
+        setDisplayFPS(maxFPS)
     }
 
-    private func updateCaptureFPS(sourceFPS: Double) {
-        guard options.content.steadyPacing, maxFPS > 60, !pipelinePaused else { return }
-        let baseInterval = store.cadence().baseInterval
+    nonisolated static func nextGameCaptureFPS(current: Int, maxFPS: Int, sourceFPS: Double,
+                                             idle: Bool, steadyWindows: inout Int) -> Int {
+        if idle, maxFPS >= 60 {
+            steadyWindows = 0
+            return 30
+        }
+        guard maxFPS > 60 else {
+            steadyWindows = 0
+            return maxFPS
+        }
+        if sourceFPS > 38.0 {
+            steadyWindows = 0
+            return maxFPS
+        }
+        if sourceFPS > 1.0 && sourceFPS <= 34.0 {
+            if current == 60 { return 60 }
+            steadyWindows += 1
+            if steadyWindows >= 3 { return 60 }
+            return maxFPS
+        }
+        steadyWindows = 0
+        return current == 30 ? maxFPS : current
+    }
+
+    nonisolated static func nextGameDisplayFPS(current: Int, maxFPS: Int, multiplier: Int,
+                                             sourceFPS: Double, evenCadence: Bool, reliefActive: Bool,
+                                             steadyWindows: inout Int, unevenWindows: inout Int) -> Int {
+        guard maxFPS > 60, maxFPS % 60 == 0 else {
+            steadyWindows = 0
+            unevenWindows = 0
+            return maxFPS
+        }
+        switch multiplier {
+        case 2:
+            guard sourceFPS <= 38.0 else {
+                steadyWindows = 0
+                unevenWindows = 0
+                return maxFPS
+            }
+            if current == 60 {
+                if evenCadence {
+                    unevenWindows = 0
+                    return 60
+                }
+                steadyWindows = 0
+                unevenWindows += 1
+                if unevenWindows < 2 { return 60 }
+                unevenWindows = 0
+                return maxFPS
+            }
+            unevenWindows = 0
+            guard evenCadence else {
+                steadyWindows = 0
+                return maxFPS
+            }
+            if sourceFPS > 1.0 && sourceFPS <= 33.5 {
+                steadyWindows += 1
+                if steadyWindows >= 3 { return 60 }
+                return maxFPS
+            }
+            steadyWindows = 0
+            return current
+        case 0:
+            steadyWindows = 0
+            unevenWindows = 0
+            // Prevent Auto mode from blasting 120 warps/sec and starving a heavy game that has
+            // already fallen below 24 fps under GPU contention.
+            if reliefActive && sourceFPS > 1.0 && sourceFPS < 24.0 {
+                return 60
+            }
+            if current == 60 && (reliefActive || (sourceFPS > 1.0 && sourceFPS < 28.0)) {
+                return 60
+            }
+            return maxFPS
+        default:
+            steadyWindows = 0
+            unevenWindows = 0
+            return maxFPS
+        }
+    }
+
+    private func updateCaptureFPS(sourceFPS: Double, baseInterval: Double) {
+        if !options.content.steadyPacing {
+            let next = Self.nextGameCaptureFPS(current: effectiveCaptureFPS, maxFPS: maxFPS,
+                                               sourceFPS: sourceFPS, idle: displayLinkIdle,
+                                               steadyWindows: &steadyCaptureWindows)
+            setCaptureFPS(next)
+            return
+        }
         let ratio = 60.0 * baseInterval
         let nearInteger = ratio >= 1.85 && abs(ratio - ratio.rounded()) < 0.06
         if !nearInteger || sourceFPS > 34.0 {
-            resetCaptureFPS()
+            steadyCaptureWindows = 0
+            setCaptureFPS(maxFPS)
         } else if effectiveCaptureFPS == maxFPS {
             if baseInterval >= 1.0 / 32.0, sourceFPS > 1.0, sourceFPS <= 32.5 {
                 steadyCaptureWindows += 1
@@ -740,21 +1346,97 @@ final class Session: NSObject {
         }
     }
 
+    private func setDisplayFPS(_ fps: Int) {
+        guard effectiveDisplayFPS != fps else { return }
+        effectiveDisplayFPS = fps
+        pacer.reset()
+        updateDisplayLinkRate()
+    }
+
+    private func updateDisplayFPS(sourceFPS: Double, baseInterval: Double) {
+        let ratio = 60.0 * baseInterval
+        let ticksPerSourceFrame = ratio.rounded()
+        let nearInteger60 = ratio >= 0.94 && abs(ratio - ticksPerSourceFrame) < 0.06
+        switch options.multiplier {
+        case 1:
+            var steady = nearInteger60
+            if steady, !options.content.steadyPacing {
+                // A game can vary its frame rate while all frame timestamps stay on the display grid.
+                let times = store.all().map(\.displayTime)
+                steady = times.count >= 4 && zip(times, times.dropFirst()).allSatisfy {
+                    abs(60.0 * ($1 - $0) - ticksPerSourceFrame) < 0.06
+                }
+            }
+            if !steady || sourceFPS > 62.0 {
+                steadyDisplayWindows = 0
+                setDisplayFPS(maxFPS)
+            } else if effectiveDisplayFPS == maxFPS {
+                if sourceFPS > 1.0, sourceFPS <= 60.5 {
+                    steadyDisplayWindows += 1
+                    if steadyDisplayWindows >= 3 { setDisplayFPS(60) }
+                } else {
+                    steadyDisplayWindows = 0
+                }
+            }
+        case 0 where !options.content.steadyPacing, 2:
+            // Each source interval needs an even number of 60 Hz ticks for equally spaced 2× phases.
+            // Check every recent gap so 3:2 pulldown (2/3 ticks) or odd duplicate skips stay at maxFPS.
+            var evenCadence = false
+            if options.multiplier == 2, nearInteger60, ticksPerSourceFrame.truncatingRemainder(dividingBy: 2) == 0 {
+                let times = store.all().map(\.displayTime)
+                evenCadence = times.count >= 4 && zip(times, times.dropFirst()).allSatisfy {
+                    let ticks = 60.0 * ($1 - $0)
+                    let rounded = ticks.rounded()
+                    return rounded >= 2 && abs(ticks - rounded) < 0.06 && Int(rounded) % 2 == 0
+                }
+            }
+            if options.content.steadyPacing {
+                setDisplayFPS(effectiveCaptureFPS == 60 && sourceFPS <= 32.5 && evenCadence ? 60 : maxFPS)
+            } else {
+                let next = Self.nextGameDisplayFPS(current: effectiveDisplayFPS, maxFPS: maxFPS,
+                                                   multiplier: options.multiplier, sourceFPS: sourceFPS,
+                                                   evenCadence: evenCadence, reliefActive: gpuRelief.isActive,
+                                                   steadyWindows: &steadyDisplayWindows,
+                                                   unevenWindows: &unevenDisplayWindows)
+                setDisplayFPS(next)
+            }
+        default:
+            setDisplayFPS(maxFPS)
+        }
+    }
+
     // MARK: HUD
 
     private func updateHUD() {
         var s = stats.roll()
         hasSeenFrame = hasSeenFrame || s.sourceFPS > 0
-        updateCaptureFPS(sourceFPS: s.sourceFPS)
+        if options.content == .games, !pipelinePaused, s.sourceFPS > 0 {
+            let relief = gpuRelief.update(drawableWaitMs: s.drawableWaitMs, drawableMisses: s.drawableMisses,
+                                          flowMs: s.flowMs, captureLatencyMs: s.captureLatencyMs,
+                                          sourceFPS: s.sourceFPS, maxFPS: maxFPS)
+            capture?.setGPUContentionRelief(relief)
+        }
+        if !pipelinePaused, maxFPS > 60 || options.content == .games {
+            let baseInterval = store.cadence().baseInterval
+            updateCaptureFPS(sourceFPS: s.sourceFPS, baseInterval: baseInterval)
+            if maxFPS > 60, maxFPS % 60 == 0 {
+                updateDisplayFPS(sourceFPS: s.sourceFPS, baseInterval: baseInterval)
+            }
+        }
         s.delayMs = options.multiplier == 1 ? 0 : pacer.delay * 1000
         onStats?(s)
 
-        let summary = String(
-            format: "src %5.1f fps (raw %5.1f) │ out %5.1f │ gen %5.1f │ hold %4.1f │ glass %5.1f ms │ arrive %4.1f ms",
-            s.sourceFPS, s.deliveredFPS, s.presentFPS, s.generatedFPS, s.heldFPS, s.glassLatencyMs, s.captureLatencyMs)
+        let summary = statsSummary(s)
         latestHUD = (s, summary, detailedHUDTiming(s))
-        if options.logStats { logStats(s, summary: summary) }
+        if options.logStats {
+            print(statsLine(s, summary: summary)); fflush(stdout)
+        }
         if hudVisible { renderHUD() }
+    }
+
+    private func statsSummary(_ s: Stats.Snapshot) -> String {
+        String(format: "src %5.1f fps (raw %5.1f) │ out %5.1f │ gen %5.1f │ hold %4.1f │ glass %5.1f ms │ arrive %4.1f ms",
+               s.sourceFPS, s.deliveredFPS, s.presentFPS, s.generatedFPS, s.heldFPS, s.glassLatencyMs, s.captureLatencyMs)
     }
 
     private func renderHUD() {
@@ -770,26 +1452,37 @@ final class Session: NSObject {
     }
 
     private func detailedHUDTiming(_ s: Stats.Snapshot) -> String {
-        let mode = "\(options.content.label)·\(options.modeName)·\(engine.label)\(engineNote)"
+        var mode = "\(options.content.label)·\(options.modeName)·\(engine.label)\(engineNote)"
+        if let throttle = s.powerThrottle { mode += " │ throttle \(throttle)" }
+        if gpuRelief.isActive { mode += " · gpu relief" }
         let present = String(format: "present%+5.1f wait%5.1f miss%2d", s.presentOffsetMs, s.drawableWaitMs, s.drawableMisses)
         guard options.multiplier != 1 else { return "\(present) │ \(mode)" }
 
         var compute = String(format: "flow %5.2f", s.flowMs)
         if engine == .neural { compute += String(format: " │ model %5.1f/%3.0f%%", s.neuralMs, s.neuralCoverage * 100) }
+        compute += String(format: " │ gate %.0f%%", s.gateFraction * 100)
+        if !options.content.steadyPacing { compute += " · latch \(s.lateLatchSaves)" }
+        if s.neuralDeadlineSkips > 0 { compute += " · skip \(s.neuralDeadlineSkips)" }
         let delay = delayTiming(s, format: "delay %5.1f [src%5.1f ready%5.1f lead%5.1f m%5.1f Δ%+5.1f] ms t%4.2f")
         return "\(compute) │ \(delay) │ \(present) │ \(mode)"
     }
 
-    private func logStats(_ s: Stats.Snapshot, summary: String) {
+    func statsLine(_ s: Stats.Snapshot, summary: String) -> String {
+        let delay = delayTiming(s, format: "delay %.1f [src%.1f ready%.1f lead%.1f m%.1f Δ%+.1f] ms t%.2f")
+        return Self.statsLine(s, summary: summary, options: options, engine: engine,
+                              engineNote: engineNote, delayBreakdown: delay)
+    }
+
+    static func statsLine(_ s: Stats.Snapshot, summary: String, options: Options, engine: Engine,
+                          engineNote: String, delayBreakdown: String) -> String {
         var line = " \(summary)"
         if options.multiplier != 1 {
             line += String(format: " │ flow %4.2f ms", s.flowMs)
             if engine == .neural { line += String(format: " │ model %4.1f ms %3.0f%%", s.neuralMs, s.neuralCoverage * 100) }
-            let delay = delayTiming(s, format: "delay %.1f [src%.1f ready%.1f lead%.1f m%.1f Δ%+.1f] ms t%.2f")
-            line += " │ \(delay)"
+            line += " │ \(delayBreakdown)"
             line += String(format: " present%+.1f ms wait%.1f miss%d", s.presentOffsetMs, s.drawableWaitMs, s.drawableMisses)
         }
         line += " │ \(options.content.label) · \(options.modeName) · \(engine.label)\(engineNote) "
-        print(line); fflush(stdout)
+        return line
     }
 }

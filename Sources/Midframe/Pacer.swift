@@ -2,9 +2,9 @@ import Foundation
 
 /// Decides, for each vsync, which content time to show and how to make it.
 ///
-/// Interpolating between real frames A and B requires B to exist, so output runs `delay` behind:
-/// at vsync T we show the scene as of r = T − delay, which must lie between two frames we hold.
-/// Games on the refresh grid reserve only the generated portion of a source interval.
+/// Output runs `delay` behind, so at vsync T we show the scene as of r = T − delay.
+/// Interpolating between real frames A and B requires both to be ready.
+/// With a locked cadence, reserve only the generated portion of a source interval.
 struct Pacer {
     /// Output frames per source frame: 2 or 3 quantise the phase to k/N; 0 = auto (continuous phase).
     let multiplier: Int
@@ -16,47 +16,59 @@ struct Pacer {
     private(set) var jitterMargin: Double = 0.0015
     private var starving = false
     private var lastUpdate: Double?
+    private var lastInterval: Double = 0
     private var lastStarved = -Double.infinity
     private(set) var lockedRefresh: Double = 0
     private(set) var lockedSteps: Int = 0
+    private var lockedPhase: Double?
     private var lowerStepSince: Double?
     private var requirements: [(time: Double, ready: Double, lead: Double)] = []
+    private var requirementsRefresh: Double = 0
     private var lastTarget: Double?
-    private var cadenceStart: Double?
-    private var cadenceAnchor: Double?
+    private var cadenceAnchor: (time: Double, refresh: Double)?
     private var cadenceLast: Double?
     private var cadenceMultiple = 0
     private var cadenceRefresh: Double = 0
+
+    private static func refreshChanged(_ a: Double, _ b: Double) -> Bool {
+        abs(a - b) > max(a, b) * 0.02
+    }
 
     /// Qualify distinct source frames, not display callbacks. Grid alignment alone is
     /// insufficient: irregular games also deliver every frame on the display grid.
     private mutating func qualifyCadence(refresh: Double, times: [Double]) -> Bool {
         guard refresh > 0, times.count >= 4 else { return false }
         let n = Int(((times[1] - times[0]) / refresh).rounded())
+        let newest = times.last!
+        let sourceInterval = (newest - times[0]) / Double(times.count - 1)
         let consistent = n >= 1 && n <= 12 && zip(times, times.dropFirst()).allSatisfy {
             abs(($1 - $0) - Double(n) * refresh) < refresh * 0.06
         }
-        guard consistent else {
-            cadenceStart = nil; cadenceAnchor = nil; cadenceLast = nil
+        guard consistent, !Self.refreshChanged(sourceInterval, Double(n) * refresh) else {
+            cadenceAnchor = nil; cadenceLast = nil
             return false
         }
-        let newest = times.last!
-        if cadenceMultiple != n || abs(cadenceRefresh - refresh) > 1e-6
+        if cadenceMultiple != n || Self.refreshChanged(cadenceRefresh, refresh)
             || newest < (cadenceLast ?? newest)
             || newest - (cadenceLast ?? newest) > Double(n) * refresh * 1.5 {
-            cadenceStart = nil; cadenceAnchor = nil
+            cadenceAnchor = nil
+            cadenceRefresh = refresh
         }
         cadenceMultiple = n
-        cadenceRefresh = refresh
-        if cadenceStart == nil { cadenceStart = times[0]; cadenceAnchor = times[0] }
-        let steps = (newest - cadenceAnchor!) / refresh
+        // Measure accumulated phase on the source clock so refresh noise doesn't grow with the span.
+        let sourceRefresh = sourceInterval / Double(n)
+        let anchor = cadenceAnchor ?? (time: times[0], refresh: sourceRefresh)
+        cadenceAnchor = anchor
+        let steps = (newest - anchor.time) / anchor.refresh
         if abs(steps - steps.rounded()) >= 0.06 {
-            cadenceStart = newest; cadenceAnchor = newest
+            cadenceAnchor = (newest, sourceRefresh)
+            cadenceLast = newest
+            return false
         }
         cadenceLast = newest
         // Slow acquisition, immediate rejection of contradictory source evidence.
         // Repeated callbacks with unchanged frames cannot qualify a short burst.
-        return newest - cadenceStart! >= 1 - 1e-6
+        return newest - anchor.time >= 1 - 1e-6
     }
 
     /// A new capture timeline must not inherit delay, peak history, or starvation state.
@@ -64,11 +76,15 @@ struct Pacer {
         self = Pacer(multiplier: multiplier, steady: steady)
     }
 
+    private var sourceSteps: Int {
+        multiplier >= 2 ? max(1, cadenceMultiple / multiplier) : 1
+    }
+
     private mutating func resetLock() {
         lockedRefresh = 0
         lockedSteps = 0
+        lockedPhase = nil
         lowerStepSince = nil
-        requirements.removeAll(keepingCapacity: true)
     }
     private(set) var intervalPart: Double = 0
     private(set) var readyPart: Double = 0
@@ -94,47 +110,68 @@ struct Pacer {
         }
         let elapsed = max(0, now - (lastUpdate ?? now))
         lastTarget = target
-        let previousRefresh = lockedRefresh
         lastUpdate = now
+        lastInterval = interval
         if !steady { jitterMargin = max(0.0015, jitterMargin - elapsed * 0.001) }
-        lockedRefresh = 0
-        if !steady, multiplier == 0, qualifyCadence(refresh: refresh, times: times) {
-            lockedRefresh = refresh
+        let nextRefresh: Double
+        if qualifyCadence(refresh: refresh, times: times),
+           multiplier == 0 || (multiplier >= 2 && cadenceMultiple % multiplier == 0) {
+            nextRefresh = refresh
+        } else {
+            nextRefresh = 0
         }
-        if lockedRefresh == 0 || abs(lockedRefresh - previousRefresh) > 1e-6 {
-            let nextRefresh = lockedRefresh
+        if Self.refreshChanged(nextRefresh, lockedRefresh) {
             resetLock()
             lockedRefresh = nextRefresh
         }
-        let n = multiplier >= 2 ? Double(multiplier)
-            : (lockedRefresh > 0 ? Double(cadenceMultiple) : 0)
-        intervalPart = lockedRefresh > 0 ? Double(cadenceMultiple - 1) * refresh
-            : (n > 0 ? interval * (n - 1) / n : interval)
+        let activeRefresh = lockedRefresh > 0 ? lockedRefresh : refresh
+        if lockedRefresh > 0 {
+            intervalPart = Double(cadenceMultiple - sourceSteps) * activeRefresh
+        } else if multiplier >= 2 {
+            intervalPart = interval * Double(multiplier - 1) / Double(multiplier)
+        } else {
+            intervalPart = interval
+        }
         readyPart = max(readyLatency, 0)
         leadPart = max(target - now, 0)
-        if lockedRefresh > 0 {
-            // Time-window peaks reject callback jitter without hiding a new latency spike.
+        if refresh > 0 {
+            if Self.refreshChanged(refresh, requirementsRefresh) {
+                requirements.removeAll(keepingCapacity: true)
+                requirementsRefresh = refresh
+            }
+            // Keep the 0.5 s peak window warm across lock transitions so relocking doesn't dip.
             requirements.removeAll { now - $0.time > 0.5 }
             requirements.append((now, readyPart, leadPart))
-            readyPart = requirements.map(\.ready).max() ?? readyPart
-            leadPart = requirements.map(\.lead).max() ?? leadPart
+            if lockedRefresh > 0 {
+                readyPart = requirements.map(\.ready).max() ?? readyPart
+                leadPart = requirements.map(\.lead).max() ?? leadPart
+            }
+        } else {
+            requirements.removeAll(keepingCapacity: true)
+            requirementsRefresh = 0
         }
-        var wanted = intervalPart + readyPart + leadPart + jitterMargin
-        if !steady, lockedRefresh == 0 { wanted = min(wanted, 2 * interval) }
+        let wanted = intervalPart + readyPart + leadPart + jitterMargin
         if lockedRefresh > 0, let anchor = times.last {
             // Include the source grid phase: rounding the duration alone is insufficient when
             // capture and display timestamps have a fixed phase offset.
-            // Canonical positive phase survives anchor advances and floating-point modulo
-            // wraparound at exact vsyncs; neither should change the persistent step count.
-            var phase = (target - anchor).truncatingRemainder(dividingBy: refresh)
-            if phase < 0 { phase += refresh }
-            if phase < refresh * 1e-6 || refresh - phase < refresh * 1e-6 { phase = 0 }
-            let requiredSteps = max(0, Int(ceil((wanted - phase) / refresh - 1e-6)))
-            if lockedSteps == 0 || requiredSteps > lockedSteps {
+            var phase = (target - anchor).truncatingRemainder(dividingBy: activeRefresh)
+            if phase < 0 { phase += activeRefresh }
+            if phase < activeRefresh * 1e-6 || activeRefresh - phase < activeRefresh * 1e-6 { phase = 0 }
+            // Use the equivalent phase closest to the last tick across modulo wraparound.
+            let halfRefresh = 0.5 * activeRefresh
+            if let previousPhase = lockedPhase {
+                phase = previousPhase + (phase - previousPhase).remainder(dividingBy: activeRefresh)
+            }
+            let requiredSteps = max(0, Int(ceil((wanted - phase) / activeRefresh - 1e-6)))
+            if lockedPhase == nil {
+                let currentSteps = steady && delay > 0 ? max(0, Int(((delay - phase) / activeRefresh).rounded())) : 0
+                lockedSteps = max(requiredSteps, currentSteps)
+                lowerStepSince = nil
+            } else if requiredSteps > lockedSteps {
                 lockedSteps = requiredSteps
                 lowerStepSince = nil
-            } else if lockedSteps > 0,
-                      wanted <= Double(lockedSteps - 1) * refresh + phase - 0.002 {
+            } else if !steady, lockedSteps > 0,
+                      wanted <= Double(lockedSteps - 1) * activeRefresh + phase - 0.002 {
                 if lowerStepSince == nil { lowerStepSince = now }
                 if now - lowerStepSince! >= 1 {
                     lockedSteps -= 1
@@ -143,7 +180,16 @@ struct Pacer {
             } else {
                 lowerStepSince = nil
             }
-            delay = Double(lockedSteps) * refresh + phase
+            // Re-center sustained drift by moving one refresh between phase and steps.
+            if phase < -halfRefresh {
+                phase += activeRefresh
+                lockedSteps -= 1
+            } else if phase >= activeRefresh + halfRefresh {
+                phase -= activeRefresh
+                lockedSteps += 1
+            }
+            lockedPhase = phase
+            delay = Double(lockedSteps) * activeRefresh + phase
         } else if delay == 0 {
             delay = wanted
         } else if steady {
@@ -176,10 +222,27 @@ struct Pacer {
     /// `times` are the display times of the held frames, oldest first.
     func decide(times: [Double], contentTime r: Double) -> Decision? {
         guard let last = times.indices.last else { return nil }
-        if lockedRefresh > 0, abs(r - times[last]) < lockedRefresh * 0.06 {
-            return .single(index: last, kind: .source)
+        let newest = times[last]
+        if lockedRefresh > 0 {
+            let offset = r - newest
+            let tolerance = lockedRefresh * 0.06
+            if offset > -tolerance, offset < Double(sourceSteps - 1) * lockedRefresh + tolerance {
+                return .single(index: last, kind: .source)
+            }
         }
-        if r >= times[last] { return .single(index: last, kind: .held) }
+        if r >= newest {
+            // The source phase can use the newest frame on its own.
+            if lockedRefresh == 0, multiplier >= 2 {
+                let recentSpan = last > 0 ? newest - times[last - 1] : 0
+                let interval = lastInterval > 0
+                    ? (recentSpan > 0 ? min(lastInterval, recentSpan) : lastInterval)
+                    : recentSpan
+                if r < newest + interval / Double(multiplier) - 1e-6 {
+                    return .single(index: last, kind: .source)
+                }
+            }
+            return .single(index: last, kind: .held)
+        }
         if r <= times[0] { return .single(index: 0, kind: .source) }
         var i = last - 1
         while i > 0 && times[i] > r { i -= 1 }
@@ -187,10 +250,12 @@ struct Pacer {
         guard span > 0 else { return .single(index: i + 1, kind: .source) }
         var t = (r - times[i]) / span
         if lockedRefresh > 0 {
-            let n = max(1, (span / lockedRefresh).rounded())
-            t = (t * n).rounded() / n
-            if t >= 1 { return .single(index: i + 1, kind: .source) }
-        } else if multiplier >= 2 {
+            let grid = max(1, (span / lockedRefresh).rounded())
+            let step = (t * grid).rounded()
+            if step >= grid { return .single(index: i + 1, kind: .source) }
+            t = step / grid
+        }
+        if multiplier >= 2 {
             t = (t * Double(multiplier) + 1e-6).rounded(.down) / Double(multiplier)
         }
         if t <= 1e-4 { return .single(index: i, kind: .source) }

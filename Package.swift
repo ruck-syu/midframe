@@ -8,6 +8,11 @@ let package = Package(
         .executableTarget(
             name: "Midframe",
             swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .testTarget(
+            name: "MidframeTests",
+            dependencies: ["Midframe"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]
 )

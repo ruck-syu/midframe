@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Identify Swift toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          xcode_version=$(xcodebuild -version)
+          swift_version=$(swift --version)
+          version_hash=$(printf '%s\n' "$xcode_version" "$swift_version" | shasum -a 256 | cut -d ' ' -f 1)
+          echo "version_hash=$version_hash" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: .build
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.version_hash }}-${{ hashFiles('Package.swift') }}
+      - run: swift build
+      - run: swift test
+      - run: swift build -c release
+      - name: Package app (ad-hoc)
+        env:
+          SIGN_IDENTITY: "-"
+        run: |
+          ./scripts/build-app.sh
+          build/Midframe.app/Contents/MacOS/Midframe --help
+          test -d build/Midframe.app/Contents/Resources/MidNet.mlmodelc
+      # Midframe selftest requires a GPU-equipped macOS host and is verified locally.

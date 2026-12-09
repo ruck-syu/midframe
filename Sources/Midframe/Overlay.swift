@@ -1,6 +1,18 @@
 import AppKit
 import QuartzCore
 
+enum HDRMode: String, CaseIterable, Codable, Identifiable {
+    case auto, on, off
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .auto: return "Auto"
+        case .on: return "On"
+        case .off: return "Off"
+        }
+    }
+}
+
 enum HUDStyle: String, CaseIterable, Codable, Identifiable {
     case compact, detailed
     var id: String { rawValue }
@@ -27,10 +39,24 @@ final class OverlayWindow: NSWindow {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
+    nonisolated static func hdrActive(headroom: CGFloat, currentlyHDR: Bool) -> Bool {
+        headroom > (currentlyHDR ? 1.02 : 1.15)
+    }
+
+    static func screenSupportsHDR(_ screen: NSScreen?, currentlyHDR: Bool = false) -> Bool {
+        guard #available(macOS 15.0, *) else { return false }
+        let headroom = screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0
+        return Self.hdrActive(headroom: headroom, currentlyHDR: currentlyHDR)
+    }
+
+    func configureHDR(_ hdr: Bool) {
+        if metalView.isHDR != hdr { metalView.configureColor(hdr: hdr) }
+    }
+
     /// `allSpaces`: display overlays cover every Space; window overlays belong to the target's Space
     /// (they slide away with it on a Space switch instead of floating over other desktops).
-    init(frame: NSRect, level: NSWindow.Level, allSpaces: Bool) {
-        metalView = MetalView(frame: NSRect(origin: .zero, size: frame.size))
+    init(frame: NSRect, level: NSWindow.Level, allSpaces: Bool, hdr: Bool = false) {
+        metalView = MetalView(frame: NSRect(origin: .zero, size: frame.size), hdr: hdr)
         super.init(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         contentView = metalView
         self.level = level
@@ -52,10 +78,12 @@ final class OverlayWindow: NSWindow {
 /// Layer-backed view whose backing layer is a CAMetalLayer.
 final class MetalView: NSView {
     let metalLayer = CAMetalLayer()
+    private(set) var isHDR: Bool
 
     override var isOpaque: Bool { true }
 
-    override init(frame: NSRect) {
+    init(frame: NSRect, hdr: Bool = false) {
+        isHDR = hdr
         super.init(frame: frame)
         wantsLayer = true
         layerContentsRedrawPolicy = .never
@@ -63,9 +91,16 @@ final class MetalView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override func makeBackingLayer() -> CALayer {
-        metalLayer.pixelFormat = .bgra8Unorm
+    func configureColor(hdr: Bool) {
+        isHDR = hdr
         metalLayer.framebufferOnly = true
+        metalLayer.pixelFormat = hdr ? .rgba16Float : .bgra8Unorm
+        metalLayer.colorspace = hdr ? CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) : nil
+        metalLayer.wantsExtendedDynamicRangeContent = hdr
+    }
+
+    override func makeBackingLayer() -> CALayer {
+        configureColor(hdr: isHDR)
         metalLayer.isOpaque = true
         // Two drawables can block nextDrawable on the display-link thread under game load.
         metalLayer.maximumDrawableCount = 3

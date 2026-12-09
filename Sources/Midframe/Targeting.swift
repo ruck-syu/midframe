@@ -71,26 +71,49 @@ enum Targeting {
         return ra?.localizedName ?? ra?.executableURL?.lastPathComponent ?? "pid \(a.processID)"
     }
 
-    /// For a Wine process (every game shows up as "wine"), the Windows program it runs, from its
-    /// argv[0] (e.g. `C:\\...\\P3R.exe` → "P3R").
+    /// The Windows program launched by a Wine process, as found in its arguments.
     static func windowsProgram(_ pid: pid_t) -> String? {
         var mib = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return nil }
         var buf = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0 else { return nil }
-        // Layout: argc (Int32), executable path, NUL padding, argv[0], ...
-        var i = 4
-        while i < size, buf[i] != 0 { i += 1 }
-        let exePath = String(decoding: buf[4..<i], as: UTF8.self)
-        guard (exePath as NSString).lastPathComponent.hasPrefix("wine") else { return nil }
-        while i < size, buf[i] == 0 { i += 1 }
-        var j = i
-        while j < size, buf[j] != 0 { j += 1 }
-        let argv0 = String(decoding: buf[i..<j], as: UTF8.self)
-        guard argv0.lowercased().hasSuffix(".exe") else { return nil }
-        let base = argv0.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last.map(String.init) ?? argv0
-        return String(base.dropLast(4))
+        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0, (5...buf.count).contains(size) else { return nil }
+        // Layout: argc (Int32), executable path, NUL padding, argc arguments, then environment.
+        let argc = buf.withUnsafeBytes { Int($0.loadUnaligned(as: Int32.self)) }
+        guard argc > 0 else { return nil }
+        var cursor = MemoryLayout<Int32>.size
+        func readString() -> String? {
+            guard let end = buf[cursor..<size].firstIndex(of: 0) else { return nil }
+            let value = String(decoding: buf[cursor..<end], as: UTF8.self)
+            cursor = end + 1
+            return value
+        }
+        guard let exePath = readString() else { return nil }
+        while cursor < size, buf[cursor] == 0 { cursor += 1 }
+        var argv: [String] = []
+        for _ in 0..<min(argc, windowsArgumentLimit) {
+            guard let argument = readString() else { break }
+            argv.append(argument)
+        }
+        return extractWindowsProgram(exePath: exePath, argv: argv)
+    }
+
+    private static let windowsArgumentLimit = 6
+    private static let windowsSystemPrograms: Set<String> = [
+        "explorer", "conhost", "services", "winedevice", "plugplay", "svchost", "rpcss", "tabtip",
+        "start", "rundll32", "msiexec", "winedbg", "wineboot", "winecfg", "cmd", "winemenubuilder",
+        "steam", "steamwebhelper", "crashhandler", "crashreporter"
+    ]
+
+    static func extractWindowsProgram(exePath: String, argv: [String]) -> String? {
+        let launcher = (exePath as NSString).lastPathComponent.lowercased()
+        guard launcher.hasPrefix("wine") || launcher.contains("crossover") else { return nil }
+        for argument in argv.prefix(windowsArgumentLimit) where argument.lowercased().hasSuffix(".exe") {
+            guard let basename = argument.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last else { continue }
+            let stem = basename.dropLast(4)
+            if !stem.isEmpty, !windowsSystemPrograms.contains(stem.lowercased()) { return String(stem) }
+        }
+        return nil
     }
 
     /// The window to use for an app: on the current desktop first, normal level over floating,

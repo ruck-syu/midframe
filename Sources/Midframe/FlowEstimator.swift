@@ -20,31 +20,35 @@ enum FlowInput {
 
 /// Recycles intermediate textures so per-frame work doesn't allocate.
 final class TexturePool {
-    private struct Key: Hashable { let w: Int, h: Int, fmt: UInt, usage: UInt }
+    private struct Shape: Hashable { let w: Int, h: Int, format: MTLPixelFormat }
+    private struct Key: Hashable { let shape: Shape, usage: UInt, frameCopy: Bool }
     private let device: MTLDevice
     private let lock = NSLock()
     private var free: [Key: [MTLTexture]] = [:]
-    private var frameSize: SIMD2<Int>?
+    private var frameShape: Shape?
 
     init(device: MTLDevice) { self.device = device }
 
-    func make(_ w: Int, _ h: Int, _ fmt: MTLPixelFormat, renderTarget: Bool = false) -> MTLTexture {
-        // Keep shader writes off BGRA copies so Metal can use lossless compression.
+    func make(_ w: Int, _ h: Int, _ fmt: MTLPixelFormat, renderTarget: Bool = false,
+              frameCopy: Bool = false) -> MTLTexture {
+        // Frame copies can use lossless compression when shader writes are disabled.
         let usage: MTLTextureUsage = renderTarget ? [.shaderRead, .renderTarget]
-            : fmt == .bgra8Unorm ? [.shaderRead] : [.shaderRead, .shaderWrite]
-        return make(w, h, fmt, usage: usage)
+            : frameCopy ? [.shaderRead] : [.shaderRead, .shaderWrite]
+        return make(w, h, fmt, usage: usage, frameCopy: frameCopy)
     }
 
     func makePlaneCopy(of plane: MTLTexture) -> MTLTexture {
         make(plane.width, plane.height, plane.pixelFormat, usage: [.shaderRead])
     }
 
-    private func make(_ w: Int, _ h: Int, _ fmt: MTLPixelFormat, usage: MTLTextureUsage) -> MTLTexture {
-        let key = Key(w: w, h: h, fmt: fmt.rawValue, usage: usage.rawValue)
+    private func make(_ w: Int, _ h: Int, _ fmt: MTLPixelFormat, usage: MTLTextureUsage,
+                      frameCopy: Bool = false) -> MTLTexture {
+        let shape = Shape(w: w, h: h, format: fmt)
+        let key = Key(shape: shape, usage: usage.rawValue, frameCopy: frameCopy)
         lock.lock()
-        if fmt == .bgra8Unorm && frameSize != SIMD2(w, h) {
+        if frameCopy, frameShape != shape {
             free.removeAll()
-            frameSize = SIMD2(w, h)
+            frameShape = shape
         }
         if let t = free[key, default: []].popLast() { lock.unlock(); return t }
         lock.unlock()
@@ -70,9 +74,14 @@ final class TexturePool {
     }
 
     func recycle(_ t: MTLTexture) {
-        let key = Key(w: t.width, h: t.height, fmt: t.pixelFormat.rawValue, usage: t.usage.rawValue)
+        recycle(t, frameCopy: false)
+    }
+
+    func recycle(_ t: MTLTexture, frameCopy: Bool) {
+        let shape = Shape(w: t.width, h: t.height, format: t.pixelFormat)
+        let key = Key(shape: shape, usage: t.usage.rawValue, frameCopy: frameCopy)
         let isPlaneCopy = t.usage == [.shaderRead] && (t.pixelFormat == .r8Unorm || t.pixelFormat == .rg8Unorm)
-        let limit = isPlaneCopy ? 3 : t.pixelFormat == .bgra8Unorm ? 4 : 8
+        let limit = frameCopy ? 4 : isPlaneCopy ? 3 : 8
         lock.lock(); defer { lock.unlock() }
         // A frame from before a resize can return textures after the purge.
         // Cache only sizes and formats requested since then.
@@ -121,7 +130,7 @@ final class FrameAux {
 
     private let analysisLock = NSLock()
     private var analysis: AnalysisInputs?
-    private let flowFields: (a: MTLTexture, b: MTLTexture)?
+    private var flowFields: (a: MTLTexture, b: MTLTexture)?
     private var flowFailed = false
     /// Motion prev→this in level-0 px (rgba16Float, xy = motion, z = match cost), on two grids:
     /// `.a` is defined at prev's pixels (forward), `.b` at this frame's pixels (backward).
@@ -143,6 +152,9 @@ final class FrameAux {
     /// 8×8-block mask of where prev→this changed, grown by how far content can travel by mid-time
     /// (r8Unorm, 1 = may be affected by motion); nil = unknown.
     let changeMask: MTLTexture?
+    /// Pooled r8Unorm mask of HUD regions at flow-grid resolution.
+    var hudMask: MTLTexture?
+    var qualityGated = false
     /// This frame shrunk to the neural model's input size (kept for the next frame's inference).
     private var analysisSmall: CVPixelBuffer?
     var small: CVPixelBuffer? {
@@ -183,6 +195,14 @@ final class FrameAux {
         return analysis
     }
 
+    /// Keep the token alive through the GPU read so the pyramid stays out of the pool.
+    func retainLumaLevel0() -> (texture: MTLTexture, token: AnyObject)? {
+        analysisLock.withLock {
+            guard let analysis, let texture = analysis.pyramid.first else { return nil }
+            return (texture, analysis)
+        }
+    }
+
     /// Keep the token alive through the GPU read so the pool cannot hand out either plane.
     func retainNV12() -> (y: MTLTexture, cbcr: MTLTexture, token: AnyObject)? {
         analysisLock.withLock {
@@ -193,6 +213,17 @@ final class FrameAux {
 
     fileprivate func markFlowFailed() {
         analysisLock.withLock { flowFailed = true }
+    }
+
+    /// Called after the lightweight GPU work completes and before publishing the frame.
+    fileprivate func replaceFlow(with fields: (a: MTLTexture, b: MTLTexture)) {
+        let previous = analysisLock.withLock {
+            let previous = flowFields
+            flowFields = fields
+            flowFailed = false
+            return previous
+        }
+        if let previous { pool.recycle(previous.a); pool.recycle(previous.b) }
     }
 
     /// Call once the next frame has consumed these inputs and retained any neural input it needs.
@@ -207,7 +238,8 @@ final class FrameAux {
         releaseAnalysisInputs()
         if let f = flowFields { pool.recycle(f.a); pool.recycle(f.b) }
         if let changeMask { pool.recycle(changeMask) }
-        if let copy { pool.recycle(copy) }
+        if let hudMask { pool.recycle(hudMask) }
+        if let copy { pool.recycle(copy, frameCopy: true) }
         if let neural, let neuralOwner { neuralOwner.recycle(neural) }
     }
 }
@@ -228,11 +260,13 @@ final class FlowEstimator {
     private let device: MTLDevice
     let queue: MTLCommandQueue
     private let down8: MTLComputePipelineState
+    private let down8HDR: MTLComputePipelineState
     private let down8Y: MTLComputePipelineState
     private let down2: MTLComputePipelineState
     private let search: MTLComputePipelineState
     private let median: MTLComputePipelineState
     private let tilesPipe: MTLComputePipelineState
+    private let tilesHDRPipe: MTLComputePipelineState
     private let tilesYPipe: MTLComputePipelineState
     private let nv12ToBGRA: MTLRenderPipelineState
     private let dilatePipe: MTLComputePipelineState
@@ -302,6 +336,24 @@ final class FlowEstimator {
         dst.write(float4(acc / 16.0), gid);
     }
 
+    inline float hdr_luma(float3 rgb) {
+        float3 c = max(rgb, float3(0.0));
+        float y = dot(c, float3(0.2126, 0.7152, 0.0722));
+        return sqrt(y / (1.0 + y));
+    }
+
+    kernel void fg_luma_down8_hdr(texture2d<float> src [[texture(0)]],
+                                  texture2d<float, access::write> dst [[texture(1)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+        if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+        float2 base = float2(gid) * 8.0;
+        float acc = 0.0;
+        for (int y = 0; y < 4; y++)
+            for (int x = 0; x < 4; x++)
+                acc += hdr_luma(src.sample(pxs, base + float2(x * 2 + 1, y * 2 + 1)).rgb);
+        dst.write(float4(acc / 16.0), gid);
+    }
+
     kernel void fg_luma_down8_y(texture2d<float> src [[texture(0)]],
                                 texture2d<float, access::write> dst [[texture(1)]],
                                 uint2 gid [[thread_position_in_grid]]) {
@@ -331,6 +383,17 @@ final class FlowEstimator {
         int2 o = origins[k];
         float2 p = (float2(o) + float2(gid.x, gid.y - k * n)) * 2.0 + 1.0;   // centre of a 2x2 block
         out[gid.y * n + gid.x] = float(dot(src.sample(pxs, p).rgb, kLuma));
+    }
+
+    kernel void fg_tiles_hdr(texture2d<float> src [[texture(0)]],
+                             device float* out [[buffer(0)]],
+                             constant int2* origins [[buffer(1)]],
+                             constant int& n [[buffer(2)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+        int k = int(gid.y) / n;
+        int2 o = origins[k];
+        float2 p = (float2(o) + float2(gid.x, gid.y - k * n)) * 2.0 + 1.0;
+        out[gid.y * n + gid.x] = hdr_luma(src.sample(pxs, p).rgb);
     }
 
     kernel void fg_tiles_y(texture2d<float> src [[texture(0)]],
@@ -377,16 +440,35 @@ final class FlowEstimator {
 
     // Patch difference over a 3x3 grid of bilinear taps at ±1.5 px (each tap averages 2x2), i.e. a
     // ~4x4 footprint for 9 taps instead of 25.
-    inline float sad9(texture2d<half> a, texture2d<half> b, float2 p, float2 v, float alpha) {
-        float2 pa = p - alpha * v;
-        float2 pb = p + (1.0 - alpha) * v;
+    // Return the running sum so pruned and complete patches use the same cost arithmetic.
+    inline float sad9Sum(texture2d<half> moving, thread const half* ref, float2 p,
+                         float2 v, float weight, float maxAccum) {
         float acc = 0.0;
-        for (int y = -1; y <= 1; y++)
+        int k = 0;
+        #pragma unroll
+        for (int y = -1; y <= 1; y++) {
+            #pragma unroll
             for (int x = -1; x <= 1; x++) {
                 float2 o = float2(x, y) * 1.5;
-                acc += float(abs(a.sample(pxs, pa + o).r - b.sample(pxs, pb + o).r));
+                // Match Metal's original fused tap address for fractional vectors.
+                float2 q = fma(v, float2(weight), p + o);
+                acc += float(abs(ref[k++] - moving.sample(pxs, q).r));
             }
-        return acc * (1.0 / 9.0);
+            if (y < 1 && acc > maxAccum) break;
+        }
+        return acc;
+    }
+
+    inline float penalizedCost9(texture2d<half> moving, thread const half* ref, float2 p,
+                                float2 v, float2 pred, float weight,
+                                constant SearchParams& P, float threshold) {
+        float zero = P.lambdaZero * length(v);
+        float smooth = P.lambdaSmooth * length(v - pred);
+        float penalty = zero + smooth;
+        if (penalty >= threshold) return INFINITY;
+        // Round the cutoff outward to keep pruning away from the comparison boundary.
+        float acc = sad9Sum(moving, ref, p, v, weight, (threshold - penalty) * 9.0 * (1.0 + 1e-6) + 1e-5);
+        return (acc * (1.0 / 9.0) + zero) + smooth;
     }
 
     kernel void fg_flow_search(texture2d<half> la [[texture(0)]],
@@ -403,21 +485,36 @@ final class FlowEstimator {
             return;
         }
         float2 p = float2(gid) + 0.5;
+        // encodeFlow dispatches only alpha 0 (previous grid) and 1 (current grid).
+        bool forward = P.alpha == 0.0;
+        float weight = forward ? 1.0 - P.alpha : -P.alpha;
+        texture2d<half> reference = forward ? la : lb;
+        texture2d<half> moving = forward ? lb : la;
+        half ref[9];
+        int k = 0;
+        #pragma unroll
+        for (int y = -1; y <= 1; y++) {
+            #pragma unroll
+            for (int x = -1; x <= 1; x++) {
+                float2 o = float2(x, y) * 1.5;
+                ref[k++] = reference.sample(pxs, p + o).r;
+            }
+        }
 
         float2 pred = 0.0;
         if (P.hasCoarse != 0) pred = coarse.sample(pxs, p * 0.5).xy * 2.0;
 
-        #define COST(v) (sad9(la, lb, p, (v), P.alpha) + P.lambdaZero * length(v) + P.lambdaSmooth * length((v) - pred))
+        #define COST(v, threshold) penalizedCost9(moving, ref, p, (v), pred, weight, P, (threshold))
 
         float2 best = 0.0;
-        float bestCost = COST(float2(0.0));
+        float bestCost = COST(float2(0.0), INFINITY);
 
         // Dominant motions are measured precisely over large areas; offer them without penalties.
         bool bestIsGlobal = false;
         for (int i = 0; i < P.globalCount; i++) {
             float2 g = globals[i] / P.levelScale;
             if (length(globals[i]) < 0.5) continue;   // zero motion is already a regular candidate
-            float cc = sad9(la, lb, p, g, P.alpha);
+            float cc = sad9Sum(moving, ref, p, g, weight, bestCost * 9.0 * (1.0 + 1e-6) + 1e-5) * (1.0 / 9.0);
             if (cc <= bestCost) { bestCost = cc; best = g; bestIsGlobal = true; }
         }
 
@@ -426,7 +523,7 @@ final class FlowEstimator {
             // Reuse the center sample. Exact duplicates have the same penalized cost,
             // so only the first occurrence can win the strict comparison.
             if (any(pred != 0.0)) {
-                float cc = COST(pred);
+                float cc = COST(pred, bestCost);
                 if (cc < bestCost) { bestCost = cc; best = pred; bestIsGlobal = false; }
             }
             const float2 offs[4] = { float2(-1.5, 0), float2(1.5, 0), float2(0, -1.5), float2(0, 1.5) };
@@ -439,7 +536,7 @@ final class FlowEstimator {
                 for (int j = 0; j < i; j++) duplicate |= all(c == seen[j]);
                 seen[i] = c;
                 if (duplicate) continue;
-                float cc = COST(c);
+                float cc = COST(c, bestCost);
                 if (cc < bestCost) { bestCost = cc; best = c; bestIsGlobal = false; }
             }
         }
@@ -453,8 +550,9 @@ final class FlowEstimator {
                 for (int dx = -P.radius; dx <= P.radius; dx++) {
                     if (dx == 0 && dy == 0) continue;
                     float2 v = center + float2(dx, dy);
-                    float cc = COST(v);
-                    if (cc < bestCost - (bestIsGlobal ? globalLead : 0.0)) {
+                    float threshold = bestCost - (bestIsGlobal ? globalLead : 0.0);
+                    float cc = COST(v, threshold);
+                    if (cc < threshold) {
                         bestCost = cc;
                         best = v;
                         bestIsGlobal = false;
@@ -468,7 +566,7 @@ final class FlowEstimator {
                 for (int dx = -1; dx <= 1; dx++) {
                     if (dx == 0 && dy == 0) continue;
                     float2 v = center + float2(dx, dy) * 0.5;
-                    float cc = COST(v);
+                    float cc = COST(v, bestCost);
                     if (cc < bestCost) { bestCost = cc; best = v; }
                 }
         }
@@ -556,11 +654,13 @@ final class FlowEstimator {
             return try device.makeComputePipelineState(function: f)
         }
         down8 = try pipe("fg_luma_down8")
+        down8HDR = try pipe("fg_luma_down8_hdr")
         down8Y = try pipe("fg_luma_down8_y")
         down2 = try pipe("fg_luma_down2")
         search = try pipe("fg_flow_search")
         median = try pipe("fg_flow_median")
         tilesPipe = try pipe("fg_tiles")
+        tilesHDRPipe = try pipe("fg_tiles_hdr")
         tilesYPipe = try pipe("fg_tiles_y")
         dilatePipe = try pipe("fg_dilate")
         maskDown2 = try pipe("fg_mask_down2")
@@ -593,14 +693,17 @@ final class FlowEstimator {
     /// Builds this frame's pyramid, correlation tiles and (if `prev` matches in size) the flow
     /// prev→frame. Blocks until done; returns the aux data and the GPU time in seconds.
     /// `subpixel` controls half-pixel refinement at the finest pyramid level.
+    /// `skipGlobalMotion` skips correlation tile extraction and dominant motion estimation.
     func process(frame: MTLTexture, prev: FrameAux?, changeMask: MTLTexture? = nil,
-                 subpixel: Bool = true) -> (FrameAux, Double) {
-        process(frame: .bgra(frame), prev: prev, changeMask: changeMask, subpixel: subpixel)
+                 subpixel: Bool = true, skipGlobalMotion: Bool = false) -> (FrameAux, Double) {
+        process(frame: .bgra(frame), prev: prev, changeMask: changeMask,
+                subpixel: subpixel, skipGlobalMotion: skipGlobalMotion)
     }
 
     func process(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture? = nil,
-                 subpixel: Bool = true) -> (FrameAux, Double) {
-        let (aux, gpu, flow) = prepare(frame: frame, prev: prev, changeMask: changeMask, neural: nil, subpixel: subpixel)
+                 subpixel: Bool = true, skipGlobalMotion: Bool = false) -> (FrameAux, Double) {
+        let (aux, gpu, flow) = prepare(frame: frame, prev: prev, changeMask: changeMask, neural: nil,
+                                       subpixel: subpixel, skipGlobalMotion: skipGlobalMotion, lightweightFlow: false)
         guard let flow else { return (aux, gpu) }
         flow.command.commit()
         withExtendedLifetime(flow.previousInputs) { flow.command.waitUntilCompleted() }
@@ -612,15 +715,21 @@ final class FlowEstimator {
     /// Waits for the luma and model input, then submits the classic flow without waiting for it.
     /// Read the flow textures after the returned group completes. The command retains both
     /// frames' analysis inputs through completion.
+    /// Lightweight flow scores zero, global and coarse vectors at level 0 without local refinement.
     func processPipelined(frame: MTLTexture, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow,
-                          subpixel: Bool = true, onFlowComplete: @escaping (Double) -> Void) -> (FrameAux, DispatchGroup?) {
+                          subpixel: Bool = true, skipGlobalMotion: Bool = false, lightweightFlow: Bool = false,
+                          onFlowComplete: @escaping (Double) -> Void) -> (FrameAux, DispatchGroup?) {
         processPipelined(frame: .bgra(frame), prev: prev, changeMask: changeMask, neural: neural,
-                         subpixel: subpixel, onFlowComplete: onFlowComplete)
+                         subpixel: subpixel, skipGlobalMotion: skipGlobalMotion, lightweightFlow: lightweightFlow,
+                         onFlowComplete: onFlowComplete)
     }
 
-    func processPipelined(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow,
-                          subpixel: Bool = true, onFlowComplete: @escaping (Double) -> Void) -> (FrameAux, DispatchGroup?) {
-        let (aux, gpu, flow) = prepare(frame: frame, prev: prev, changeMask: changeMask, neural: neural, subpixel: subpixel)
+    func processPipelined(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow?,
+                          subpixel: Bool = true, skipGlobalMotion: Bool = false, lightweightFlow: Bool = false,
+                          onFlowComplete: @escaping (Double) -> Void) -> (FrameAux, DispatchGroup?) {
+        let (aux, gpu, flow) = prepare(frame: frame, prev: prev, changeMask: changeMask, neural: neural,
+                                       subpixel: subpixel, skipGlobalMotion: skipGlobalMotion,
+                                       lightweightFlow: lightweightFlow)
         guard let flow else {
             onFlowComplete(gpu)
             return (aux, nil)
@@ -641,6 +750,34 @@ final class FlowEstimator {
         return (aux, group)
     }
 
+    /// Retains the two pyramids through publication in case a reserved inference fails or is cancelled.
+    /// Invoke only after the lightweight flow completes and before publishing `aux`.
+    func makeClassicFlowFallback(for aux: FrameAux, prev: FrameAux) -> (() -> Double)? {
+        guard let previousInputs = prev.retainAnalysisInputs(), let currentInputs = aux.retainAnalysisInputs(),
+              previousInputs.pyramid.count == Self.levels, currentInputs.pyramid.count == Self.levels,
+              previousInputs.pyramid[0].width == currentInputs.pyramid[0].width,
+              previousInputs.pyramid[0].height == currentInputs.pyramid[0].height,
+              let copy = aux.copy else { return nil }
+        return { [self] in
+            let fallback = encodeFields(frameWidth: copy.width,
+                                        sizes: Self.levelSizes(width: copy.width, height: copy.height),
+                                        pyramid: currentInputs.pyramid, previousInputs: previousInputs,
+                                        globals: aux.globalMotion, changeMask: aux.changeMask.map(FlowMask.dilated),
+                                        subpixel: true, lightweightFlow: false)
+            fallback.command.commit()
+            withExtendedLifetime((previousInputs, currentInputs)) { fallback.command.waitUntilCompleted() }
+            fallback.scratch.forEach(pool.recycle)
+            if fallback.command.status == .completed {
+                aux.replaceFlow(with: fallback.fields)
+            } else {
+                aux.markFlowFailed()
+                pool.recycle(fallback.fields.a)
+                pool.recycle(fallback.fields.b)
+            }
+            return gpuTime(fallback.command)
+        }
+    }
+
     private struct EncodedFlow {
         let command: MTLCommandBuffer
         let fields: (a: MTLTexture, b: MTLTexture)
@@ -650,30 +787,38 @@ final class FlowEstimator {
         let previousInputs: FrameAux.AnalysisInputs
     }
 
-    private func prepare(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow?, subpixel: Bool)
+    private func prepare(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow?,
+                         subpixel: Bool, skipGlobalMotion: Bool, lightweightFlow: Bool)
         -> (FrameAux, Double, EncodedFlow?) {
         let source: MTLTexture
         let copy: MTLTexture
+        let lumaPipeline: MTLComputePipelineState
+        let tilePipeline: MTLComputePipelineState
         let conversion: (sourceCbCr: MTLTexture, matrix: YCbCrMatrix, location: ChromaLocation, y: MTLTexture, cbcr: MTLTexture)?
         switch frame {
         case .bgra(let texture):
+            let isHDR = texture.pixelFormat == .rgba16Float
             source = texture
-            copy = pool.make(texture.width, texture.height, texture.pixelFormat)
+            copy = pool.make(texture.width, texture.height, texture.pixelFormat, frameCopy: true)
+            lumaPipeline = isHDR ? down8HDR : down8
+            tilePipeline = isHDR ? tilesHDRPipe : tilesPipe
             conversion = nil
         case .nv12(let y, let cbcr, let matrix, let location):
             source = y
-            copy = pool.make(y.width, y.height, .bgra8Unorm, renderTarget: true)
+            copy = pool.make(y.width, y.height, .bgra8Unorm, renderTarget: true, frameCopy: true)
+            lumaPipeline = down8Y
+            tilePipeline = tilesYPipe
             conversion = (cbcr, matrix, location, pool.makePlaneCopy(of: y), pool.makePlaneCopy(of: cbcr))
         }
         let sizes = Self.levelSizes(width: copy.width, height: copy.height)
         let pyramid = sizes.map { pool.make($0.0, $0.1, .r16Float) }
         let n = GlobalMotion.tileSize
-        let origins = GlobalMotion.tileOrigins(width: copy.width, height: copy.height)
+        let origins = skipGlobalMotion ? [] : GlobalMotion.tileOrigins(width: copy.width, height: copy.height)
         let tiles = origins.isEmpty ? nil : pool.makeBuffer(length: origins.count * n * n * 4)
         let tileSetID = Self.nextTileSetID()
 
         func failed(_ gpuSeconds: Double = 0) -> (FrameAux, Double, EncodedFlow?) {
-            pool.recycle(copy)
+            pool.recycle(copy, frameCopy: true)
             if let conversion { pool.recycle(conversion.y); pool.recycle(conversion.cbcr) }
             pyramid.forEach(pool.recycle)
             if let tiles { pool.recycle(tiles) }
@@ -695,20 +840,19 @@ final class FlowEstimator {
         }
         guard let enc1 = cmd1.makeComputeCommandEncoder() else { return failed() }
         let lumaSource = conversion?.y ?? copy
-        dispatch(enc1, conversion == nil ? down8 : down8Y, textures: [lumaSource, pyramid[0]], size: sizes[0])
+        dispatch(enc1, lumaPipeline, textures: [lumaSource, pyramid[0]], size: sizes[0])
         for l in 1..<Self.levels {
             dispatch(enc1, down2, textures: [pyramid[l - 1], pyramid[l]], size: sizes[l])
         }
         if let tiles {
             var nn = Int32(n)
-            let pipe = conversion == nil ? tilesPipe : tilesYPipe
-            enc1.setComputePipelineState(pipe)
+            enc1.setComputePipelineState(tilePipeline)
             enc1.setTexture(lumaSource, index: 0)
             enc1.setBuffer(tiles, offset: 0, index: 0)
             origins.withUnsafeBytes { enc1.setBytes($0.baseAddress!, length: $0.count, index: 1) }
             enc1.setBytes(&nn, length: 4, index: 2)
             enc1.dispatchThreads(MTLSize(width: n, height: n * origins.count, depth: 1),
-                                 threadsPerThreadgroup: threadgroup(pipe))
+                                 threadsPerThreadgroup: threadgroup(tilePipeline))
         }
         let shrink = neural?.encodeShrink(from: copy, on: enc1)
         enc1.endEncoding()
@@ -720,7 +864,7 @@ final class FlowEstimator {
         let motion = prev.flatMap { prev in
             encodeFlow(frameWidth: copy.width, sizes: sizes, pyramid: pyramid,
                        tiles: tiles, tileCount: origins.count, tileSetID: tileSetID,
-                       prev: prev, changeMask: changeMask, subpixel: subpixel)
+                       prev: prev, changeMask: changeMask, subpixel: subpixel, lightweightFlow: lightweightFlow)
         }
         if motion == nil, let changeMask { pool.recycle(changeMask) }
         let aux = FrameAux(pyramid: pyramid, flowFromPrev: motion?.fields, tiles: tiles,
@@ -750,7 +894,8 @@ final class FlowEstimator {
 
     private func encodeFlow(frameWidth: Int, sizes: [(Int, Int)], pyramid: [MTLTexture],
                             tiles: MTLBuffer?, tileCount: Int, tileSetID: UInt64,
-                            prev: FrameAux, changeMask: MTLTexture?, subpixel: Bool) -> EncodedFlow? {
+                            prev: FrameAux, changeMask: MTLTexture?, subpixel: Bool,
+                            lightweightFlow: Bool) -> EncodedFlow? {
         guard let previousInputs = prev.retainAnalysisInputs() else { return nil }
         let prevPyramid = previousInputs.pyramid
         guard prevPyramid.count == Self.levels,
@@ -763,7 +908,19 @@ final class FlowEstimator {
                                       tilesB: tiles.contents().assumingMemoryBound(to: Float.self),
                                       count: tileCount, tileSetIDA: prev.tileSetID, tileSetIDB: tileSetID)
         }
+        return encodeFields(frameWidth: frameWidth, sizes: sizes, pyramid: pyramid, previousInputs: previousInputs,
+                            globals: globals, changeMask: changeMask.map(FlowMask.raw),
+                            subpixel: subpixel, lightweightFlow: lightweightFlow)
+    }
 
+    private enum FlowMask {
+        case raw(MTLTexture)
+        case dilated(MTLTexture)
+    }
+
+    private func encodeFields(frameWidth: Int, sizes: [(Int, Int)], pyramid: [MTLTexture],
+                              previousInputs: FrameAux.AnalysisInputs, globals: [SIMD2<Float>],
+                              changeMask: FlowMask?, subpixel: Bool, lightweightFlow: Bool) -> EncodedFlow {
         // 3. Grow the mask by half the largest dominant motion plus a margin for local motion.
         // Keep the warp's mask at its original size. Flow needs a wider domain because the warp
         // checks neighbouring vectors and samples both fields at reprojected positions.
@@ -779,12 +936,20 @@ final class FlowEstimator {
             let flowMargin = max(24, 10 + Int32(ceil(maxG / block)))
             let (w, h) = sizes[0]
             let tmp = pool.make(w, h, .r8Unorm)
-            let dilated = pool.make(w, h, .r8Unorm)
+            scratch.append(tmp)
+            let dilated: MTLTexture
+            switch changeMask {
+            case .raw(let raw):
+                dilated = pool.make(w, h, .r8Unorm)
+                dilate(enc, from: raw, via: tmp, to: dilated, radius: renderRadius)
+                scratch.append(raw)
+            case .dilated(let mask):
+                dilated = mask
+            }
             let flowMask = pool.make(w, h, .r8Unorm)
-            dilate(enc, from: changeMask, via: tmp, to: dilated, radius: renderRadius)
             dilate(enc, from: dilated, via: tmp, to: flowMask, radius: flowMargin)
             renderMask = dilated
-            scratch.append(contentsOf: [tmp, changeMask, flowMask])
+            scratch.append(flowMask)
             masks.append(flowMask)
             for l in 1..<Self.levels {
                 let (w, h) = sizes[l]
@@ -800,25 +965,27 @@ final class FlowEstimator {
         let globalsBuf = globals.isEmpty ? [SIMD2<Float>(0, 0)] : globals
         let hasMask: Int32 = masks.isEmpty ? 0 : 1
         for alpha: Float in [0, 1] {
+            precondition(alpha == 0 || alpha == 1)
             var coarse: MTLTexture = zeroFlow
             for l in stride(from: Self.levels - 1, through: 0, by: -1) {
                 let (w, h) = sizes[l]
                 let raw = pool.make(w, h, .rgba16Float)
-                let filtered = pool.make(w, h, .rgba16Float)
+                let lightweightLevel = lightweightFlow && l == 0
+                let filtered = lightweightLevel ? raw : pool.make(w, h, .rgba16Float)
                 let coarsest = l == Self.levels - 1
                 let mask = masks.isEmpty ? zeroFlow : masks[l]
                 var params = SearchParams(
-                    radius: coarsest ? 6 : (l == 0 ? 1 : 2),
+                    radius: lightweightLevel ? 0 : (coarsest ? 6 : (l == 0 ? 1 : 2)),
                     lambdaZero: 0.0008,
                     lambdaSmooth: coarsest ? 0 : 0.0015,
                     hasCoarse: coarsest ? 0 : 1,
-                    subpixel: l == 0 && subpixel ? 1 : 0,
+                    subpixel: l == 0 && subpixel && !lightweightLevel ? 1 : 0,
                     alpha: alpha,
                     globalCount: Int32(globals.count),
                     levelScale: Float(frameWidth) / Float(w),
                     hasMask: hasMask)
                 enc.setComputePipelineState(search)
-                enc.setTexture(prevPyramid[l], index: 0)
+                enc.setTexture(previousInputs.pyramid[l], index: 0)
                 enc.setTexture(pyramid[l], index: 1)
                 enc.setTexture(coarse, index: 2)
                 enc.setTexture(raw, index: 3)
@@ -827,8 +994,10 @@ final class FlowEstimator {
                 globalsBuf.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 1) }
                 enc.dispatchThreads(MTLSize(width: w, height: h, depth: 1),
                                     threadsPerThreadgroup: threadgroup(search))
-                dispatch(enc, median, textures: [raw, filtered, mask], size: (w, h))
-                scratch.append(raw)
+                if !lightweightLevel {
+                    dispatch(enc, median, textures: [raw, filtered, mask], size: (w, h))
+                    scratch.append(raw)
+                }
                 if l > 0 { scratch.append(filtered) } else { fields.append(filtered) }
                 coarse = filtered
             }
