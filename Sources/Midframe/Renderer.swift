@@ -316,6 +316,39 @@ final class Renderer {
         return isStatic;
     }
 
+    constant float neuralMotionTolerance = 6.0;
+    constant half foregroundConfidence = 0.60h;
+    constant half shadowMatchTolerance = 0.015h;
+
+    inline bool shadowSamples(half3 a, half3 b, half limit) {
+        half peakA = max(a.r, max(a.g, a.b));
+        half peakB = max(b.r, max(b.g, b.b));
+        return (peakA + peakB) * 0.5h < limit;
+    }
+
+    inline half3 neuralBlend(half3 a, half3 b, half m, float t, thread half& minWeight) {
+        half wa = m * half(1.0 - t), wb = (1.0h - m) * half(t);
+        half wsum = max(wa + wb, 1e-4h);
+        minWeight = min(wa, wb) / wsum;
+        return (a * wa + b * wb) / wsum;
+    }
+
+    inline bool neuralStaticPixel(float2 uv, float2 px, half3 a0, half3 b0, float2 v, int content,
+                                  int gc, constant float2* globals, texture2d<half> A,
+                                  texture2d<half> B, sampler s) {
+        if (!staticPixel(uv, px, a0, b0, content, gc, globals, A, B, s)) return false;
+        if (length(v) <= 2.0) return true;
+        // Matching flat colors can belong to different surfaces. A stable local edge
+        // still identifies a stationary overlay when the model predicts motion there.
+        const float2 offsets[4] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1) };
+        for (int i = 0; i < 4; i++) {
+            float2 q = uv + offsets[i] * 2.0 * px;
+            half3 a = A.sample(s, q).rgb;
+            if (cdiff(a0, a) >= 0.04h && cdiff(a, B.sample(s, q).rgb) < 0.01h) return true;
+        }
+        return false;
+    }
+
     inline half fastMatch(float2 v, float2 uv, float t, float2 px, float2 fscale, half tol,
                           texture2d<half> A, texture2d<half> B, texture2d<half> FA,
                           texture2d<half> FB, sampler s, half limit, thread half3& color) {
@@ -333,21 +366,32 @@ final class Renderer {
                           sampler s, bool neural, texture2d<half> N, float2 scale,
                           bool hasLearnedConf, texture2d<half> K) {
         constexpr sampler ns(coord::normalized, filter::nearest, address::clamp_to_edge);
-        float2 q;
-        half4 n;
-        if (hasLearnedConf) {
-            n = midpointFlow(uv, t, px, scale, N, s, q);
-            if (K.sample(s, q).g < cleanConfidenceThreshold) discard_fragment();
-        }
         half3 hud;
         if (hudColor(uv, t, hasHUDMask, tol, HUD, A, B, s, hud)) return half4(hud, 1.0h);
         if (hasMask != 0 && M.sample(ns, uv).r == 0.0h) return half4(A.sample(s, uv).rgb, 1.0h);
         half3 a0 = A.sample(s, uv).rgb, b0 = B.sample(s, uv).rgb;
         float2 va = float2(FA.sample(s, uv).xy) * fscale;
         half center = cdiff(a0, b0);
+        float2 xa, xb, modelV;
+        half2 mk;
+        bool lowLight = hasLearnedConf && content == 0 && shadowSamples(a0, b0, 0.30h);
+        if (neural) {
+            float2 q;
+            half4 n = midpointFlow(uv, t, px, scale, N, s, q);
+            if (hasLearnedConf) {
+                mk = K.sample(s, q).rg;
+                if (mk.g < cleanConfidenceThreshold) discard_fragment();
+            }
+            float2 fa = float2(n.xy) * scale, fb = float2(n.zw) * scale;
+            modelV = fb - fa;
+            xa = q + fa * px;
+            xb = q + fb * px;
+        }
 
         // Resolve static overlays before checking the neural edge or trying moving matches.
-        if (center < 0.01h && staticPixel(uv, px, a0, b0, content, gc, globals, A, B, s)) {
+        if (center < 0.01h && (lowLight
+            ? neuralStaticPixel(uv, px, a0, b0, modelV, content, gc, globals, A, B, s)
+            : staticPixel(uv, px, a0, b0, content, gc, globals, A, B, s))) {
             float2 vb = float2(FB.sample(s, uv).xy) * fscale;
             for (int i = 0; i < 2; i++) {
                 float2 v = i == 0 ? va : vb;
@@ -362,14 +406,6 @@ final class Renderer {
                 if (score < 0.03h * tol && cdiff(color, a0) > 0.05h) return half4(color, 1.0h);
             }
             return half4(a0, 1.0h);
-        }
-
-        // Fetch the model coordinates independently of the first classic match.
-        float2 xa, xb;
-        if (neural) {
-            if (!hasLearnedConf) n = midpointFlow(uv, t, px, scale, N, s, q);
-            xa = q + float2(n.xy) * scale * px;
-            xb = q + float2(n.zw) * scale * px;
         }
 
         half cleanScore = 0.03h * tol;
@@ -393,31 +429,40 @@ final class Renderer {
         // The neural shader checks its sample bounds before considering any moving match.
         bool longSearch = !neural;
         half earlyScore = 0.0h;
+        bool protectShadow = false;
+        half3 modelColor;
         if (neural) {
             if (!inFrame(xa, px) || !inFrame(xb, px)) discard_fragment();
             bool mayRefineConfidence = hasLearnedConf && t != 0.5;
-            half agree = 0.0h;
-            if (mayRefineConfidence) {
-                agree = cdiff(A.sample(s, xa).rgb, B.sample(s, xb).rgb);
+            half3 a = A.sample(s, xa).rgb, b = B.sample(s, xb).rgb;
+            half agree = cdiff(a, b);
+            if (lowLight && mk.g >= foregroundConfidence && shadowSamples(a, b, 0.40h)) {
+                // Close vectors can still sample different surfaces at the midpoint.
+                half minWeight;
+                modelColor = neuralBlend(a, b, mk.r, t, minWeight);
+                protectShadow = true;
+            }
+            if (mayRefineConfidence && !protectShadow) {
                 // Tier 2 can refine the flow and sample confidence at a different coordinate.
                 if (agree >= cleanScore) discard_fragment();
             }
-            if (best == 0.0h) return half4(color, 1.0h);
             // With no globals and identical local vectors, agreement cannot change the winner.
-            if (gc == 0 && all(va == float2(FB.sample(s, uv).xy) * fscale)) {
-                if (best >= cleanScore) discard_fragment();
-                return half4(color, 1.0h);
-            }
-            if (!mayRefineConfidence) agree = cdiff(A.sample(s, xa).rgb, B.sample(s, xb).rgb);
+            bool sameLocal = gc == 0 && all(va == float2(FB.sample(s, uv).xy) * fscale);
             longSearch = agree >= 0.04h * tol;
             if (longSearch) earlyScore = max(exactScore, min(cleanScore, 0.25h * agree));
-            if (best < earlyScore) return half4(color, 1.0h);
+            if (best == 0.0h || sameLocal || best < earlyScore) {
+                if (best >= cleanScore || (protectShadow && (length(va - modelV) > neuralMotionTolerance
+                    || cdiff(color, modelColor) > shadowMatchTolerance))) discard_fragment();
+                return half4(color, 1.0h);
+            }
         }
 
+        float2 bestV = va;
         bool triedB = !(longSearch && best < cleanScore);
         if (triedB) vb = float2(FB.sample(s, uv).xy) * fscale;
         if (triedB && !all(va == vb)) {
             half score = fastMatch(vb, uv, t, px, fscale, tol, A, B, FA, FB, s, best, color);
+            if (score < best) bestV = vb;
             best = min(score, best);
         }
         for (int g = 0; g < gc; g++) {
@@ -426,10 +471,12 @@ final class Renderer {
             if (all(cv == va) || (triedB && all(cv == vb))) continue;
             // An earlier global with the same vector cannot improve the now lower or equal score.
             half score = fastMatch(cv, uv, t, px, fscale, tol, A, B, FA, FB, s, best, color);
+            if (score < best) bestV = cv;
             best = min(score, best);
         }
         // A clean local winner stops the full shader before the neighbour rings.
-        if (best >= cleanScore) discard_fragment();
+        if (best >= cleanScore || (protectShadow && (length(bestV - modelV) > neuralMotionTolerance
+            || cdiff(color, modelColor) > shadowMatchTolerance))) discard_fragment();
         return half4(color, 1.0h);
     }
 
@@ -647,11 +694,16 @@ final class Renderer {
             }
         }
 
-        // Static pixels (UI, HUD text, subtitles): decided exactly as in the classic warp. Identical in
-        // A and B and not explained by a dominant motion → copy, unless a local (non-dominant) motion
-        // consistently carries different content over it (a moving object passing a static backdrop).
+        // Keep stationary overlays, checking local edge support if the model predicts motion.
         half3 a0 = A.sample(s, in.uv).rgb, b0 = B.sample(s, in.uv).rgb;
-        bool isStatic = staticPixel(in.uv, px, a0, b0, P.content, gc, globals, A, B, s);
+        float2 q;
+        half4 activeN = midpointFlow(in.uv, t, px, P.scale, N, s, q);
+        float2 fa = float2(activeN.xy) * P.scale, fb = float2(activeN.zw) * P.scale;
+        float2 v = fb - fa;
+        bool lowLight = P.hasLearnedConf != 0 && P.content == 0 && shadowSamples(a0, b0, 0.30h);
+        bool isStatic = lowLight
+            ? neuralStaticPixel(in.uv, px, a0, b0, v, P.content, gc, globals, A, B, s)
+            : staticPixel(in.uv, px, a0, b0, P.content, gc, globals, A, B, s);
 
         half agree = 0.0h;
         half m = 0.0h;
@@ -660,15 +712,11 @@ final class Renderer {
         half3 c = half3(0.0h);
         int branch = 0;
         bool refined = false;
-        half4 activeN = half4(0.0h);
-        float2 v = float2(0.0);
+        bool protectShadow = false;
+        half3 modelColor;
         float flowDiv = 0.0;
         float fpErrPx = 0.0;
         if (!isStatic) {
-            float2 q;
-            activeN = midpointFlow(in.uv, t, px, P.scale, N, s, q);
-            float2 fa = float2(activeN.xy) * P.scale, fb = float2(activeN.zw) * P.scale;
-            v = fb - fa;
             if (abs(t - 0.5) > 0.01) {
                 fpErrPx = length(((q + (t - 0.5) * v * px) - in.uv) / px);
             }
@@ -684,8 +732,11 @@ final class Renderer {
             }
             half3 a = A.sample(s, xa).rgb, b = B.sample(s, xb).rgb;
             agree = cdiff(a, b);
+            half2 mk = K.sample(s, q).rg;
+            protectShadow = lowLight && mk.g >= foregroundConfidence && shadowSamples(a, b, 0.40h);
             // A poor bilinear match at a motion boundary can straddle two distinct surfaces.
-            if (agree >= 0.03h * tol) {
+            // In shadows, a nearby matching pair can come from an unrelated surface.
+            if (!protectShadow && agree >= 0.03h * tol) {
                 float2 nsz = float2(N.get_width(), N.get_height());
                 int2 base = int2(floor(q * nsz - 0.5));
                 int2 limit = int2(nsz) - 1;
@@ -739,19 +790,17 @@ final class Renderer {
                     if (refined) {
                         agree = bestDiff;
                         fpErrPx = 0.0;
+                        mk = K.sample(s, q).rg;
                     }
                 }
             }
             // Sample visibility and confidence at the midpoint of the selected trajectory.
-            half2 mk = K.sample(s, q).rg;
             m = mk.r;
             learnedConf = P.hasLearnedConf != 0 ? clamp(mk.g, 0.0h, 1.0h) : 1.0h;
-            half wa = m * half(1.0 - t), wb = (1.0h - m) * half(t);
-            half wsum = max(wa + wb, 1e-4h);
-            minWeight = min(wa, wb) / wsum;
-            c = (a * wa + b * wb) / wsum;
+            c = neuralBlend(a, b, m, t, minWeight);
+            modelColor = c;
             // A sample on a static overlay is occluded. Use the other side alone.
-            if (agree >= 0.03h * tol && length(v) > 1.0) {
+            if (!protectShadow && agree >= 0.03h * tol && length(v) > 1.0) {
                 float2 d1 = float2(1.5, 1.5) * px, d2 = float2(-1.5, 1.5) * px;
                 bool staticA = cdiff(a, B.sample(s, xa).rgb) < 0.01h
                     && cdiff(A.sample(s, xa + d1).rgb, B.sample(s, xa + d1).rgb) < 0.01h
@@ -773,12 +822,14 @@ final class Renderer {
         bool lowOverhead = P.lowOverhead != 0;
         int localCount = 2 + gc;
         int neighborCount = lowOverhead ? 16 : 24;
-        int count = isStatic ? 2 : localCount + (fullSearch ? neighborCount : 0);
+        int count = isStatic ? 2 : localCount + (fullSearch && !protectShadow ? neighborCount : 0);
         float2 fsize = float2(FA.get_width(), FA.get_height());
         Cand best = { 100.0f, half3(0.0h), -1, float2(0.0) };
         half cleanScore = 0.03h * tol;
         half exactScore = 0.01h * tol;
         half earlyScore = max(exactScore, min(cleanScore, 0.25h * agree));
+        // A different trajectory needs a decisive two-sided match and clear model disagreement.
+        half conflictingLimit = agree >= 0.12h * tol ? min(cleanScore, 0.25h * agree) : 0.0h;
         float2 previousNeighbor = float2(0.0);
         for (int i = 0; i < count; i++) {
             if (!isStatic && best.kind == 3) {
@@ -817,6 +868,9 @@ final class Renderer {
                 }
                 continue;
             }
+            if (protectShadow && cdiff(cc.c, modelColor) > shadowMatchTolerance) continue;
+            if (protectShadow && cc.kind == 3 && length(cv - v) > neuralMotionTolerance
+                && cc.score >= conflictingLimit) continue;
             if (cc.score < best.score) best = cc;
             if (best.kind == 3 && (fullSearch ? best.score < earlyScore : optimized && best.score == 0.0f)) break;
         }
@@ -876,15 +930,16 @@ final class Renderer {
             return half4(t < 0.5 ? A.sample(s, in.uv - t * g * px).rgb : B.sample(s, in.uv + (1.0 - t) * g * px).rgb, 1.0);
         }
 
-        // Use the same nearest frame across the output and carry it along dominant motion.
+        // A confident local trajectory should not be blended with a different surface's pan.
         bool lowLearnedConf = learnedConf < cleanConfidenceThreshold;
-        if (branch == 0 && (agree > 0.14h * tol || lowLearnedConf)) {
+        bool nonGlobal = globalRank(v, gc, globals, neuralMotionTolerance) == 2;
+        bool confidentLocal = P.hasLearnedConf != 0 && learnedConf >= foregroundConfidence && nonGlobal && length(v) > 2.0;
+        if (branch == 0 && !protectShadow && !confidentLocal && (agree > 0.14h * tol || lowLearnedConf)) {
             float bidirErr = length(float2(activeN.xy) + float2(activeN.zw));
             half bidirBad = clamp(half((bidirErr - 1.5) / 3.5), 0.0h, 1.0h);
             // Suppress blurred silhouette halos and non-0.5 fixed-point oscillation when the
             // model blends two disagreeing surfaces using a non-dominant (blurred) motion vector.
             half blendMix = smoothstep(0.15h, 0.38h, minWeight);
-            bool nonGlobal = globalRank(v, gc, globals, 6.0) == 2;
             half divBad = nonGlobal ? clamp(half((flowDiv - 8.0) / 14.0), 0.0h, 1.0h) * blendMix : 0.0h;
             half fpBad = clamp(half((fpErrPx - 3.5) / 8.0), 0.0h, 1.0h) * blendMix;
             half ghostBad = (nonGlobal && length(v) > 4.0 && agree > 0.22h * tol) ? blendMix : 0.0h;

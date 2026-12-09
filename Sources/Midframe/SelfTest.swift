@@ -246,7 +246,8 @@ enum SelfTest {
         }
         let fallbackOK = try testNeuralConfidenceFallback(device, flow)
         let learnedFallbackOK = try testLearnedConfidenceFallback(device, flow)
-        return hdrOK && fallbackOK && learnedFallbackOK
+        let darkForegroundOK = try testDarkNeuralForeground(device, flow)
+        return hdrOK && fallbackOK && learnedFallbackOK && darkForegroundOK
     }
 
     private static func testFusedQualityGate(_ device: MTLDevice, _ flow: FlowEstimator) throws {
@@ -487,6 +488,51 @@ enum SelfTest {
               + "classic blue / blend errors \(classicBranchError)/\(classicBlendError), "
               + "legacy bit-exact: \(legacyMatches) (\(ok ? "ok" : "FAILED"))")
         return ok
+    }
+
+    private static func testDarkNeuralForeground(_ device: MTLDevice, _ flow: FlowEstimator) throws -> Bool {
+        let w = 96, h = 64, x = 48, y = 24
+        let nw = w / 4, nh = h / 4
+        let fw = w / FlowEstimator.baseDownscale, fh = h / FlowEstimator.baseDownscale
+        let renderer = try Renderer(device: device, pixelFormat: .bgra8Unorm)
+        let confidence = [SIMD2<Float16>](repeating: SIMD2(0.5, 0.88), count: nw * nh)
+        let mask = try makeWave3Texture(device, .rg16Float, nw, nh, confidence)
+
+        func check(_ name: String, classic: Int, modelA: Int, modelB: Int, centerB: UInt8) throws -> Bool {
+            func gray(_ value: UInt8) -> SIMD4<UInt8> { SIMD4(value, value, value, 255) }
+            var aRow = [SIMD4<UInt8>](repeating: gray(8), count: w)
+            var bRow = aRow
+            aRow[x + modelA] = gray(36)
+            bRow[x + modelB] = gray(40)
+            bRow[x] = gray(centerB)
+            if centerB == 8 { bRow[x + classic] = gray(40) }
+            let ta = try makeWave3Texture(device, .bgra8Unorm, w, h, (0..<h).flatMap { _ in aRow })
+            let tb = try makeWave3Texture(device, .bgra8Unorm, w, h, (0..<h).flatMap { _ in bRow })
+            let vectors = SIMD4<Float16>(Float16(modelA), 0, Float16(modelB), 0)
+            let neural = try makeWave3Texture(device, .rgba16Float, nw, nh,
+                                              [SIMD4<Float16>](repeating: vectors, count: nw * nh))
+            let v = SIMD4<Float16>(Float16(classic) / Float16(FlowEstimator.baseDownscale), 0, 0, 0)
+            let classicField = try makeWave3Texture(device, .rgba16Float, fw, fh,
+                                                   [SIMD4<Float16>](repeating: v, count: fw * fh))
+            let a = CapturedFrame(index: 0, texture: ta, displayTime: 0, arrivalTime: 0, aux: nil)
+            let aux = FrameAux(pyramid: [], flowFromPrev: nil, tiles: nil, tileCount: 0, tileSetID: 0,
+                               globalMotion: [SIMD2(Float(classic), 0)], pool: flow.pool)
+            aux.neural = (neural, mask)
+            let b = CapturedFrame(index: 1, texture: tb, displayTime: 1.0 / 30, arrivalTime: 0, aux: aux)
+            let job = Renderer.Job.interpolate(a, b, flow: (classicField, classicField), t: 0.5)
+            let normal = try Eval.render(device, renderer, job, w, h, debugMode: DebugView.off.mode)
+            let branch = try Eval.render(device, renderer, job, w, h, debugMode: DebugView.branch.mode)
+            let i = (y * w + x) * 4
+            let ok = normal[i..<(i + 3)].allSatisfy { abs(Int($0) - 38) <= 1 }
+                && branch[i..<(i + 3)].elementsEqual([0, 153, 0])
+            print("  dark neural foreground (\(name)): \(Array(normal[i..<(i + 3)])), \(ok ? "ok" : "FAILED")")
+            return ok
+        }
+
+        let conflicting = try check("conflicting motion", classic: -24, modelA: -4, modelB: 4, centerB: 12)
+        let stationary = try check("flat overlap", classic: -24, modelA: -4, modelB: 4, centerB: 8)
+        let displaced = try check("matching motion, different samples", classic: 8, modelA: -9, modelB: -1, centerB: 12)
+        return conflicting && stationary && displaced
     }
 
     private static func makeWave3Texture<Pixel>(_ device: MTLDevice, _ format: MTLPixelFormat,
