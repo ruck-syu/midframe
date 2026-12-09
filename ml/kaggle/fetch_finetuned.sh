@@ -18,9 +18,12 @@ uv run python -m midframe_ml.export --checkpoint "$CK" --out "exports/MidNet-$CO
 
 MF=../.build/release/Midframe; (cd .. && swift build -c release >/dev/null)
 CT=$CONTENT; [[ $CT == game ]] && CT=games
-score() { MIDFRAME_MODEL=$1 "$MF" eval "data/ft_$CONTENT" --split val --limit 300 --content $CT ${2:-} | grep -E "^  all"; }
+score() {
+    MIDFRAME_MODEL=$1 "$MF" eval "data/ft_$CONTENT" --split val --limit 300 --content "$CT" "${@:2}" |
+        grep -E '^  all +[[:digit:]]+[[:space:]]'
+}
 echo "==> General model on your clips (val):";    G=$(score "$PWD/../Models/MidNet.mlpackage"); echo "$G"
-echo "==> Fine-tuned model on your clips (val):"; F=$(score "$PWD/exports/MidNet-$CONTENT.mlpackage" "--out runs/compare/ft_$CONTENT"); echo "$F"
+echo "==> Fine-tuned model on your clips (val):"; F=$(score "$PWD/exports/MidNet-$CONTENT.mlpackage" --out "runs/compare/ft_$CONTENT"); echo "$F"
 g=$(echo "$G" | awk '{print $4}'); f=$(echo "$F" | awk '{print $4}')
 if awk -v f="$f" -v g="$g" 'BEGIN{exit !(f > g + 0.1)}'; then
     rm -rf "../Models/MidNet-$CONTENT.mlpackage"; cp -R "exports/MidNet-$CONTENT.mlpackage" ../Models/

@@ -105,7 +105,9 @@ final class Renderer {
     constant bool diagnostics [[function_constant(0)]];
     constant bool hdr [[function_constant(1)]];
     constant bool fastLearnedConfidence [[function_constant(2)]];
-    constant half cleanConfidenceThreshold = 0.80h;
+    // The confidence target in train.py maps these bounds to mean RGB errors of about 0.103 and 0.137.
+    constant half cleanConfidenceThreshold = 0.35h;
+    constant half rejectConfidenceThreshold = 0.10h;
 
     inline half cdiff(half3 x, half3 y) {
         half3 d = abs(x - y);
@@ -890,7 +892,7 @@ final class Renderer {
             half agreeBad = clamp((agree - 0.14h * tol) / (0.22h * tol), 0.0h, 1.0h);
             half conf = 1.0h - (geomBad * agreeBad);
             if (lowLearnedConf) {
-                half learnedGate = smoothstep(0.45h, cleanConfidenceThreshold, learnedConf);
+                half learnedGate = smoothstep(rejectConfidenceThreshold, cleanConfidenceThreshold, learnedConf);
                 conf = min(conf, learnedGate);
             }
             if (debug == 2 && conf < 0.5h) return half4(1.0h, 0.25h, 0.75h, 1.0h);
