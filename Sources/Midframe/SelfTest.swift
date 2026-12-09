@@ -100,13 +100,33 @@ enum SelfTest {
         let duplicate = try makeFrame(device, cache, pixels: pixelsA, index: 3)
         ok = try testChangeDetector(device, cache, flow, a, b, duplicate, nvA, nvDuplicate) && ok
         var aux = flow.process(frame: a.texture, prev: nil).0
+        var lightweightAux = aux
         var nvAux = flow.process(frame: nvA.input, prev: nil).0
         var flowTimes: [Double] = []
+        var lightweightFlowTimes: [Double] = []
         var nvFlowTimes: [Double] = []
         for i in 0..<40 {
-            let (next, gpu) = flow.process(frame: (i % 2 == 0 ? b : a).texture, prev: aux)
-            aux = next
-            if i >= 5 { flowTimes.append(gpu) }
+            let texture = (i % 2 == 0 ? b : a).texture
+            // Measure the flow passes on the same frames, excluding model input preparation.
+            // Give both timing paths the first dispatch in each direction equally often.
+            let lightweightFirst = (i / 2).isMultiple(of: 2)
+            for isLightweight in [lightweightFirst, !lightweightFirst] {
+                if isLightweight {
+                    var gpu = 0.0
+                    let (next, pending) = flow.processPipelined(
+                        frame: .bgra(texture), prev: lightweightAux, changeMask: nil, neural: nil,
+                        subpixel: false, lightweightFlow: true) { gpu = $0 }
+                    pending?.wait()
+                    guard next.flowFromPrev != nil else { throw FGError("lightweight flow timing produced no field") }
+                    lightweightAux = next
+                    if i >= 5 { lightweightFlowTimes.append(gpu) }
+                } else {
+                    let (next, gpu) = flow.process(frame: texture, prev: aux)
+                    aux = next
+                    if i >= 5 { flowTimes.append(gpu) }
+                }
+            }
+
             let (nvNext, nvGPU) = flow.process(frame: (i % 2 == 0 ? nvB : nvA).input, prev: nvAux)
             nvAux = nvNext
             if i >= 5 { nvFlowTimes.append(nvGPU) }
@@ -179,6 +199,7 @@ enum SelfTest {
         }
         print("\nGPU timing at \(width)x\(height)")
         print("  pyramid + flow (once per source frame): \(ms(flowTimes))")
+        print("  pyramid + flow, lightweight (Games neural): \(ms(lightweightFlowTimes))")
         print("  pyramid + flow, NV12 (includes conversion): \(ms(nvFlowTimes))")
         print("  warp + blend, object moving 96 px     : \(ms(warpTimes))")
         print("  warp + blend, whole screen panning    : \(ms(panTimes))")
@@ -1517,8 +1538,24 @@ enum SelfTest {
         let pb = thirdPersonScene(pan: 64, charDX: 4, armShift: 18)
         let a = try makeFrame(device, cache, pixels: pa, index: 1, flow: flow)
         let b = try makeFrame(device, cache, pixels: pb, index: 2, prevAux: a.aux, flow: flow)
-        if let neural { try attachNeural(neural, a, b) }
         guard let field = b.aux?.flowFromPrev else { print("  no flow"); return false }
+        let lightweight: (frame: CapturedFrame, field: (a: MTLTexture, b: MTLTexture))?
+        if let neural {
+            try attachNeural(neural, a, b)
+            let detector = try ChangeDetector(device: device, pool: flow.pool, queue: flow.queue)
+            let (aux, pending) = flow.processPipelined(
+                frame: .bgra(b.texture), prev: a.aux, changeMask: detector.compare(a.texture, b.texture).mask,
+                neural: nil, subpixel: false, lightweightFlow: true) { _ in }
+            pending?.wait()
+            guard let fields = aux.flowFromPrev else { print("  no lightweight flow"); return false }
+            // Use the same inference output to isolate the effect of the classic fields.
+            aux.neural = b.aux?.neural
+            let frame = CapturedFrame(index: b.index, texture: b.texture, displayTime: b.displayTime,
+                                      arrivalTime: b.arrivalTime, aux: aux)
+            lightweight = (frame, fields)
+        } else {
+            lightweight = nil
+        }
 
         let roi = (x0: 1460, y0: 680, x1: 2060, y1: 1500)
         let prevLowOverhead = renderer.lowOverheadGamesWarp
@@ -1527,23 +1564,34 @@ enum SelfTest {
         defer { renderer.lowOverheadGamesWarp = prevLowOverhead }
 
         print("\n3rd-person character silhouette (64 px pan, Games lowOverhead; PSNR dB)")
-        print("  phase    classic   neural   crossfade  repeat")
+        print("  phase    classic   neural   neural (lightweight flow)   crossfade  repeat")
         var ok = true
         for t in [0.25, 0.50, 0.75] {
             let want = thirdPersonScene(pan: 64 * t, charDX: 4 * t, armShift: 18 * t)
             renderer.engine = .classic
             let gc = readback(device, renderer, .interpolate(a, b, flow: field, t: Float(t)))
             let pc = psnr(gc, want, roi)
-            var pn = pc
-            if neural != nil {
-                renderer.engine = .neural
-                let gn = readback(device, renderer, .interpolate(a, b, flow: field, t: Float(t)))
-                pn = psnr(gn, want, roi)
-            }
             let pf = psnr(crossfade(a: pa, b: pb, t: t), want, roi)
             let pr = psnr(t < 0.5 ? pa : pb, want, roi)
-            print(String(format: "   %.2f    %7.2f  %7.2f     %7.2f %7.2f", t, pc, pn, pf, pr))
-            if pc < max(pf, pr) + 3 || pn < max(pf, pr) + 3 {
+            let minimum = max(pf, pr) + 3
+            var passed = pc >= minimum
+            var neuralScores = "    n/a                       n/a"
+            if let lightweight {
+                renderer.engine = .neural
+                let gn = readback(device, renderer, .interpolate(a, b, flow: field, t: Float(t)))
+                let gl = withExtendedLifetime(b) {
+                    readback(device, renderer, .interpolate(a, lightweight.frame, flow: lightweight.field, t: Float(t)))
+                }
+                let pn = psnr(gn, want, roi), pl = psnr(gl, want, roi)
+                neuralScores = String(format: "%7.2f  %24.2f", pn, pl)
+                if pl < pn - 0.10 {
+                    print("    ✗ neural with lightweight flow lost more than 0.10 dB")
+                    ok = false
+                }
+                passed = passed && pn >= minimum && pl >= minimum
+            }
+            print(String(format: "   %.2f    %7.2f  %@     %7.2f %7.2f", t, pc, neuralScores, pf, pr))
+            if !passed {
                 print("    ✗ below threshold"); ok = false
             }
         }

@@ -1,6 +1,7 @@
 import CoreMedia
 import CoreVideo
 import Metal
+import os
 import QuartzCore
 import ScreenCaptureKit
 import simd
@@ -506,6 +507,14 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         content == .games && hasPrevious && arrivalLag > 0.030 && consecutiveDrops < 2
     }
 
+    static func shouldUseLightweightFlow(content: ContentType, reservedInference: Bool, relief: Bool) -> Bool {
+        content == .games && reservedInference && !relief
+    }
+
+    static func shouldRecoverClassicFlow(hasNeuralOutput: Bool, isCurrent: Bool, reliefActive: Bool) -> Bool {
+        !hasNeuralOutput && isCurrent && !reliefActive
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
@@ -598,6 +607,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
         var aux: FrameAux?
         var flowGroup: DispatchGroup?
+        var lightweightFlowTiming: OSAllocatedUnfairLock<Double>?
         var hasDominantMotion = false
         let neural = neuralEnabled ? self.neural : nil
         let prevSmall = neural == nil ? nil : previousAux?.small
@@ -627,10 +637,17 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
             if let neural {
+                let lightweightFlow = Self.shouldUseLightweightFlow(content: content,
+                                                                   reservedInference: reservedInference, relief: relief)
+                let timing = lightweightFlow ? OSAllocatedUnfairLock(initialState: 0.0) : nil
+                lightweightFlowTiming = timing
                 (a, flowGroup) = flow.processPipelined(frame: input, prev: previousAux, changeMask: changeMask,
                                                        neural: prepareNeuralInput ? neural : nil,
                                                        subpixel: !reservedInference,
-                                                       onFlowComplete: stats.recordFlow(gpuSeconds:))
+                                                       lightweightFlow: lightweightFlow) { [stats] seconds in
+                    if let timing { timing.withLock { $0 = seconds } }
+                    else { stats.recordFlow(gpuSeconds: seconds) }
+                }
             } else {
                 let (result, gpuSeconds) = flow.process(frame: input, prev: previousAux, changeMask: changeMask,
                                                         subpixel: true)
@@ -667,6 +684,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         // Keep the gate's luma inputs alive until deferred publication.
         let prevLuma = relief ? nil : previousAux?.retainLumaLevel0()
         let curLuma = relief ? nil : aux?.retainLumaLevel0()
+        let classicFallback: (() -> Double)?
+        if lightweightFlowTiming != nil, flowGroup != nil, let aux, let previousAux {
+            classicFallback = flow?.makeClassicFlowFallback(for: aux, prev: previousAux)
+        } else {
+            classicFallback = nil
+        }
         prev?.aux?.releaseAnalysisInputs()
 
         guard let a = aux else {
@@ -755,9 +778,18 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
         // Keep publication in order without blocking inference on classic GPU flow.
-        publicationQueue.async {
+        publicationQueue.async { [self, lightweightFlowTiming] in
             inference.wait()
             pendingFlow?.wait()
+            if let timing = lightweightFlowTiming {
+                let shouldRecover = stateLock.withLock {
+                    Self.shouldRecoverClassicFlow(hasNeuralOutput: a.neural != nil,
+                                                  isCurrent: self.generation == generation,
+                                                  reliefActive: gpuContentionRelief)
+                }
+                let fallbackSeconds = shouldRecover ? classicFallback?() ?? 0 : 0
+                stats.recordFlow(gpuSeconds: timing.withLock { $0 } + fallbackSeconds)
+            }
             finish()
         }
     }

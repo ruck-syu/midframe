@@ -130,7 +130,7 @@ final class FrameAux {
 
     private let analysisLock = NSLock()
     private var analysis: AnalysisInputs?
-    private let flowFields: (a: MTLTexture, b: MTLTexture)?
+    private var flowFields: (a: MTLTexture, b: MTLTexture)?
     private var flowFailed = false
     /// Motion prev→this in level-0 px (rgba16Float, xy = motion, z = match cost), on two grids:
     /// `.a` is defined at prev's pixels (forward), `.b` at this frame's pixels (backward).
@@ -213,6 +213,17 @@ final class FrameAux {
 
     fileprivate func markFlowFailed() {
         analysisLock.withLock { flowFailed = true }
+    }
+
+    /// Called after the lightweight GPU work completes and before publishing the frame.
+    fileprivate func replaceFlow(with fields: (a: MTLTexture, b: MTLTexture)) {
+        let previous = analysisLock.withLock {
+            let previous = flowFields
+            flowFields = fields
+            flowFailed = false
+            return previous
+        }
+        if let previous { pool.recycle(previous.a); pool.recycle(previous.b) }
     }
 
     /// Call once the next frame has consumed these inputs and retained any neural input it needs.
@@ -692,7 +703,7 @@ final class FlowEstimator {
     func process(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture? = nil,
                  subpixel: Bool = true, skipGlobalMotion: Bool = false) -> (FrameAux, Double) {
         let (aux, gpu, flow) = prepare(frame: frame, prev: prev, changeMask: changeMask, neural: nil,
-                                       subpixel: subpixel, skipGlobalMotion: skipGlobalMotion)
+                                       subpixel: subpixel, skipGlobalMotion: skipGlobalMotion, lightweightFlow: false)
         guard let flow else { return (aux, gpu) }
         flow.command.commit()
         withExtendedLifetime(flow.previousInputs) { flow.command.waitUntilCompleted() }
@@ -704,18 +715,21 @@ final class FlowEstimator {
     /// Waits for the luma and model input, then submits the classic flow without waiting for it.
     /// Read the flow textures after the returned group completes. The command retains both
     /// frames' analysis inputs through completion.
+    /// Lightweight flow scores zero, global and coarse vectors at level 0 without local refinement.
     func processPipelined(frame: MTLTexture, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow,
-                          subpixel: Bool = true, skipGlobalMotion: Bool = false,
+                          subpixel: Bool = true, skipGlobalMotion: Bool = false, lightweightFlow: Bool = false,
                           onFlowComplete: @escaping (Double) -> Void) -> (FrameAux, DispatchGroup?) {
         processPipelined(frame: .bgra(frame), prev: prev, changeMask: changeMask, neural: neural,
-                         subpixel: subpixel, skipGlobalMotion: skipGlobalMotion, onFlowComplete: onFlowComplete)
+                         subpixel: subpixel, skipGlobalMotion: skipGlobalMotion, lightweightFlow: lightweightFlow,
+                         onFlowComplete: onFlowComplete)
     }
 
     func processPipelined(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow?,
-                          subpixel: Bool = true, skipGlobalMotion: Bool = false,
+                          subpixel: Bool = true, skipGlobalMotion: Bool = false, lightweightFlow: Bool = false,
                           onFlowComplete: @escaping (Double) -> Void) -> (FrameAux, DispatchGroup?) {
         let (aux, gpu, flow) = prepare(frame: frame, prev: prev, changeMask: changeMask, neural: neural,
-                                       subpixel: subpixel, skipGlobalMotion: skipGlobalMotion)
+                                       subpixel: subpixel, skipGlobalMotion: skipGlobalMotion,
+                                       lightweightFlow: lightweightFlow)
         guard let flow else {
             onFlowComplete(gpu)
             return (aux, nil)
@@ -736,6 +750,34 @@ final class FlowEstimator {
         return (aux, group)
     }
 
+    /// Retains the two pyramids through publication in case a reserved inference fails or is cancelled.
+    /// Invoke only after the lightweight flow completes and before publishing `aux`.
+    func makeClassicFlowFallback(for aux: FrameAux, prev: FrameAux) -> (() -> Double)? {
+        guard let previousInputs = prev.retainAnalysisInputs(), let currentInputs = aux.retainAnalysisInputs(),
+              previousInputs.pyramid.count == Self.levels, currentInputs.pyramid.count == Self.levels,
+              previousInputs.pyramid[0].width == currentInputs.pyramid[0].width,
+              previousInputs.pyramid[0].height == currentInputs.pyramid[0].height,
+              let copy = aux.copy else { return nil }
+        return { [self] in
+            let fallback = encodeFields(frameWidth: copy.width,
+                                        sizes: Self.levelSizes(width: copy.width, height: copy.height),
+                                        pyramid: currentInputs.pyramid, previousInputs: previousInputs,
+                                        globals: aux.globalMotion, changeMask: aux.changeMask.map(FlowMask.dilated),
+                                        subpixel: true, lightweightFlow: false)
+            fallback.command.commit()
+            withExtendedLifetime((previousInputs, currentInputs)) { fallback.command.waitUntilCompleted() }
+            fallback.scratch.forEach(pool.recycle)
+            if fallback.command.status == .completed {
+                aux.replaceFlow(with: fallback.fields)
+            } else {
+                aux.markFlowFailed()
+                pool.recycle(fallback.fields.a)
+                pool.recycle(fallback.fields.b)
+            }
+            return gpuTime(fallback.command)
+        }
+    }
+
     private struct EncodedFlow {
         let command: MTLCommandBuffer
         let fields: (a: MTLTexture, b: MTLTexture)
@@ -746,7 +788,7 @@ final class FlowEstimator {
     }
 
     private func prepare(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow?,
-                         subpixel: Bool, skipGlobalMotion: Bool)
+                         subpixel: Bool, skipGlobalMotion: Bool, lightweightFlow: Bool)
         -> (FrameAux, Double, EncodedFlow?) {
         let source: MTLTexture
         let copy: MTLTexture
@@ -822,7 +864,7 @@ final class FlowEstimator {
         let motion = prev.flatMap { prev in
             encodeFlow(frameWidth: copy.width, sizes: sizes, pyramid: pyramid,
                        tiles: tiles, tileCount: origins.count, tileSetID: tileSetID,
-                       prev: prev, changeMask: changeMask, subpixel: subpixel)
+                       prev: prev, changeMask: changeMask, subpixel: subpixel, lightweightFlow: lightweightFlow)
         }
         if motion == nil, let changeMask { pool.recycle(changeMask) }
         let aux = FrameAux(pyramid: pyramid, flowFromPrev: motion?.fields, tiles: tiles,
@@ -852,7 +894,8 @@ final class FlowEstimator {
 
     private func encodeFlow(frameWidth: Int, sizes: [(Int, Int)], pyramid: [MTLTexture],
                             tiles: MTLBuffer?, tileCount: Int, tileSetID: UInt64,
-                            prev: FrameAux, changeMask: MTLTexture?, subpixel: Bool) -> EncodedFlow? {
+                            prev: FrameAux, changeMask: MTLTexture?, subpixel: Bool,
+                            lightweightFlow: Bool) -> EncodedFlow? {
         guard let previousInputs = prev.retainAnalysisInputs() else { return nil }
         let prevPyramid = previousInputs.pyramid
         guard prevPyramid.count == Self.levels,
@@ -865,7 +908,19 @@ final class FlowEstimator {
                                       tilesB: tiles.contents().assumingMemoryBound(to: Float.self),
                                       count: tileCount, tileSetIDA: prev.tileSetID, tileSetIDB: tileSetID)
         }
+        return encodeFields(frameWidth: frameWidth, sizes: sizes, pyramid: pyramid, previousInputs: previousInputs,
+                            globals: globals, changeMask: changeMask.map(FlowMask.raw),
+                            subpixel: subpixel, lightweightFlow: lightweightFlow)
+    }
 
+    private enum FlowMask {
+        case raw(MTLTexture)
+        case dilated(MTLTexture)
+    }
+
+    private func encodeFields(frameWidth: Int, sizes: [(Int, Int)], pyramid: [MTLTexture],
+                              previousInputs: FrameAux.AnalysisInputs, globals: [SIMD2<Float>],
+                              changeMask: FlowMask?, subpixel: Bool, lightweightFlow: Bool) -> EncodedFlow {
         // 3. Grow the mask by half the largest dominant motion plus a margin for local motion.
         // Keep the warp's mask at its original size. Flow needs a wider domain because the warp
         // checks neighbouring vectors and samples both fields at reprojected positions.
@@ -881,12 +936,20 @@ final class FlowEstimator {
             let flowMargin = max(24, 10 + Int32(ceil(maxG / block)))
             let (w, h) = sizes[0]
             let tmp = pool.make(w, h, .r8Unorm)
-            let dilated = pool.make(w, h, .r8Unorm)
+            scratch.append(tmp)
+            let dilated: MTLTexture
+            switch changeMask {
+            case .raw(let raw):
+                dilated = pool.make(w, h, .r8Unorm)
+                dilate(enc, from: raw, via: tmp, to: dilated, radius: renderRadius)
+                scratch.append(raw)
+            case .dilated(let mask):
+                dilated = mask
+            }
             let flowMask = pool.make(w, h, .r8Unorm)
-            dilate(enc, from: changeMask, via: tmp, to: dilated, radius: renderRadius)
             dilate(enc, from: dilated, via: tmp, to: flowMask, radius: flowMargin)
             renderMask = dilated
-            scratch.append(contentsOf: [tmp, changeMask, flowMask])
+            scratch.append(flowMask)
             masks.append(flowMask)
             for l in 1..<Self.levels {
                 let (w, h) = sizes[l]
@@ -907,21 +970,22 @@ final class FlowEstimator {
             for l in stride(from: Self.levels - 1, through: 0, by: -1) {
                 let (w, h) = sizes[l]
                 let raw = pool.make(w, h, .rgba16Float)
-                let filtered = pool.make(w, h, .rgba16Float)
+                let lightweightLevel = lightweightFlow && l == 0
+                let filtered = lightweightLevel ? raw : pool.make(w, h, .rgba16Float)
                 let coarsest = l == Self.levels - 1
                 let mask = masks.isEmpty ? zeroFlow : masks[l]
                 var params = SearchParams(
-                    radius: coarsest ? 6 : (l == 0 ? 1 : 2),
+                    radius: lightweightLevel ? 0 : (coarsest ? 6 : (l == 0 ? 1 : 2)),
                     lambdaZero: 0.0008,
                     lambdaSmooth: coarsest ? 0 : 0.0015,
                     hasCoarse: coarsest ? 0 : 1,
-                    subpixel: l == 0 && subpixel ? 1 : 0,
+                    subpixel: l == 0 && subpixel && !lightweightLevel ? 1 : 0,
                     alpha: alpha,
                     globalCount: Int32(globals.count),
                     levelScale: Float(frameWidth) / Float(w),
                     hasMask: hasMask)
                 enc.setComputePipelineState(search)
-                enc.setTexture(prevPyramid[l], index: 0)
+                enc.setTexture(previousInputs.pyramid[l], index: 0)
                 enc.setTexture(pyramid[l], index: 1)
                 enc.setTexture(coarse, index: 2)
                 enc.setTexture(raw, index: 3)
@@ -930,8 +994,10 @@ final class FlowEstimator {
                 globalsBuf.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 1) }
                 enc.dispatchThreads(MTLSize(width: w, height: h, depth: 1),
                                     threadsPerThreadgroup: threadgroup(search))
-                dispatch(enc, median, textures: [raw, filtered, mask], size: (w, h))
-                scratch.append(raw)
+                if !lightweightLevel {
+                    dispatch(enc, median, textures: [raw, filtered, mask], size: (w, h))
+                    scratch.append(raw)
+                }
                 if l > 0 { scratch.append(filtered) } else { fields.append(filtered) }
                 coarse = filtered
             }
