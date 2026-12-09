@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import ScreenCaptureKit
 import ServiceManagement
 import SwiftUI
@@ -68,6 +69,26 @@ private struct LossyAppProfile: Decodable {
 
     init(from decoder: Decoder) {
         profile = try? AppProfile(from: decoder)
+    }
+}
+
+struct AutoStartPIDTracker {
+    private var handledPIDs: Set<pid_t> = []
+
+    func isEligible(_ pid: pid_t) -> Bool {
+        pid > 0 && !handledPIDs.contains(pid)
+    }
+
+    mutating func record(_ pid: pid_t) {
+        if pid > 0 { handledPIDs.insert(pid) }
+    }
+
+    mutating func remove(_ pid: pid_t) {
+        handledPIDs.remove(pid)
+    }
+
+    mutating func prune(isAlive: (pid_t) -> Bool) {
+        handledPIDs = handledPIDs.filter(isAlive)
     }
 }
 
@@ -154,6 +175,7 @@ final class AppModel: ObservableObject {
     private var sessionOperations = 0
     private var runningProfileKey: String?
     private var runningTarget: TargetSpec?
+    private var runningTargetPID: pid_t?
     private var sessionTargetIsRetina: Bool?
     private var latestStats: Stats.Snapshot?
     private var fpsHistory: [(source: Double, output: Double)] = []
@@ -161,9 +183,13 @@ final class AppModel: ObservableObject {
     private var copyFeedbackTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var autoAttachObservers: [NSObjectProtocol] = []
-    private var autoStartTask: (pid: pid_t, task: Task<Void, Never>)?
+    private var autoStartPollTimer: Timer?
+    private var handledAutoStartPIDs = AutoStartPIDTracker()
+    private var autoStartTask: Task<Void, Never>? {
+        didSet { updateAutoStartPolling() }
+    }
     private var isRefreshingTargets = false
-    private var targetRefreshWaiters: [CheckedContinuation<Void, Never>] = []
+    private var targetRefreshWaiters: [CheckedContinuation<[SCWindow], Never>] = []
 
     @Published var targetKind: TargetKind {
         didSet {
@@ -224,10 +250,13 @@ final class AppModel: ObservableObject {
             guard autoStartKeys.contains(selectedApp) != autoStartForSelectedApp else { return }
             if autoStartForSelectedApp {
                 autoStartKeys.insert(selectedApp)
+                seedAutoStartPIDs(matching: [selectedApp])
             } else {
                 autoStartKeys.remove(selectedApp)
+                if autoStartKeys.isEmpty { cancelAutoStart() }
             }
             saveAutoStartKeys()
+            updateAutoStartPolling()
 
             let savedProfile = appProfiles[selectedApp]
             guard savedProfile != nil || perAppProfilesEnabled else { return }
@@ -303,6 +332,7 @@ final class AppModel: ObservableObject {
                 cancelAutoStart()
             } else {
                 shortcutConflictMessage = nil
+                updateAutoStartPolling()
             }
         }
     }
@@ -313,6 +343,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var running = false {
         didSet {
             if running { cancelAutoStart() }
+            else { updateAutoStartPolling() }
             updateTargetPolling()
         }
     }
@@ -329,7 +360,10 @@ final class AppModel: ObservableObject {
         }
     }
     @Published private(set) var busy = false {
-        didSet { if busy { cancelAutoStart() } }
+        didSet {
+            if busy { cancelAutoStart() }
+            else { updateAutoStartPolling() }
+        }
     }
     @Published private(set) var status = "Idle"
     @Published private(set) var statusKind: StatusKind = .idle
@@ -546,27 +580,45 @@ final class AppModel: ObservableObject {
         defaults.set(autoStartKeys.sorted(), forKey: Self.autoStartAppsDefaultsKey)
     }
 
+    nonisolated static func autoStartCandidateKeys(bundleIdentifier: String?, localizedName: String?,
+                                                  windowsProgram: String?) -> [String] {
+        var keys: [String] = []
+        if let bundleIdentifier, !bundleIdentifier.isEmpty { keys.append(bundleIdentifier) }
+        for name in [windowsProgram, localizedName].compactMap({ $0 }) where !name.isEmpty {
+            let key = "name:" + name
+            if !keys.contains(key) { keys.append(key) }
+        }
+        return keys
+    }
+
+    private func autoStartKeys(forPID pid: pid_t, app: NSRunningApplication?, ownerName: String? = nil) -> [String] {
+        Self.autoStartCandidateKeys(bundleIdentifier: app?.bundleIdentifier,
+                                    localizedName: app?.localizedName ?? ownerName,
+                                    windowsProgram: Targeting.windowsProgram(pid))
+    }
+
     func startAutoAttachMonitoring() {
         guard autoAttachObservers.isEmpty else { return }
         let center = NSWorkspace.shared.notificationCenter
-        let launchObserver = center.addObserver(
-            forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
-        ) { [weak self] notification in
-            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            MainActor.assumeIsolated {
-                self?.scheduleAutoStart(for: app)
+        autoAttachObservers = [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didActivateApplicationNotification]
+            .map { name in
+                center.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
+                    guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                    MainActor.assumeIsolated {
+                        self?.scheduleAutoStart(for: app)
+                    }
+                }
             }
-        }
-        let terminationObserver = center.addObserver(
+        autoAttachObservers.append(center.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
         ) { [weak self] notification in
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             MainActor.assumeIsolated {
-                guard let self, self.autoStartTask?.pid == app.processIdentifier else { return }
-                self.cancelAutoStart()
+                self?.handledAutoStartPIDs.remove(app.processIdentifier)
             }
-        }
-        autoAttachObservers = [launchObserver, terminationObserver]
+        })
+        seedAutoStartPIDs(matching: autoStartKeys)
+        updateAutoStartPolling()
     }
 
     func stopAutoAttachMonitoring() {
@@ -577,42 +629,155 @@ final class AppModel: ObservableObject {
     }
 
     private func cancelAutoStart() {
-        autoStartTask?.task.cancel()
+        autoStartTask?.cancel()
         autoStartTask = nil
     }
 
     private var canAutoStart: Bool { !running && !busy && !isRecordingShortcut }
 
-    private func scheduleAutoStart(for app: NSRunningApplication) {
-        let keys = [app.bundleIdentifier, app.localizedName.map { "name:" + $0 }].compactMap { $0 }
-        guard canAutoStart, !app.isTerminated, keys.contains(where: autoStartKeys.contains) else { return }
-
-        cancelAutoStart()
-        let task = Task { [weak self] in
-            guard let self else { return }
-            let matchedKey = await self.waitForAutoStartTarget(app, keys: keys)
-            guard !Task.isCancelled else { return }
-            self.autoStartTask = nil
-            guard let matchedKey, self.canAutoStart, !app.isTerminated else { return }
-            self.targetKind = .app
-            self.selectedApp = matchedKey
-            await self.start()
-        }
-        autoStartTask = (app.processIdentifier, task)
+    private var shouldDiscoverAutoStart: Bool {
+        !autoAttachObservers.isEmpty && !autoStartKeys.isEmpty && canAutoStart && autoStartTask == nil
     }
 
-    private func waitForAutoStartTarget(_ app: NSRunningApplication, keys: [String]) async -> String? {
+    private func updateAutoStartPolling() {
+        guard shouldDiscoverAutoStart else {
+            autoStartPollTimer?.invalidate()
+            autoStartPollTimer = nil
+            return
+        }
+        guard autoStartPollTimer == nil else { return }
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else {
+                    timer.invalidate()
+                    return
+                }
+                self.pollAutoStartWindows()
+            }
+        }
+        timer.tolerance = 0.2
+        autoStartPollTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private static func isProcessAlive(_ pid: pid_t) -> Bool {
+        kill(pid, 0) == 0 || errno == EPERM
+    }
+
+    private func seedAutoStartPIDs(matching keys: Set<String>) {
+        guard !keys.isEmpty else { return }
+        handledAutoStartPIDs.prune(isAlive: Self.isProcessAlive)
+        var windowOwners = autoStartWindowOwners()
+        var checkedPIDs: Set<pid_t> = [getpid()]
+        for app in NSWorkspace.shared.runningApplications where !app.isTerminated {
+            let pid = app.processIdentifier
+            let ownerName = windowOwners.removeValue(forKey: pid)
+            guard handledAutoStartPIDs.isEligible(pid), checkedPIDs.insert(pid).inserted else { continue }
+            if autoStartKeys(forPID: pid, app: app, ownerName: ownerName).contains(where: keys.contains) {
+                handledAutoStartPIDs.record(pid)
+            }
+        }
+        for (pid, name) in windowOwners {
+            let app = NSRunningApplication(processIdentifier: pid)
+            checkedPIDs.insert(pid)
+            if autoStartKeys(forPID: pid, app: app, ownerName: name).contains(where: keys.contains) {
+                handledAutoStartPIDs.record(pid)
+            }
+        }
+
+        // Wine processes can already be running without a workspace entry or a window.
+        guard keys.contains(where: { $0.hasPrefix("name:") }) else { return }
+        let count = proc_listallpids(nil, 0)
+        guard count > 0 else { return }
+        var pids = [pid_t](repeating: 0, count: Int(count) + 32)
+        let copied = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+        for pid in pids.prefix(max(0, Int(copied))) where handledAutoStartPIDs.isEligible(pid) {
+            guard checkedPIDs.insert(pid).inserted else { continue }
+            if autoStartKeys(forPID: pid, app: nil).contains(where: keys.contains) {
+                handledAutoStartPIDs.record(pid)
+            }
+        }
+    }
+
+    private func autoStartWindowOwners() -> [pid_t: String] {
+        guard let windows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] else { return [:] }
+
+        let ownPID = getpid()
+        var owners: [pid_t: String] = [:]
+        for window in windows {
+            guard let pid = window[kCGWindowOwnerPID as String] as? pid_t, pid != ownPID,
+                  handledAutoStartPIDs.isEligible(pid), owners[pid] == nil,
+                  let layer = window[kCGWindowLayer as String] as? Int, layer >= 0,
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  rect.width >= 100, rect.height >= 100 else { continue }
+            owners[pid] = window[kCGWindowOwnerName as String] as? String ?? ""
+        }
+        return owners
+    }
+
+    private func pollAutoStartWindows() {
+        guard shouldDiscoverAutoStart else { return }
+        handledAutoStartPIDs.prune(isAlive: Self.isProcessAlive)
+        for (pid, name) in autoStartWindowOwners() {
+            let app = NSRunningApplication(processIdentifier: pid)
+            let keys = autoStartKeys(forPID: pid, app: app, ownerName: name)
+            if scheduleAutoStart(forPID: pid, keys: keys) { return }
+        }
+    }
+
+    private func scheduleAutoStart(for app: NSRunningApplication) {
         let pid = app.processIdentifier
-        for delay in [1.5, 1.5, 3.0, 6.0, 8.0] {
+        guard shouldDiscoverAutoStart, pid != getpid(), handledAutoStartPIDs.isEligible(pid),
+              !app.isTerminated else { return }
+        scheduleAutoStart(forPID: pid, keys: autoStartKeys(forPID: pid, app: app))
+    }
+
+    @discardableResult
+    private func scheduleAutoStart(forPID pid: pid_t, keys: [String]) -> Bool {
+        let matchingKeys = autoStartKeys.intersection(keys)
+        guard shouldDiscoverAutoStart, handledAutoStartPIDs.isEligible(pid), !matchingKeys.isEmpty else { return false }
+
+        autoStartTask = Task { [weak self] in
+            guard let self else { return }
+            let window = await self.waitForAutoStartTarget(pid: pid, keys: matchingKeys)
+            guard !Task.isCancelled else { return }
+            if Self.isProcessAlive(pid) { self.handledAutoStartPIDs.record(pid) }
+            self.autoStartTask = nil
+            guard let window, let owner = window.owningApplication, self.canAutoStart else { return }
+            self.handledAutoStartPIDs.record(owner.processID)
+            self.targetKind = .app
+            self.selectedApp = Targeting.appKey(owner)
+            self.selectedWindow = 0
+            await self.start(autoStartWindow: window)
+        }
+        return true
+    }
+
+    private func waitForAutoStartTarget(pid: pid_t, keys: Set<String>) async -> SCWindow? {
+        for delay in [0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 10.0] {
             try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled, canAutoStart, !app.isTerminated,
-                  keys.contains(where: autoStartKeys.contains) else { return nil }
-            await refreshTargets()
-            guard !Task.isCancelled, canAutoStart, !app.isTerminated else { return nil }
-            if !needsPermission, let target = apps.first(where: {
-                $0.pid == pid && keys.contains($0.key) && autoStartKeys.contains($0.key)
-            }) {
-                return target.key
+            guard !Task.isCancelled, canAutoStart, !keys.isDisjoint(with: autoStartKeys) else { return nil }
+            let windows = await refreshTargetWindows()
+            let activeKeys = keys.intersection(autoStartKeys)
+            guard !Task.isCancelled, canAutoStart, !needsPermission, !activeKeys.isEmpty else { return nil }
+
+            var matchingPIDs: [pid_t: Bool] = [:]
+            let candidates = windows.filter { window in
+                guard let owner = window.owningApplication, handledAutoStartPIDs.isEligible(owner.processID) else { return false }
+                if let matches = matchingPIDs[owner.processID] { return matches }
+                let app = NSRunningApplication(processIdentifier: owner.processID)
+                let matches = activeKeys.contains(Targeting.appKey(owner)) || autoStartKeys(
+                    forPID: owner.processID, app: app, ownerName: owner.applicationName
+                ).contains(where: activeKeys.contains)
+                matchingPIDs[owner.processID] = matches
+                return matches
+            }
+            let sameProcess = candidates.filter { $0.owningApplication?.processID == pid }
+            // The launch notification may describe a bootstrapper that exits before its child opens a window.
+            if let window = Targeting.preferredWindow(sameProcess.isEmpty ? candidates : sameProcess) {
+                return window
             }
         }
         return nil
@@ -740,24 +905,28 @@ final class AppModel: ObservableObject {
     }
 
     func refreshTargets() async {
+        _ = await refreshTargetWindows()
+    }
+
+    private func refreshTargetWindows() async -> [SCWindow] {
         if isRefreshingTargets {
             // Start can share a poll in progress and still wait for fresh targets.
-            await withCheckedContinuation { targetRefreshWaiters.append($0) }
-            return
+            return await withCheckedContinuation { targetRefreshWaiters.append($0) }
         }
         isRefreshingTargets = true
+        var windows: [SCWindow] = []
         defer {
             isRefreshingTargets = false
             let waiters = targetRefreshWaiters
             targetRefreshWaiters.removeAll()
-            for waiter in waiters { waiter.resume() }
+            for waiter in waiters { waiter.resume(returning: windows) }
         }
 
         // Check silently first. Calling ScreenCaptureKit without permission makes macOS show its
         // prompt again on every launch; only ask when the user clicks the button.
         guard CGPreflightScreenCaptureAccess() else {
             reportPermissionRequired()
-            return
+            return []
         }
         do {
             let content = try await Targeting.content(onScreenOnly: false)
@@ -773,8 +942,9 @@ final class AppModel: ObservableObject {
             }
 
             // One entry per app, with its candidate windows (on any desktop).
+            windows = Targeting.candidateWindows(content)
             var byApp: [String: (app: SCRunningApplication, windows: [SCWindow])] = [:]
-            for w in Targeting.candidateWindows(content) {
+            for w in windows {
                 guard let a = w.owningApplication else { continue }
                 byApp[Targeting.appKey(a), default: (a, [])].windows.append(w)
             }
@@ -825,6 +995,7 @@ final class AppModel: ObservableObject {
         } catch {
             reportPermissionRequired()
         }
+        return windows
     }
 
     func requestPermission() {
@@ -895,14 +1066,14 @@ final class AppModel: ObservableObject {
         if running { await stop() } else { await start() }
     }
 
-    func start() async {
+    func start(autoStartWindow: SCWindow? = nil) async {
         guard !running, !busy else { return }
         let generation = sessionGeneration
         pendingRestart = false
         beginSessionOperation()
         updateStatus(.starting, "Starting…")
         defer { finishStart(generation: generation) }
-        await refreshTargets()
+        if autoStartWindow == nil { await refreshTargets() }
         guard generation == sessionGeneration, !needsPermission else { return }
 
         let spec: TargetSpec
@@ -912,16 +1083,17 @@ final class AppModel: ObservableObject {
                 updateStatus(.error, "Choose an app first")
                 return
             }
-            spec = selectedWindow != 0 ? .window(selectedWindow) : .app(selectedApp)
+            let windowID = autoStartWindow?.windowID ?? selectedWindow
+            spec = windowID != 0 ? .window(windowID) : .app(selectedApp)
         case .display:
             spec = .displayID(selectedDisplay)
         }
         runningTarget = spec
         runningProfileKey = currentProfileKey
-        await startSession(spec, generation: generation)
+        await startSession(spec, generation: generation, autoStartWindow: autoStartWindow)
     }
 
-    private func startSession(_ spec: TargetSpec, generation: UInt64) async {
+    private func startSession(_ spec: TargetSpec, generation: UInt64, autoStartWindow: SCWindow? = nil) async {
         let profile = currentProfile
         var options = Options()
         options.multiplier = profile.mode.rawValue
@@ -930,11 +1102,20 @@ final class AppModel: ObservableObject {
         options.hdrMode = hdrMode
 
         do {
-            let target = try await Targeting.resolve(spec)
+            let target: ResolvedTarget
+            if let autoStartWindow {
+                target = .window(autoStartWindow)
+            } else {
+                target = try await Targeting.resolve(spec)
+            }
             guard generation == sessionGeneration else { return }
             if case .displayID(let expectedID) = spec,
                case .display(let display, _) = target, display.displayID != expectedID {
                 throw FGError("The selected display is no longer available")
+            }
+            if case .window(let window) = target, let owner = window.owningApplication {
+                runningTargetPID = owner.processID
+                handledAutoStartPIDs.record(owner.processID)
             }
             let targetScreen: NSScreen? = switch target {
             case .window(let window): screen(forWindowFrame: window.frame)
@@ -1002,6 +1183,8 @@ final class AppModel: ObservableObject {
     }
 
     private func finishSession(_ kind: StatusKind, status: String) {
+        if let pid = runningTargetPID, Self.isProcessAlive(pid) { handledAutoStartPIDs.record(pid) }
+        runningTargetPID = nil
         runningTarget = nil
         runningProfileKey = nil
         sessionTargetIsRetina = nil
