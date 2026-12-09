@@ -365,17 +365,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func setGPUContentionRelief(_ active: Bool) {
-        let changed = stateLock.withLock { () -> Bool in
-            guard content == .games, gpuContentionRelief != active else { return false }
+        stateLock.withLock {
+            guard content == .games, gpuContentionRelief != active else { return }
             gpuContentionRelief = active
             updateWarmTimer()
-            return true
-        }
-        if changed, flow != nil {
-            publicationQueue.async { [qualityGate, hudTracker] in
-                qualityGate?.reset()
-                hudTracker?.reset()
-            }
         }
     }
 
@@ -682,8 +675,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             return true
         }) else { return }
         // Keep the gate's luma inputs alive until deferred publication.
-        let prevLuma = relief ? nil : previousAux?.retainLumaLevel0()
-        let curLuma = relief ? nil : aux?.retainLumaLevel0()
+        let prevLuma = previousAux?.retainLumaLevel0()
+        let curLuma = aux?.retainLumaLevel0()
         let classicFallback: (() -> Double)?
         if lightweightFlowTiming != nil, flowGroup != nil, let aux, let previousAux {
             classicFallback = flow?.makeClassicFlowFallback(for: aux, prev: previousAux)
@@ -697,11 +690,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         let finish = { [self, changedFraction, hasDominantMotion] in
-            let (isCurrent, reliefActive) = stateLock.withLock { (self.generation == generation, gpuContentionRelief) }
-            guard isCurrent else { return }
+            guard stateLock.withLock({ self.generation == generation }) else { return }
             var gated: Bool?
             if a.isCut { qualityGate?.reset() }
-            if !reliefActive, let qualityGate, let prevLuma, let curLuma {
+            if let qualityGate, let prevLuma, let curLuma {
                 withExtendedLifetime((prevLuma.token, curLuma.token)) {
                     let field = a.flowFromPrev
                     let result = qualityGate.evaluateAndTrackHUD(

@@ -51,11 +51,16 @@ final class Session: NSObject {
             let lowFPS = sourceFPS > 0 && sourceFPS <= 40.0
             let flowOverload = lowFPS ? 8.0 : 5.0
             let flowClean = lowFPS ? 5.5 : 3.5
+            let highFPSOverload = max(78.0, Double(maxFPS) * 0.65)
+            let highFPSClean = max(69.6, Double(maxFPS) * 0.58)
+            let refreshMs = maxFPS > 0 ? 1000.0 / Double(maxFPS) : 16.67
+            let captureOverload = max(12.0, refreshMs * 1.1)
+            let captureClean = max(6.0, refreshMs * 0.6)
             let overloaded = drawableWaitMs > 3.5
                 || drawableMisses > 0
                 || flowMs > flowOverload
-                || captureLatencyMs > 12.0
-                || sourceFPS > Double(maxFPS) * 0.65
+                || captureLatencyMs > captureOverload
+                || sourceFPS > highFPSOverload
             if overloaded {
                 isActive = true
                 cleanWindows = 0
@@ -65,8 +70,8 @@ final class Session: NSObject {
                 let clean = drawableWaitMs < 2.0
                     && drawableMisses == 0
                     && flowMs < flowClean
-                    && captureLatencyMs < 6.0
-                    && sourceFPS <= Double(maxFPS) * 0.58
+                    && captureLatencyMs < captureClean
+                    && sourceFPS <= highFPSClean
                 if clean {
                     cleanWindows += 1
                     if cleanWindows >= 6 {
@@ -703,6 +708,11 @@ final class Session: NSObject {
 
     // MARK: Per-vsync
 
+    nonisolated static func neuralDeadlineBudget(period: Double, maxFPS: Int) -> Double {
+        let displayFloor = maxFPS > 0 ? min(0.0145, (1.0 / Double(maxFPS)) * 0.85) : 0.006
+        return min(0.018, max(max(0.006, displayFloor), period * 0.50))
+    }
+
     private func tick(_ link: CADisplayLink) {
         guard link === displayLink else { return }
         if let pending = lateLatch {
@@ -751,7 +761,7 @@ final class Session: NSObject {
                           readyLatency: cadence.readyLatency, now: CACurrentMediaTime(), target: target,
                           refresh: target - link.timestamp, times: times)
         if engine == .neural, options.content == .games {
-            capture?.setNeuralDeadlineBudget(min(0.018, max(0.006, period * 0.50)))
+            capture?.setNeuralDeadlineBudget(Self.neuralDeadlineBudget(period: period, maxFPS: maxFPS))
         }
         let r = target - pacer.delay
         guard let decision = pacer.decide(times: times, contentTime: r) else { return }

@@ -114,8 +114,9 @@ struct Pacer {
         lastInterval = interval
         if !steady { jitterMargin = max(0.0015, jitterMargin - elapsed * 0.001) }
         let nextRefresh: Double
+        // At native cadence, every refresh is a source step regardless of the multiplier.
         if qualifyCadence(refresh: refresh, times: times),
-           multiplier == 0 || (multiplier >= 2 && cadenceMultiple % multiplier == 0) {
+           multiplier == 0 || cadenceMultiple == 1 || (multiplier >= 2 && cadenceMultiple % multiplier == 0) {
             nextRefresh = refresh
         } else {
             nextRefresh = 0
