@@ -38,6 +38,7 @@ final class Session: NSObject {
     private var steadyCaptureWindows = 0
     private var effectiveDisplayFPS: Int
     private var steadyDisplayWindows = 0
+    private var unevenDisplayWindows = 0
 
     struct GPUContentionRelief {
         private(set) var isActive = false
@@ -45,9 +46,14 @@ final class Session: NSObject {
 
         mutating func update(drawableWaitMs: Double, drawableMisses: Int = 0, flowMs: Double,
                              captureLatencyMs: Double, sourceFPS: Double, maxFPS: Int) -> Bool {
+            // Low-FPS (<=40 fps) games have a >=25 ms frame budget, so only treat flow as
+            // overloaded above 8 ms unless drawables are already waiting or missing.
+            let lowFPS = sourceFPS > 0 && sourceFPS <= 40.0
+            let flowOverload = lowFPS ? 8.0 : 5.0
+            let flowClean = lowFPS ? 5.5 : 3.5
             let overloaded = drawableWaitMs > 3.5
                 || drawableMisses > 0
-                || flowMs > 5.0
+                || flowMs > flowOverload
                 || captureLatencyMs > 12.0
                 || sourceFPS > Double(maxFPS) * 0.65
             if overloaded {
@@ -58,7 +64,7 @@ final class Session: NSObject {
             if isActive {
                 let clean = drawableWaitMs < 2.0
                     && drawableMisses == 0
-                    && flowMs < 3.5
+                    && flowMs < flowClean
                     && captureLatencyMs < 6.0
                     && sourceFPS <= Double(maxFPS) * 0.58
                 if clean {
@@ -972,6 +978,9 @@ final class Session: NSObject {
     private func setDisplayLinkIdle(_ idle: Bool) {
         guard displayLinkIdle != idle else { return }
         displayLinkIdle = idle
+        if !idle, options.content == .games, effectiveCaptureFPS < min(60, maxFPS) {
+            setCaptureFPS(maxFPS)
+        }
         updatePipelineScheduling()
     }
 
@@ -1229,10 +1238,99 @@ final class Session: NSObject {
         steadyCaptureWindows = 0
         setCaptureFPS(maxFPS)
         steadyDisplayWindows = 0
+        unevenDisplayWindows = 0
         setDisplayFPS(maxFPS)
     }
 
+    nonisolated static func nextGameCaptureFPS(current: Int, maxFPS: Int, sourceFPS: Double,
+                                             idle: Bool, steadyWindows: inout Int) -> Int {
+        if idle, maxFPS >= 60 {
+            steadyWindows = 0
+            return 30
+        }
+        guard maxFPS > 60 else {
+            steadyWindows = 0
+            return maxFPS
+        }
+        if sourceFPS > 38.0 {
+            steadyWindows = 0
+            return maxFPS
+        }
+        if sourceFPS > 1.0 && sourceFPS <= 34.0 {
+            if current == 60 { return 60 }
+            steadyWindows += 1
+            if steadyWindows >= 3 { return 60 }
+            return maxFPS
+        }
+        steadyWindows = 0
+        return current == 30 ? maxFPS : current
+    }
+
+    nonisolated static func nextGameDisplayFPS(current: Int, maxFPS: Int, multiplier: Int,
+                                             sourceFPS: Double, evenCadence: Bool, reliefActive: Bool,
+                                             steadyWindows: inout Int, unevenWindows: inout Int) -> Int {
+        guard maxFPS > 60, maxFPS % 60 == 0 else {
+            steadyWindows = 0
+            unevenWindows = 0
+            return maxFPS
+        }
+        switch multiplier {
+        case 2:
+            guard sourceFPS <= 38.0 else {
+                steadyWindows = 0
+                unevenWindows = 0
+                return maxFPS
+            }
+            if current == 60 {
+                if evenCadence {
+                    unevenWindows = 0
+                    return 60
+                }
+                steadyWindows = 0
+                unevenWindows += 1
+                if unevenWindows < 2 { return 60 }
+                unevenWindows = 0
+                return maxFPS
+            }
+            unevenWindows = 0
+            guard evenCadence else {
+                steadyWindows = 0
+                return maxFPS
+            }
+            if sourceFPS > 1.0 && sourceFPS <= 33.5 {
+                steadyWindows += 1
+                if steadyWindows >= 3 { return 60 }
+                return maxFPS
+            }
+            steadyWindows = 0
+            return current
+        case 0:
+            steadyWindows = 0
+            unevenWindows = 0
+            // Prevent Auto mode from blasting 120 warps/sec and starving a heavy game that has
+            // already fallen below 24 fps under GPU contention.
+            if reliefActive && sourceFPS > 1.0 && sourceFPS < 24.0 {
+                return 60
+            }
+            if current == 60 && (reliefActive || (sourceFPS > 1.0 && sourceFPS < 28.0)) {
+                return 60
+            }
+            return maxFPS
+        default:
+            steadyWindows = 0
+            unevenWindows = 0
+            return maxFPS
+        }
+    }
+
     private func updateCaptureFPS(sourceFPS: Double, baseInterval: Double) {
+        if !options.content.steadyPacing {
+            let next = Self.nextGameCaptureFPS(current: effectiveCaptureFPS, maxFPS: maxFPS,
+                                               sourceFPS: sourceFPS, idle: displayLinkIdle,
+                                               steadyWindows: &steadyCaptureWindows)
+            setCaptureFPS(next)
+            return
+        }
         let ratio = 60.0 * baseInterval
         let nearInteger = ratio >= 1.85 && abs(ratio - ratio.rounded()) < 0.06
         if !nearInteger || sourceFPS > 34.0 {
@@ -1280,17 +1378,28 @@ final class Session: NSObject {
                     steadyDisplayWindows = 0
                 }
             }
-        case 2 where options.content.steadyPacing:
+        case 0 where !options.content.steadyPacing, 2:
             // Each source interval needs an even number of 60 Hz ticks for equally spaced 2× phases.
             // Check every recent gap so 3:2 pulldown (2/3 ticks) or odd duplicate skips stay at maxFPS.
-            let times = store.all().map(\.displayTime)
-            let evenCadence = nearInteger60 && ticksPerSourceFrame.truncatingRemainder(dividingBy: 2) == 0
-                && times.count >= 4 && zip(times, times.dropFirst()).allSatisfy {
+            var evenCadence = false
+            if options.multiplier == 2, nearInteger60, ticksPerSourceFrame.truncatingRemainder(dividingBy: 2) == 0 {
+                let times = store.all().map(\.displayTime)
+                evenCadence = times.count >= 4 && zip(times, times.dropFirst()).allSatisfy {
                     let ticks = 60.0 * ($1 - $0)
                     let rounded = ticks.rounded()
                     return rounded >= 2 && abs(ticks - rounded) < 0.06 && Int(rounded) % 2 == 0
                 }
-            setDisplayFPS(effectiveCaptureFPS == 60 && sourceFPS <= 32.5 && evenCadence ? 60 : maxFPS)
+            }
+            if options.content.steadyPacing {
+                setDisplayFPS(effectiveCaptureFPS == 60 && sourceFPS <= 32.5 && evenCadence ? 60 : maxFPS)
+            } else {
+                let next = Self.nextGameDisplayFPS(current: effectiveDisplayFPS, maxFPS: maxFPS,
+                                                   multiplier: options.multiplier, sourceFPS: sourceFPS,
+                                                   evenCadence: evenCadence, reliefActive: gpuRelief.isActive,
+                                                   steadyWindows: &steadyDisplayWindows,
+                                                   unevenWindows: &unevenDisplayWindows)
+                setDisplayFPS(next)
+            }
         default:
             setDisplayFPS(maxFPS)
         }
@@ -1307,12 +1416,10 @@ final class Session: NSObject {
                                           sourceFPS: s.sourceFPS, maxFPS: maxFPS)
             capture?.setGPUContentionRelief(relief)
         }
-        if maxFPS > 60, !pipelinePaused {
+        if !pipelinePaused, maxFPS > 60 || options.content == .games {
             let baseInterval = store.cadence().baseInterval
-            if options.content.steadyPacing {
-                updateCaptureFPS(sourceFPS: s.sourceFPS, baseInterval: baseInterval)
-            }
-            if maxFPS % 60 == 0 {
+            updateCaptureFPS(sourceFPS: s.sourceFPS, baseInterval: baseInterval)
+            if maxFPS > 60, maxFPS % 60 == 0 {
                 updateDisplayFPS(sourceFPS: s.sourceFPS, baseInterval: baseInterval)
             }
         }
