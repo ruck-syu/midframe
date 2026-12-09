@@ -657,7 +657,7 @@ final class Renderer {
         half learnedConf = 1.0h;
         half3 c = half3(0.0h);
         int branch = 0;
-        int refinedCorner = -1;
+        bool refined = false;
         half4 activeN = half4(0.0h);
         float2 v = float2(0.0);
         float flowDiv = 0.0;
@@ -701,10 +701,18 @@ final class Renderer {
                 if (div > 2.0) {
                     const half4 corners[4] = { n00, n10, n01, n11 };
                     half bestDiff = agree * 0.75h;
-                    float2 bestQ = q;
-                    #pragma unroll
-                    for (int i = 0; i < 4; i++) {
-                        half4 nc = corners[i];
+                    int2 nearest = int2(floor(q * nsz));
+                    // Search two texels beyond each edge of the bilinear footprint when
+                    // its local taps still disagree across a strong motion boundary.
+                    const int2 farCoords[4] = {
+                        int2(base.x - 2, nearest.y), int2(base.x + 3, nearest.y),
+                        int2(nearest.x, base.y - 2), int2(nearest.x, base.y + 3)
+                    };
+                    #pragma clang loop unroll(disable)
+                    for (int i = 0; i < 8; i++) {
+                        if (i == 4 && (div <= 6.0 || bestDiff < 0.08h * tol)) break;
+                        half4 nc = i < 4 ? corners[i]
+                                         : N.read(uint2(clamp(farCoords[i - 4], int2(0), limit)));
                         float2 vc = (float2(nc.zw) - float2(nc.xy)) * P.scale;
                         float2 qc = in.uv - (t - 0.5) * vc * px;
                         float2 xac = qc + float2(nc.xy) * P.scale * px;
@@ -714,23 +722,22 @@ final class Renderer {
                         half dc = cdiff(ac, bc);
                         if (dc >= bestDiff) continue;
                         bestDiff = dc;
-                        refinedCorner = i;
+                        refined = true;
                         activeN = nc;
-                        bestQ = qc;
                         v = vc;
+                        q = qc;
                         xa = xac;
                         xb = xbc;
                         a = ac;
                         b = bc;
                     }
-                    if (refinedCorner >= 0) {
-                        q = bestQ;
+                    if (refined) {
                         agree = bestDiff;
                         fpErrPx = 0.0;
                     }
                 }
             }
-            // Finish the model blend here so the sample coordinates die before the search.
+            // Sample visibility and confidence at the midpoint of the selected trajectory.
             half2 mk = K.sample(s, q).rg;
             m = mk.r;
             learnedConf = P.hasLearnedConf != 0 ? clamp(mk.g, 0.0h, 1.0h) : 1.0h;
@@ -828,11 +835,12 @@ final class Renderer {
             if (!oneSided) {
                 // Only a possible one-sided repair needs an individual model color.
                 float2 q;
-                half4 n = midpointFlow(in.uv, t, px, P.scale, N, s, q);
-                if (refinedCorner >= 0) {
-                    float2 nsz = float2(N.get_width(), N.get_height());
-                    int2 base = int2(floor(q * nsz - 0.5));
-                    n = N.read(flowCorner(base, int2(nsz) - 1, refinedCorner));
+                half4 n;
+                if (refined) {
+                    n = activeN;
+                    q = in.uv - (t - 0.5) * v * px;
+                } else {
+                    n = midpointFlow(in.uv, t, px, P.scale, N, s, q);
                 }
                 float2 x = q + float2(sideA ? n.xy : n.zw) * P.scale * px;
                 half3 side = (sideA ? A : B).sample(s, x, level(0)).rgb;
