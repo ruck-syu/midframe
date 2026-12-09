@@ -699,20 +699,23 @@ final class Renderer {
                                 max(length(v11 - v10), length(v11 - v01)));
                 flowDiv = div;
                 if (div > 2.0) {
-                    const half4 corners[4] = { n00, n10, n01, n11 };
                     half bestDiff = agree * 0.75h;
                     int2 nearest = int2(floor(q * nsz));
                     // Search two texels beyond each edge of the bilinear footprint when
                     // its local taps still disagree across a strong motion boundary.
-                    const int2 farCoords[4] = {
-                        int2(base.x - 2, nearest.y), int2(base.x + 3, nearest.y),
-                        int2(nearest.x, base.y - 2), int2(nearest.x, base.y + 3)
-                    };
                     #pragma clang loop unroll(disable)
                     for (int i = 0; i < 8; i++) {
                         if (i == 4 && (div <= 6.0 || bestDiff < 0.08h * tol)) break;
-                        half4 nc = i < 4 ? corners[i]
-                                         : N.read(uint2(clamp(farCoords[i - 4], int2(0), limit)));
+                        bool odd = (i & 1) != 0;
+                        half4 nc;
+                        if (i < 4) {
+                            nc = i < 2 ? (odd ? n10 : n00) : (odd ? n11 : n01);
+                        } else {
+                            int offset = odd ? 3 : -2;
+                            int2 coord = i < 6 ? int2(base.x + offset, nearest.y)
+                                               : int2(nearest.x, base.y + offset);
+                            nc = N.read(uint2(clamp(coord, int2(0), limit)));
+                        }
                         float2 vc = (float2(nc.zw) - float2(nc.xy)) * P.scale;
                         float2 qc = in.uv - (t - 0.5) * vc * px;
                         float2 xac = qc + float2(nc.xy) * P.scale * px;
@@ -774,6 +777,7 @@ final class Renderer {
         half cleanScore = 0.03h * tol;
         half exactScore = 0.01h * tol;
         half earlyScore = max(exactScore, min(cleanScore, 0.25h * agree));
+        float2 previousNeighbor = float2(0.0);
         for (int i = 0; i < count; i++) {
             if (!isStatic && best.kind == 3) {
                 if (fullSearch && i == 1 && best.score <= cleanScore) i = 2;
@@ -793,6 +797,12 @@ final class Renderer {
                 if (best.kind >= 0 && all(cv == best.v)) continue;
                 bool duplicate = false;
                 for (int j = 2; j < i; j++) duplicate |= all(cv == globals[j - 2]);
+                if (duplicate) continue;
+            } else if (optimized && lowOverhead) {
+                // A repeated motion has already faced an equal or looser score limit.
+                bool duplicate = (best.kind >= 0 && all(cv == best.v))
+                    || (i > localCount && all(cv == previousNeighbor));
+                previousNeighbor = cv;
                 if (duplicate) continue;
             }
             bool requireBoth = isStatic || (optimized && (!fullSearch || best.score < 1.0f));
