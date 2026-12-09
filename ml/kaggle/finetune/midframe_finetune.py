@@ -1,5 +1,5 @@
 # Midframe: fine-tune MidNet for one content type on the user's clips (Kaggle T4).
-# Starts from the general model (midframe-ckpt/best.pt) and trains on the clips mixed with the
+# Starts from the general model and trains on the clips mixed with the
 # original film data (so it doesn't forget), the clips making up about 60% of each batch.
 import json, random, shutil, sys
 from pathlib import Path
@@ -43,12 +43,15 @@ if prev:                       # resuming an interrupted fine-tune
     init = []
 else:
     ckpts = list(Path("/kaggle/input").rglob("best.pt"))
-    base = next((p for p in ckpts if "/midframe-ckpt-synth/" in str(p)), None) \
-        or next((p for p in ckpts if "/midframe-ckpt/" in str(p)), None)
+    base = next((p for p in ckpts if "/midframe-ckpt-synth/" in str(p)), None)
+    if base is None and CONTENT != "game":
+        base = next((p for p in ckpts if "/midframe-ckpt/" in str(p)), None)
     if base is None:
-        sys.exit("general checkpoint (midframe-ckpt-synth or midframe-ckpt) not attached")
+        sys.exit("required general checkpoint missing (game requires midframe-ckpt-synth/best.pt)")
     print("starting from", base, flush=True)
     init = ["--init", str(base)]
+game_options = ["--device", "cuda", "--confidence-head"] if CONTENT == "game" else []
 run([sys.executable, "-m", "midframe_ml.train", "--data", str(data), "--teacher", str(WORK / "flownet.pkl"),
-     "--run", str(run_dir), "--steps", str(STEPS), "--lr", str(LR), "--batch", "32", "--workers", "4",
-     "--hours", str(HOURS), "--synth", str(SYNTH), "--eval-every", "1000", "--log-every", "200", *init], cwd=WORK)
+     "--run", str(run_dir), "--steps", str(STEPS), "--lr", str(LR), "--batch", "32",
+     "--workers", "4", "--hours", str(HOURS), "--synth", str(SYNTH), "--eval-every", "1000", "--log-every", "200",
+     *init, *game_options], cwd=WORK)
