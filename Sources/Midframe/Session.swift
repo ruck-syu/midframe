@@ -721,8 +721,11 @@ final class Session: NSObject {
     // MARK: Per-vsync
 
     nonisolated static func neuralDeadlineBudget(period: Double, maxFPS: Int) -> Double {
-        let displayFloor = maxFPS > 0 ? min(0.0145, (1.0 / Double(maxFPS)) * 0.85) : 0.006
-        return min(0.018, max(max(0.006, displayFloor), period * 0.50))
+        let displayFloor = maxFPS > 0 ? min(0.0165, 0.95 / Double(maxFPS)) : 0.006
+        if period >= 1.0 / 35 {
+            return min(0.022, max(displayFloor, period * 0.65))
+        }
+        return max(0.006, displayFloor, period * 0.50)
     }
 
     private func tick(_ link: CADisplayLink) {
@@ -774,7 +777,9 @@ final class Session: NSObject {
                           refresh: target - link.timestamp, times: times)
         setNativePassthrough(options.multiplier != 1 && pacer.isNativePassthrough)
         if engine == .neural, options.content == .games {
-            capture?.setNeuralDeadlineBudget(Self.neuralDeadlineBudget(period: period, maxFPS: maxFPS))
+            // Uneven low-FPS games can have short gaps within a much slower source cadence.
+            let budgetPeriod = max(period, cadence.interval)
+            capture?.setNeuralDeadlineBudget(Self.neuralDeadlineBudget(period: budgetPeriod, maxFPS: effectiveDisplayFPS))
         }
         let r = target - pacer.delay
         guard let decision = pacer.decide(times: times, contentTime: r) else { return }

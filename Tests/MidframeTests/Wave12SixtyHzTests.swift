@@ -340,13 +340,17 @@ final class Wave12SixtyHzTests: XCTestCase {
     func testNeuralDeadlineBudgetUsesDisplayFloorAndSourcePeriod() {
         for sourceFPS in [40.0, 50.0, 55.0] {
             let period = 1 / sourceFPS
-            XCTAssertEqual(Session.neuralDeadlineBudget(period: period, maxFPS: 60), 0.85 / 60, accuracy: 1e-9)
+            XCTAssertEqual(Session.neuralDeadlineBudget(period: period, maxFPS: 60), 0.95 / 60, accuracy: 1e-9)
             XCTAssertEqual(Session.neuralDeadlineBudget(period: period, maxFPS: 120), period * 0.50, accuracy: 1e-9)
         }
-        XCTAssertEqual(Session.neuralDeadlineBudget(period: 1.0 / 120, maxFPS: 120), 0.85 / 120, accuracy: 1e-9)
-        XCTAssertEqual(Session.neuralDeadlineBudget(period: 1.0 / 75, maxFPS: 30), 0.0145, accuracy: 1e-9)
+        XCTAssertEqual(Session.neuralDeadlineBudget(period: 1.0 / 60, maxFPS: 120), 0.50 / 60, accuracy: 1e-9)
+        XCTAssertEqual(Session.neuralDeadlineBudget(period: 1.0 / 120, maxFPS: 120), 0.95 / 120, accuracy: 1e-9)
+        XCTAssertEqual(Session.neuralDeadlineBudget(period: 1.0 / 75, maxFPS: 30), 0.0165, accuracy: 1e-9)
         XCTAssertEqual(Session.neuralDeadlineBudget(period: 1.0 / 120, maxFPS: 0), 0.006, accuracy: 1e-9)
-        XCTAssertEqual(Session.neuralDeadlineBudget(period: 1.0 / 24, maxFPS: 60), 0.018, accuracy: 1e-9)
+        XCTAssertEqual(Session.neuralDeadlineBudget(period: 1.0 / 36, maxFPS: 60), 0.95 / 60, accuracy: 1e-9)
+        XCTAssertEqual(Session.neuralDeadlineBudget(period: 1.0 / 35, maxFPS: 60), 0.65 / 35, accuracy: 1e-9)
+        XCTAssertEqual(Session.neuralDeadlineBudget(period: 1.0 / 30, maxFPS: 60), 0.65 / 30, accuracy: 1e-9)
+        XCTAssertEqual(Session.neuralDeadlineBudget(period: 1.0 / 24, maxFPS: 60), 0.022, accuracy: 1e-9)
     }
 
     private func update(_ relief: inout Session.GPUContentionRelief, drawableWaitMs: Double = 1,
