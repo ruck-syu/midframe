@@ -138,6 +138,7 @@ final class Session: NSObject {
     private var phase: Double = 0
     private var pacerGeneration: UInt64 = 0
     private var pacer: Pacer
+    private var nativePassthrough = false
     private var lastShownIndex: UInt64 = 0
     private var lastJob = ""
     private var ended = false
@@ -465,10 +466,21 @@ final class Session: NSObject {
         lastShownIndex = 0
         phase = 0
         emptyStoreSince = nil
-        pacer.reset()
+        resetPacer()
         capture?.setNeuralDeadlineBudget(nil)
         resetGPUContentionRelief()
         setDisplayLinkIdle(false)
+    }
+
+    private func resetPacer() {
+        pacer.reset()
+        setNativePassthrough(false)
+    }
+
+    private func setNativePassthrough(_ active: Bool) {
+        guard nativePassthrough != active else { return }
+        nativePassthrough = active
+        capture?.setNativePassthrough(active)
     }
 
     private func resetGPUContentionRelief() {
@@ -745,7 +757,7 @@ final class Session: NSObject {
 
         let snapshot = store.snapshot()
         if snapshot.generation != pacerGeneration {
-            pacer.reset()
+            resetPacer()
             pacerGeneration = snapshot.generation
         }
         let frames = snapshot.frames
@@ -760,6 +772,7 @@ final class Session: NSObject {
         pacer.updateDelay(interval: period,
                           readyLatency: cadence.readyLatency, now: CACurrentMediaTime(), target: target,
                           refresh: target - link.timestamp, times: times)
+        setNativePassthrough(options.multiplier != 1 && pacer.isNativePassthrough)
         if engine == .neural, options.content == .games {
             capture?.setNeuralDeadlineBudget(Self.neuralDeadlineBudget(period: period, maxFPS: maxFPS))
         }
@@ -818,7 +831,7 @@ final class Session: NSObject {
         }
         let snapshot = store.snapshot()
         if snapshot.generation != pacerGeneration {
-            pacer.reset()
+            resetPacer()
             pacerGeneration = snapshot.generation
         }
         let canDrawFallback = snapshot.generation == pending.generation
@@ -1359,7 +1372,7 @@ final class Session: NSObject {
     private func setDisplayFPS(_ fps: Int) {
         guard effectiveDisplayFPS != fps else { return }
         effectiveDisplayFPS = fps
-        pacer.reset()
+        resetPacer()
         updateDisplayLinkRate()
     }
 

@@ -48,6 +48,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     private var keepANEWarm = false
     private var gpuContentionRelief = false
+    private var nativePassthrough = false
     private var warmTimer: DispatchSourceTimer?
     private var warmUpInProgress = false
     private var lastNeuralActivity: CFTimeInterval = -.infinity
@@ -59,6 +60,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var deadlineSkipTarget = 10
     /// The last accepted frame (the store may not have it yet while its inference runs).
     private var last: CapturedFrame?
+    private var lastSkippedNativeInput = false
     private var inferenceBusy = false
     /// Called (on an arbitrary queue) if the stream stops by itself.
     var onError: ((Error) -> Void)?
@@ -303,6 +305,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         generation &+= 1
         last?.aux?.releaseAnalysisInputs()
         last = nil
+        lastSkippedNativeInput = false
         lastFrameArrival = -.infinity
         consecutiveDeadlineSkips = 0
         consecutiveStaleDrops = 0
@@ -372,10 +375,22 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    func setNativePassthrough(_ active: Bool) {
+        stateLock.withLock {
+            guard nativePassthrough != active else { return }
+            nativePassthrough = active
+            updateWarmTimer()
+        }
+    }
+
+    /// Read with stateLock held.
+    private var canRunNeural: Bool {
+        Self.shouldRunNeural(enabled: usesNeural, relief: gpuContentionRelief, nativePassthrough: nativePassthrough)
+    }
+
     /// Read with stateLock held.
     private var canKeepANEWarm: Bool {
-        keepANEWarm && content == .games && streamStarted && !paused && usesNeural && neural != nil
-            && !gpuContentionRelief
+        keepANEWarm && content == .games && streamStarted && !paused && canRunNeural && neural != nil
     }
 
     /// Called with stateLock held.
@@ -504,6 +519,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         content == .games && reservedInference && !relief
     }
 
+    static func shouldRunNeural(enabled: Bool, relief: Bool, nativePassthrough: Bool) -> Bool {
+        enabled && !relief && !nativePassthrough
+    }
+
     static func shouldRecoverClassicFlow(hasNeuralOutput: Bool, isCurrent: Bool, reliefActive: Bool) -> Bool {
         !hasNeuralOutput && isCurrent && !reliefActive
     }
@@ -521,12 +540,13 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
         let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
         let size = CGSize(width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer))
-        guard let (generation, prev) = stateLock.withLock({ () -> (UInt64, CapturedFrame?)? in
+        guard let (generation, prev, skippedPreviousNativeInput) = stateLock.withLock({
+            () -> (UInt64, CapturedFrame?, Bool)? in
             guard !paused, self.stream === stream else { return nil }
             let previous = formatTransition.appliedConfiguration
             guard formatTransition.acceptsSample(pixelFormat: pixelFormat, size: size) else { return nil }
             if formatTransition.appliedConfiguration != previous { resetHistory() }
-            return (self.generation, last)
+            return (self.generation, last, lastSkippedNativeInput)
         }) else { return }
 
         let arrival = CACurrentMediaTime()
@@ -534,7 +554,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         if let ticks = (info[.displayTime] as? NSNumber)?.uint64Value {
             displayTime = Double(ticks) * Self.ticksToSeconds
         }
-        let (dropStale, relief) = stateLock.withLock { () -> (Bool, Bool) in
+        let dropStale = stateLock.withLock {
             let drop = Self.shouldDropStaleGameSample(content: content, hasPrevious: prev != nil,
                                                       arrivalLag: arrival - displayTime,
                                                       consecutiveDrops: consecutiveStaleDrops)
@@ -544,7 +564,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             } else {
                 consecutiveStaleDrops = 0
             }
-            return (drop, gpuContentionRelief)
+            return drop
         }
         if dropStale {
             stats.recordDelivery()
@@ -604,32 +624,37 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         var hasDominantMotion = false
         let neural = neuralEnabled ? self.neural : nil
         let prevSmall = neural == nil ? nil : previousAux?.small
+        // Recreate the previous input only when leaving native passthrough and a pair needs it.
+        let previousNeuralFrame = skippedPreviousNativeInput && previousAux != nil && prevSmall == nil ? prev : nil
         var reservedInference = false
         var skippedNeuralDeadline = false
+        var skippedNativeInput = false
         defer {
             if reservedInference { stateLock.withLock { inferenceBusy = false } }
         }
         if let flow {
             let a: FrameAux
-            var prepareNeuralInput = !relief
-            if !relief, neural != nil, previousAux != nil, changedFraction >= 0.015 {
-                (reservedInference, skippedNeuralDeadline, prepareNeuralInput) = stateLock.withLock {
-                    guard !gpuContentionRelief else { return (false, false, false) }
+            if let neural {
+                var relief = false
+                let prepareNeuralInput = stateLock.withLock {
+                    skippedNativeInput = nativePassthrough
+                    relief = gpuContentionRelief
+                    guard canRunNeural, self.generation == generation else { return false }
                     // Frames that arrive during a warm-up can still use subpixel classic flow.
-                    guard usesNeural, self.generation == generation, !inferenceBusy, !warmUpInProgress else {
-                        return (false, false, true)
+                    guard previousAux != nil, changedFraction >= 0.015, !inferenceBusy, !warmUpInProgress else {
+                        return true
                     }
-                    if content == .games, let budget = neuralBudgetSeconds, let duration = neuralDurationEMA,
+                    if previousNeuralFrame == nil, content == .games,
+                       let budget = neuralBudgetSeconds, let duration = neuralDurationEMA,
                        duration > budget, consecutiveDeadlineSkips < deadlineSkipTarget {
                         // Only the last skipped pair needs a model input for the next pair's probe.
-                        return (false, true, consecutiveDeadlineSkips + 1 == deadlineSkipTarget)
+                        skippedNeuralDeadline = true
+                        return consecutiveDeadlineSkips + 1 == deadlineSkipTarget
                     }
-                    guard prevSmall != nil else { return (false, false, true) }
-                    inferenceBusy = true
-                    return (true, false, true)
+                    reservedInference = prevSmall != nil || previousNeuralFrame != nil
+                    inferenceBusy = reservedInference
+                    return true
                 }
-            }
-            if let neural {
                 let lightweightFlow = Self.shouldUseLightweightFlow(content: content,
                                                                    reservedInference: reservedInference, relief: relief)
                 let timing = lightweightFlow ? OSAllocatedUnfairLock(initialState: 0.0) : nil
@@ -670,6 +695,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             guard self.generation == generation else { return false }
             frameIndex = nextIndex
             last = frame
+            lastSkippedNativeInput = skippedNativeInput
             lastFrameArrival = arrival
             if warmTimer == nil { updateWarmTimer() }
             return true
@@ -718,12 +744,15 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let pendingFlow = flowGroup
         let inference = DispatchGroup()
         // Leave tiny changes to classic flow.
-        if let neural, !a.isCut, changedFraction >= 0.015, a.flowFromPrev != nil {
-            if reservedInference, let prevSmall, let small = a.small {
+        if let neural, !skippedNativeInput, !a.isCut, changedFraction >= 0.015, a.flowFromPrev != nil {
+            if reservedInference, let small = a.small {
                 reservedInference = false   // the queued inference now owns the reservation
                 neuralQueue.async(group: inference) { [self] in
                     defer { stateLock.withLock { inferenceBusy = false } }
-                    guard stateLock.withLock({ usesNeural && !gpuContentionRelief && self.generation == generation }) else {
+                    guard stateLock.withLock({ canRunNeural && self.generation == generation }) else { return }
+                    guard let prevSmall = prevSmall ?? previousNeuralFrame.flatMap({ neural.shrink($0.texture) }),
+                          stateLock.withLock({ canRunNeural && self.generation == generation }) else {
+                        stats.recordNeuralSkip()
                         return
                     }
                     let started = CACurrentMediaTime()
