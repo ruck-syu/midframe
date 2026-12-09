@@ -73,6 +73,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         set { stateLock.withLock { newFrameHandler = newValue } }
     }
 
+    static let warmUpIdleThreshold: Double = 0.120
     private static let warmUpIdleTimeout: CFTimeInterval = 0.5
     private static let ticksToSeconds: Double = {
         var tb = mach_timebase_info_data_t()
@@ -393,6 +394,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         keepANEWarm && content == .games && streamStarted && !paused && canRunNeural && neural != nil
     }
 
+    static func shouldWarmANE(idleFor secondsSinceLastNeural: Double, sinceLastFrame secondsSinceLastFrame: Double,
+                              inferenceBusy: Bool, deadlineSkips: Int) -> Bool {
+        !inferenceBusy && deadlineSkips == 0 && secondsSinceLastFrame < warmUpIdleTimeout
+            && secondsSinceLastNeural >= warmUpIdleThreshold
+    }
+
     /// Called with stateLock held.
     private func updateWarmTimer() {
         guard canKeepANEWarm else {
@@ -402,7 +409,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard warmTimer == nil, CACurrentMediaTime() - lastFrameArrival < Self.warmUpIdleTimeout else { return }
 
         let timer = DispatchSource.makeTimerSource(queue: warmUpQueue)
-        timer.schedule(deadline: .now() + .milliseconds(16), repeating: .milliseconds(16), leeway: .milliseconds(2))
+        timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50), leeway: .milliseconds(5))
         timer.setEventHandler { [weak self] in self?.warmANEIfIdle() }
         warmTimer = timer
         timer.activate()
@@ -416,13 +423,15 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func warmANEIfIdle() {
         guard let neural, stateLock.withLock({
-            guard warmTimer != nil, canKeepANEWarm else { return false }
+            guard warmTimer != nil, canKeepANEWarm, !warmUpInProgress else { return false }
             let now = CACurrentMediaTime()
-            guard now - lastFrameArrival < Self.warmUpIdleTimeout else {
+            let secondsSinceLastFrame = now - lastFrameArrival
+            guard secondsSinceLastFrame < Self.warmUpIdleTimeout else {
                 stopWarmUpTimer()
                 return false
             }
-            guard !inferenceBusy, consecutiveDeadlineSkips == 0, now - lastNeuralActivity >= 0.018 else {
+            guard Self.shouldWarmANE(idleFor: now - lastNeuralActivity, sinceLastFrame: secondsSinceLastFrame,
+                                     inferenceBusy: inferenceBusy, deadlineSkips: consecutiveDeadlineSkips) else {
                 return false
             }
             warmUpInProgress = true
