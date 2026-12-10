@@ -248,7 +248,7 @@ struct SettingsView: View {
                     permissionCard
                 }
                 if model.running {
-                    SettingsTelemetryStrip(telemetry: model.telemetry, engine: model.engine, mode: model.mode,
+                    SettingsTelemetryStrip(telemetry: model.telemetry, mode: model.mode,
                                            steadyPacing: model.content.steadyPacing, copyAudioDelay: model.copyAudioDelay)
                 }
 
@@ -352,31 +352,30 @@ struct SettingsView: View {
                 if model.targetKind == .app {
                     rowDivider
                     settingsRow {
-                        Toggle("Auto-start when app launches", isOn: $model.autoStartForSelectedApp)
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-                            .disabled(model.selectedApp.isEmpty)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        LabeledContent("Auto-start when app launches") {
+                            settingsSwitch("Auto-start when app launches", isOn: $model.autoStartForSelectedApp)
+                        }
+                        .disabled(model.selectedApp.isEmpty)
                     }
                 }
 
                 rowDivider
 
                 settingsRow {
-                    HStack(spacing: 8) {
-                        Toggle("Remember settings per app", isOn: $model.perAppProfilesEnabled)
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
+                    LabeledContent("Remember settings per app") {
+                        HStack(spacing: 8) {
+                            if model.hasSavedProfileForCurrentTarget {
+                                Text("Saved")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(.primary.opacity(0.06), in: Capsule())
+                                Button("Reset", action: model.resetCurrentProfile)
+                                    .controlSize(.small)
+                            }
 
-                        if model.hasSavedProfileForCurrentTarget {
-                            Text("Saved")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(.primary.opacity(0.06), in: Capsule())
-                            Button("Reset", action: model.resetCurrentProfile)
-                                .controlSize(.small)
+                            settingsSwitch("Remember settings per app", isOn: $model.perAppProfilesEnabled)
                         }
                     }
                 }
@@ -389,16 +388,6 @@ struct SettingsView: View {
                             ForEach(AppModel.Mode.allCases) { mode in
                                 Text(mode == .off ? "Off" : mode.label).tag(mode)
                             }
-                        }
-                    }
-                }
-
-                rowDivider
-
-                settingsRow {
-                    LabeledContent("Engine") {
-                        segmentedPicker("Engine", selection: $model.engine) {
-                            ForEach(Engine.allCases, id: \.self) { engine in Text(engine.label).tag(engine) }
                         }
                     }
                 }
@@ -430,7 +419,9 @@ struct SettingsView: View {
                 rowDivider
 
                 settingsRow {
-                    Toggle(isOn: $model.keepANEWarm) {
+                    LabeledContent {
+                        settingsSwitch("Keep Neural Engine warm (Games, plugged in)", isOn: $model.keepANEWarm)
+                    } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Keep Neural Engine warm (Games, plugged in)")
                             Text("Reduces inference latency in 30 fps games. Pauses on battery or under thermal pressure.")
@@ -439,8 +430,6 @@ struct SettingsView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
                     .padding(.vertical, 3)
                 }
             }
@@ -448,12 +437,12 @@ struct SettingsView: View {
             settingsSection("Application") {
                 settingsRow {
                     VStack(alignment: .leading, spacing: 4) {
-                        Toggle("Launch at Login", isOn: Binding(
-                            get: { model.launchAtLogin },
-                            set: model.setLaunchAtLogin
-                        ))
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        LabeledContent("Launch at Login") {
+                            settingsSwitch("Launch at Login", isOn: Binding(
+                                get: { model.launchAtLogin },
+                                set: model.setLaunchAtLogin
+                            ))
+                        }
                         .disabled(!model.canSetLaunchAtLogin)
 
                         if let note = model.launchAtLoginStatusNote {
@@ -463,7 +452,6 @@ struct SettingsView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
@@ -523,6 +511,8 @@ struct SettingsView: View {
 
         return LabeledContent("App") {
             HStack(spacing: 8) {
+                refreshButton
+
                 Menu {
                     Picker("App", selection: $model.selectedApp) {
                         if selectedApp == nil {
@@ -556,8 +546,6 @@ struct SettingsView: View {
                 .menuStyle(.button)
                 .frame(maxWidth: 230, alignment: .trailing)
                 .disabled(model.running || model.busy || model.apps.isEmpty)
-
-                refreshButton
             }
         }
     }
@@ -584,6 +572,8 @@ struct SettingsView: View {
     private var displayPicker: some View {
         LabeledContent("Display") {
             HStack(spacing: 8) {
+                refreshButton
+
                 Picker("Display", selection: $model.selectedDisplay) {
                     if model.currentTargetDisplay == nil {
                         Text(model.displays.isEmpty ? "No displays found" : "Choose a display")
@@ -597,8 +587,6 @@ struct SettingsView: View {
                 .labelsHidden()
                 .frame(maxWidth: 230, alignment: .trailing)
                 .disabled(model.running || model.busy || model.displays.isEmpty)
-
-                refreshButton
             }
         }
     }
@@ -639,9 +627,9 @@ struct SettingsView: View {
 
             settingsSection("On-screen HUD") {
                 settingsRow {
-                    Toggle("Show on-screen HUD", isOn: $model.showHUD)
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                    LabeledContent("Show on-screen HUD") {
+                        settingsSwitch("Show on-screen HUD", isOn: $model.showHUD)
+                    }
                 }
 
                 rowDivider
@@ -783,6 +771,7 @@ struct SettingsView: View {
         return VStack(alignment: .leading, spacing: 7) {
             sectionTitle(title)
             VStack(spacing: 0, content: content)
+                .labeledContentStyle(SettingsRowLabeledContentStyle())
                 .background(.primary.opacity(0.035), in: shape)
                 .overlay {
                     shape.strokeBorder(.primary.opacity(0.07))
@@ -803,9 +792,16 @@ struct SettingsView: View {
 
     private func settingsRow<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         content()
-            .frame(minHeight: 30)
+            .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
             .padding(.horizontal, 12)
             .padding(.vertical, 3)
+    }
+
+    private func settingsSwitch(_ title: LocalizedStringKey, isOn: Binding<Bool>) -> some View {
+        Toggle(title, isOn: isOn)
+            .toggleStyle(.switch)
+            .labelsHidden()
+            .controlSize(.small)
     }
 
     private func segmentedPicker<Selection: Hashable, Content: View>(
@@ -814,7 +810,20 @@ struct SettingsView: View {
         Picker(title, selection: selection, content: content)
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 218)
+            .frame(maxWidth: 218, alignment: .trailing)
+    }
+}
+
+private struct SettingsRowLabeledContentStyle: LabeledContentStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 12) {
+            configuration.label
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            configuration.content
+        }
     }
 }
 
@@ -855,7 +864,6 @@ private extension View {
 
 private struct SettingsTelemetryStrip: View {
     @ObservedObject var telemetry: TelemetryModel
-    let engine: Engine
     let mode: AppModel.Mode
     let steadyPacing: Bool
     let copyAudioDelay: () -> Void
@@ -943,7 +951,7 @@ private struct SettingsTelemetryStrip: View {
             metric("Latency", stats.glassLatencyMs < 0.5 ? "—" : String(format: "%.0f ms", stats.glassLatencyMs))
             metric("Generated", String(format: "%.0f fps", stats.drawnGeneratedFPS))
             if mode != .off {
-                metric("Model", engine == .neural && stats.neuralMs > 0 ? String(format: "%.1f ms", stats.neuralMs) : "—")
+                metric("Model", stats.neuralMs > 0 ? String(format: "%.1f ms", stats.neuralMs) : "—")
             }
         }
         .fixedSize(horizontal: true, vertical: false)

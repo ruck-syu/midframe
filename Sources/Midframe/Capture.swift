@@ -61,7 +61,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// The last accepted frame (the store may not have it yet while its inference runs).
     private var last: CapturedFrame?
     private var lastSkippedNativeInput = false
-    private var inferenceBusy = false
+    // Reservations span history resets until the capture or neural queue releases them.
+    private var inFlightInferences = 0
+    private var inferenceBusy: Bool { inFlightInferences > 0 }
     /// Called (on an arbitrary queue) if the stream stops by itself.
     var onError: ((Error) -> Void)?
     /// Called on the capture queue when a failed update restores the previous pixel formats.
@@ -75,6 +77,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     static let warmUpIdleThreshold: Double = 0.120
     private static let warmUpIdleTimeout: CFTimeInterval = 0.5
+    private static let neuralChangedFraction = 0.015
     private static let ticksToSeconds: Double = {
         var tb = mach_timebase_info_data_t()
         mach_timebase_info(&tb)
@@ -400,6 +403,16 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             && secondsSinceLastNeural >= warmUpIdleThreshold
     }
 
+    static func shouldReserveInference(content: ContentType, inFlight: Int) -> Bool {
+        inFlight < (content == .video ? 2 : 1)
+    }
+
+    static func shouldSuppressClassicFallback(content: ContentType, neuralAvailable: Bool, neuralEnabled: Bool,
+                                              isCut: Bool, changedFraction: Double, hasNeuralOutput: Bool) -> Bool {
+        content == .video && neuralAvailable && neuralEnabled && !isCut
+            && changedFraction >= neuralChangedFraction && !hasNeuralOutput
+    }
+
     /// Called with stateLock held.
     private func updateWarmTimer() {
         guard canKeepANEWarm else {
@@ -639,7 +652,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         var skippedNeuralDeadline = false
         var skippedNativeInput = false
         defer {
-            if reservedInference { stateLock.withLock { inferenceBusy = false } }
+            if reservedInference { stateLock.withLock { inFlightInferences -= 1 } }
         }
         if let flow {
             let a: FrameAux
@@ -650,7 +663,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                     relief = gpuContentionRelief
                     guard canRunNeural, self.generation == generation else { return false }
                     // Frames that arrive during a warm-up can still use subpixel classic flow.
-                    guard previousAux != nil, changedFraction >= 0.015, !inferenceBusy, !warmUpInProgress else {
+                    guard previousAux != nil, changedFraction >= Self.neuralChangedFraction, !warmUpInProgress,
+                          Self.shouldReserveInference(content: content, inFlight: inFlightInferences) else {
                         return true
                     }
                     if previousNeuralFrame == nil, content == .games,
@@ -661,7 +675,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                         return consecutiveDeadlineSkips + 1 == deadlineSkipTarget
                     }
                     reservedInference = prevSmall != nil || previousNeuralFrame != nil
-                    inferenceBusy = reservedInference
+                    if reservedInference { inFlightInferences += 1 }
                     return true
                 }
                 let lightweightFlow = Self.shouldUseLightweightFlow(content: content,
@@ -670,6 +684,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 lightweightFlowTiming = timing
                 (a, flowGroup) = flow.processPipelined(frame: input, prev: previousAux, changeMask: changeMask,
                                                        neural: prepareNeuralInput ? neural : nil,
+                                                       content: content,
                                                        subpixel: !reservedInference,
                                                        lightweightFlow: lightweightFlow) { [stats] seconds in
                     if let timing { timing.withLock { $0 = seconds } }
@@ -677,7 +692,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             } else {
                 let (result, gpuSeconds) = flow.process(frame: input, prev: previousAux, changeMask: changeMask,
-                                                        subpixel: true)
+                                                        content: content, subpixel: true)
                 a = result
                 stats.recordFlow(gpuSeconds: gpuSeconds)
             }
@@ -726,6 +741,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let finish = { [self, changedFraction, hasDominantMotion] in
             guard stateLock.withLock({ self.generation == generation }) else { return }
+            if content == .video,
+               Self.shouldSuppressClassicFallback(content: content, neuralAvailable: self.neural != nil,
+                                                  neuralEnabled: neuralEnabled, isCut: a.isCut,
+                                                  changedFraction: changedFraction, hasNeuralOutput: a.neural != nil) {
+                a.isCut = true
+            }
             var gated: Bool?
             if a.isCut { qualityGate?.reset() }
             if let qualityGate, let prevLuma, let curLuma {
@@ -753,11 +774,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let pendingFlow = flowGroup
         let inference = DispatchGroup()
         // Leave tiny changes to classic flow.
-        if let neural, !skippedNativeInput, !a.isCut, changedFraction >= 0.015, a.flowFromPrev != nil {
+        if let neural, !skippedNativeInput, !a.isCut, changedFraction >= Self.neuralChangedFraction,
+           a.flowFromPrev != nil {
             if reservedInference, let small = a.small {
                 reservedInference = false   // the queued inference now owns the reservation
                 neuralQueue.async(group: inference) { [self] in
-                    defer { stateLock.withLock { inferenceBusy = false } }
+                    defer { stateLock.withLock { inFlightInferences -= 1 } }
                     guard stateLock.withLock({ canRunNeural && self.generation == generation }) else { return }
                     guard let prevSmall = prevSmall ?? previousNeuralFrame.flatMap({ neural.shrink($0.texture) }),
                           stateLock.withLock({ canRunNeural && self.generation == generation }) else {

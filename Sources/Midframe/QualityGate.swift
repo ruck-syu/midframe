@@ -93,7 +93,8 @@ final class QualityGate {
             if evaluateGate, let flowA, let flowB {
                 measured = encodeMeasurement(prevLuma: prevLuma, curLuma: curLuma, flowA: flowA, flowB: flowB,
                                              neuralFlow: neuralFlow, changeMask: changeMask,
-                                             lumaTolerance: 0.08 * content.matchTolerance, on: getCommandBuffer)
+                                             lumaTolerance: content == .video ? 0.10 : 0.08 * content.matchTolerance,
+                                             on: getCommandBuffer)
             }
             let hudUpdate = hudTracker?.encodeUpdate(prevLuma: prevLuma, curLuma: curLuma, changeMask: changeMask,
                                                      changedFraction: changedFraction,

@@ -1098,12 +1098,14 @@ enum SelfTest {
         }
 
         let detector = try ChangeDetector(device: device, pool: flow.pool, queue: flow.queue)
-        func pair(_ first: FlowInput, _ second: FlowInput, using model: NeuralFlow?) throws
+        func pair(_ first: FlowInput, _ second: FlowInput, content: ContentType, using model: NeuralFlow?) throws
             -> (CapturedFrame, CapturedFrame, (a: MTLTexture, b: MTLTexture)) {
             func process(_ input: FlowInput, prev: FrameAux?, mask: MTLTexture?) -> FrameAux {
-                guard let model else { return flow.process(frame: input, prev: prev, changeMask: mask).0 }
+                guard let model else {
+                    return flow.process(frame: input, prev: prev, changeMask: mask, content: content).0
+                }
                 let (aux, pending) = flow.processPipelined(frame: input, prev: prev, changeMask: mask,
-                                                          neural: model, subpixel: false) { _ in }
+                                                         neural: model, content: content, subpixel: false) { _ in }
                 pending?.wait()
                 return aux
             }
@@ -1168,9 +1170,9 @@ enum SelfTest {
             for model in models {
                 // The two engines use the same capture paths as their live counterparts.
                 renderer.engine = model == nil ? .classic : .neural
-                let bg = try pair(.bgra(a.texture), .bgra(b.texture), using: model)
-                let nv = try pair(nvA.input, nvB.input, using: model)
-                let decoded = try pair(.bgra(nv.0.texture), .bgra(nv.1.texture), using: model)
+                let bg = try pair(.bgra(a.texture), .bgra(b.texture), content: scene.content, using: model)
+                let nv = try pair(nvA.input, nvB.input, content: scene.content, using: model)
+                let decoded = try pair(.bgra(nv.0.texture), .bgra(nv.1.texture), content: scene.content, using: model)
                 for (t, want) in zip(scene.phases, truth) {
                     let bgra = readback(device, renderer, .interpolate(bg.0, bg.1, flow: bg.2, t: Float(t)))
                     let bgra420 = readback(device, renderer, .interpolate(decoded.0, decoded.1, flow: decoded.2, t: Float(t)))
@@ -1300,12 +1302,12 @@ enum SelfTest {
         var ok = true
         for sc in scenes {
             let a = try makeFrame(device, cache, pixels: sc.a, index: 1, flow: flow)
-            let b = try makeFrame(device, cache, pixels: sc.b, index: 2, prevAux: a.aux, flow: flow)
+            let b = try makeFrame(device, cache, pixels: sc.b, index: 2, prevAux: a.aux, flow: flow, content: sc.content)
             try attachNeural(neural, a, b)
             guard let field = b.aux?.flowFromPrev else { print("  no flow"); return false }
             let mask = detector.compare(a.texture, b.texture).mask
             let (unrefinedAux, pending) = flow.processPipelined(frame: b.texture, prev: a.aux, changeMask: mask,
-                                                               neural: neural, subpixel: false) { _ in }
+                                                               neural: neural, content: sc.content, subpixel: false) { _ in }
             pending?.wait()
             guard let unrefinedField = unrefinedAux.flowFromPrev else { print("  no flow without subpixel"); return false }
             // Use the same inference to isolate the effect of the classic flow on the neural warp.
@@ -1365,7 +1367,7 @@ enum SelfTest {
         let a = try makeFrame(device, cache, pixels: hudScene(pan: 0), index: 1, flow: flow)
         let b = try makeFrame(device, cache, pixels: hudScene(pan: 60), index: 2, prevAux: a.aux, flow: flow)
         try attachNeural(neural, a, b)
-        var shrinkT: [Double] = [], inferT: [Double] = [], warpT: [Double] = []
+        var shrinkT: [Double] = [], inferT: [Double] = []
         let small = a.aux!.small!
         for i in 0..<40 {
             let t0 = CACurrentMediaTime()
@@ -1376,14 +1378,7 @@ enum SelfTest {
             if i >= 5 { shrinkT.append(t1 - t0); inferT.append(t2 - t1) }
         }
         renderer.engine = .neural
-        renderer.content = .games
         let target = makeTarget(device, forTiming: true)
-        for i in 0..<40 {
-            let cmd = renderer.makeCommandBuffer()!
-            renderer.encode(.interpolate(a, b, flow: b.aux!.flowFromPrev!, t: 0.5), into: target, cmd: cmd)
-            cmd.commit(); cmd.waitUntilCompleted()
-            if i >= 5 { warpT.append(cmd.gpuEndTime - cmd.gpuStartTime) }
-        }
         func ms(_ v: [Double]) -> String {
             let s = v.sorted()
             return String(format: "median %.2f ms, p95 %.2f ms", s[s.count / 2] * 1000, s[Int(Double(s.count) * 0.95)] * 1000)
@@ -1391,7 +1386,18 @@ enum SelfTest {
         print("  timing at \(width)x\(height) (model input \(neural.inputWidth)x\(neural.inputHeight))")
         print("    shrink (GPU, wall)              : \(ms(shrinkT))")
         print("    model (Neural Engine, wall)     : \(ms(inferT))")
-        print("    neural warp, whole screen pan   : \(ms(warpT))")
+        for content in [ContentType.games, .video] {
+            renderer.content = content
+            var warpT: [Double] = []
+            for i in 0..<40 {
+                let cmd = renderer.makeCommandBuffer()!
+                renderer.encode(.interpolate(a, b, flow: b.aux!.flowFromPrev!, t: 0.5), into: target, cmd: cmd)
+                cmd.commit(); cmd.waitUntilCompleted()
+                if i >= 5 { warpT.append(cmd.gpuEndTime - cmd.gpuStartTime) }
+            }
+            print("    neural warp, whole screen pan (\(content.rawValue)): \(ms(warpT))")
+        }
+        renderer.content = .games
         return ok
     }
 
@@ -1533,7 +1539,7 @@ enum SelfTest {
             let ca = render(objDX: 0, objDY: 0), cb = render(objDX: 96, objDY: 48)
             let ga = addGrain(ca, seed: 101, amplitude: 0.03), gb = addGrain(cb, seed: 202, amplitude: 0.03)
             let a = try makeFrame(device, cache, pixels: ga, index: 1, flow: flow)
-            let b = try makeFrame(device, cache, pixels: gb, index: 2, prevAux: a.aux, flow: flow)
+            let b = try makeFrame(device, cache, pixels: gb, index: 2, prevAux: a.aux, flow: flow, content: .video)
             let field = b.aux!.flowFromPrev!
             print("  movies: object moving 96 px with film grain                       t     video-mode  games-mode  crossfade")
             for t in [1.0 / 3.0, 0.5] {
@@ -2200,7 +2206,8 @@ enum SelfTest {
     nonisolated(unsafe) static var prevTexture: [ObjectIdentifier: MTLTexture] = [:]
 
     static func makeFrame(_ device: MTLDevice, _ cache: CVMetalTextureCache, pixels: [UInt8],
-                          index: UInt64, prevAux: FrameAux? = nil, flow: FlowEstimator? = nil) throws -> CapturedFrame {
+                          index: UInt64, prevAux: FrameAux? = nil, flow: FlowEstimator? = nil,
+                          content: ContentType = .games) throws -> CapturedFrame {
         let attrs: [CFString: Any] = [kCVPixelBufferMetalCompatibilityKey: true,
                                       kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
         var pb: CVPixelBuffer?
@@ -2224,7 +2231,7 @@ enum SelfTest {
             if let prevTex = prevAux.flatMap({ prevTexture[ObjectIdentifier($0)] }) {
                 mask = try ChangeDetector(device: device, pool: flow.pool).compare(prevTex, tex).mask
             }
-            aux = flow.process(frame: tex, prev: prevAux, changeMask: mask).0
+            aux = flow.process(frame: tex, prev: prevAux, changeMask: mask, content: content).0
             prevTexture[ObjectIdentifier(aux!)] = tex
         }
         return CapturedFrame(index: index, pixelBuffer: pb, cvTexture: cvTex, texture: tex,

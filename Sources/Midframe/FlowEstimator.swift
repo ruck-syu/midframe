@@ -695,15 +695,16 @@ final class FlowEstimator {
     /// `subpixel` controls half-pixel refinement at the finest pyramid level.
     /// `skipGlobalMotion` skips correlation tile extraction and dominant motion estimation.
     func process(frame: MTLTexture, prev: FrameAux?, changeMask: MTLTexture? = nil,
-                 subpixel: Bool = true, skipGlobalMotion: Bool = false) -> (FrameAux, Double) {
-        process(frame: .bgra(frame), prev: prev, changeMask: changeMask,
+                 content: ContentType = .games, subpixel: Bool = true, skipGlobalMotion: Bool = false) -> (FrameAux, Double) {
+        process(frame: .bgra(frame), prev: prev, changeMask: changeMask, content: content,
                 subpixel: subpixel, skipGlobalMotion: skipGlobalMotion)
     }
 
     func process(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture? = nil,
-                 subpixel: Bool = true, skipGlobalMotion: Bool = false) -> (FrameAux, Double) {
+                 content: ContentType = .games, subpixel: Bool = true, skipGlobalMotion: Bool = false) -> (FrameAux, Double) {
         let (aux, gpu, flow) = prepare(frame: frame, prev: prev, changeMask: changeMask, neural: nil,
-                                       subpixel: subpixel, skipGlobalMotion: skipGlobalMotion, lightweightFlow: false)
+                                       content: content, subpixel: subpixel,
+                                       skipGlobalMotion: skipGlobalMotion, lightweightFlow: false)
         guard let flow else { return (aux, gpu) }
         flow.command.commit()
         withExtendedLifetime(flow.previousInputs) { flow.command.waitUntilCompleted() }
@@ -717,18 +718,21 @@ final class FlowEstimator {
     /// frames' analysis inputs through completion.
     /// Lightweight flow scores zero, global and coarse vectors at level 0 without local refinement.
     func processPipelined(frame: MTLTexture, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow,
+                          content: ContentType = .games,
                           subpixel: Bool = true, skipGlobalMotion: Bool = false, lightweightFlow: Bool = false,
                           onFlowComplete: @escaping (Double) -> Void) -> (FrameAux, DispatchGroup?) {
         processPipelined(frame: .bgra(frame), prev: prev, changeMask: changeMask, neural: neural,
+                         content: content,
                          subpixel: subpixel, skipGlobalMotion: skipGlobalMotion, lightweightFlow: lightweightFlow,
                          onFlowComplete: onFlowComplete)
     }
 
     func processPipelined(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow?,
+                          content: ContentType = .games,
                           subpixel: Bool = true, skipGlobalMotion: Bool = false, lightweightFlow: Bool = false,
                           onFlowComplete: @escaping (Double) -> Void) -> (FrameAux, DispatchGroup?) {
         let (aux, gpu, flow) = prepare(frame: frame, prev: prev, changeMask: changeMask, neural: neural,
-                                       subpixel: subpixel, skipGlobalMotion: skipGlobalMotion,
+                                       content: content, subpixel: subpixel, skipGlobalMotion: skipGlobalMotion,
                                        lightweightFlow: lightweightFlow)
         guard let flow else {
             onFlowComplete(gpu)
@@ -788,7 +792,7 @@ final class FlowEstimator {
     }
 
     private func prepare(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow?,
-                         subpixel: Bool, skipGlobalMotion: Bool, lightweightFlow: Bool)
+                         content: ContentType, subpixel: Bool, skipGlobalMotion: Bool, lightweightFlow: Bool)
         -> (FrameAux, Double, EncodedFlow?) {
         let source: MTLTexture
         let copy: MTLTexture
@@ -864,7 +868,8 @@ final class FlowEstimator {
         let motion = prev.flatMap { prev in
             encodeFlow(frameWidth: copy.width, sizes: sizes, pyramid: pyramid,
                        tiles: tiles, tileCount: origins.count, tileSetID: tileSetID,
-                       prev: prev, changeMask: changeMask, subpixel: subpixel, lightweightFlow: lightweightFlow)
+                       prev: prev, changeMask: changeMask, content: content,
+                       subpixel: subpixel, lightweightFlow: lightweightFlow)
         }
         if motion == nil, let changeMask { pool.recycle(changeMask) }
         let aux = FrameAux(pyramid: pyramid, flowFromPrev: motion?.fields, tiles: tiles,
@@ -894,7 +899,7 @@ final class FlowEstimator {
 
     private func encodeFlow(frameWidth: Int, sizes: [(Int, Int)], pyramid: [MTLTexture],
                             tiles: MTLBuffer?, tileCount: Int, tileSetID: UInt64,
-                            prev: FrameAux, changeMask: MTLTexture?, subpixel: Bool,
+                            prev: FrameAux, changeMask: MTLTexture?, content: ContentType, subpixel: Bool,
                             lightweightFlow: Bool) -> EncodedFlow? {
         guard let previousInputs = prev.retainAnalysisInputs() else { return nil }
         let prevPyramid = previousInputs.pyramid
@@ -909,12 +914,12 @@ final class FlowEstimator {
                                       count: tileCount, tileSetIDA: prev.tileSetID, tileSetIDB: tileSetID)
         }
         return encodeFields(frameWidth: frameWidth, sizes: sizes, pyramid: pyramid, previousInputs: previousInputs,
-                            globals: globals, changeMask: changeMask.map(FlowMask.raw),
+                            globals: globals, changeMask: changeMask.map { .raw($0, content) },
                             subpixel: subpixel, lightweightFlow: lightweightFlow)
     }
 
     private enum FlowMask {
-        case raw(MTLTexture)
+        case raw(MTLTexture, ContentType)
         case dilated(MTLTexture)
     }
 
@@ -922,8 +927,8 @@ final class FlowEstimator {
                               previousInputs: FrameAux.AnalysisInputs, globals: [SIMD2<Float>],
                               changeMask: FlowMask?, subpixel: Bool, lightweightFlow: Bool) -> EncodedFlow {
         // 3. Grow the mask by half the largest dominant motion plus a margin for local motion.
-        // Keep the warp's mask at its original size. Flow needs a wider domain because the warp
-        // checks neighbouring vectors and samples both fields at reprojected positions.
+        // Flow uses a wider mask because the warp checks neighbouring vectors and samples
+        // both fields at reprojected positions.
         let cmd2 = queue.makeCommandBuffer()!
         let enc = cmd2.makeComputeCommandEncoder()!
         var scratch: [MTLTexture] = []
@@ -932,14 +937,15 @@ final class FlowEstimator {
         if let changeMask {
             let maxG = globals.map { simd_length($0) }.max() ?? 0
             let block = Float(ChangeDetector.block)
-            let renderRadius = Int32(ceil((maxG / 2 + 16) / block))
             let flowMargin = max(24, 10 + Int32(ceil(maxG / block)))
             let (w, h) = sizes[0]
             let tmp = pool.make(w, h, .r8Unorm)
             scratch.append(tmp)
             let dilated: MTLTexture
             switch changeMask {
-            case .raw(let raw):
+            case .raw(let raw, let content):
+                let localMargin: Float = content == .video ? 32 : 16
+                let renderRadius = Int32(ceil((maxG / 2 + localMargin) / block))
                 dilated = pool.make(w, h, .r8Unorm)
                 dilate(enc, from: raw, via: tmp, to: dilated, radius: renderRadius)
                 scratch.append(raw)

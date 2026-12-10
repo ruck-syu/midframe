@@ -221,9 +221,7 @@ final class AppModel: ObservableObject {
     @Published var content: ContentType {
         didSet { if oldValue != content { profileSettingsDidChange() } }
     }
-    @Published var engine: Engine {
-        didSet { if oldValue != engine { profileSettingsDidChange() } }
-    }
+    let engine: Engine = .neural
     @Published private var halfResolution: Bool
     @Published private var profileRenderScale: RenderScale?
     var renderScale: RenderScale {
@@ -379,14 +377,13 @@ final class AppModel: ObservableObject {
         let defaultProfile = AppProfile(
             content: ContentType(rawValue: defaults.string(forKey: "content") ?? "") ?? .games,
             mode: Mode(rawValue: defaults.integer(forKey: "mode")) ?? .auto,
-            engine: Engine(rawValue: defaults.string(forKey: "engine") ?? "") ?? .neural,
+            engine: .neural,
             halfResolution: defaults.bool(forKey: "halfResolution"),
             renderScale: defaults.string(forKey: Self.renderScaleDefaultsKey).flatMap(RenderScale.init(rawValue:))
         )
         self.defaultProfile = defaultProfile
         mode = defaultProfile.mode
         content = defaultProfile.content
-        engine = defaultProfile.engine
         halfResolution = defaultProfile.halfResolution
         profileRenderScale = defaultProfile.renderScale
 
@@ -394,7 +391,11 @@ final class AppModel: ObservableObject {
         let savedProfiles = defaults.data(forKey: "appProfiles")
             .flatMap { try? decoder.decode([String: LossyAppProfile].self, from: $0) }?
             .compactMapValues(\.profile) ?? [:]
-        appProfiles = savedProfiles
+        appProfiles = savedProfiles.mapValues { profile in
+            var profile = profile
+            profile.engine = .neural
+            return profile
+        }
         let savedAutoStartApps = defaults.stringArray(forKey: Self.autoStartAppsDefaultsKey)
         autoStartKeys = Set(savedAutoStartApps ?? savedProfiles.compactMap { key, profile in
             profile.autoStart ? key : nil
@@ -543,7 +544,6 @@ final class AppModel: ObservableObject {
         applyingProfile = true
         if content != profile.content { content = profile.content }
         if mode != profile.mode { mode = profile.mode }
-        if engine != profile.engine { engine = profile.engine }
         if halfResolution != profile.halfResolution { halfResolution = profile.halfResolution }
         if profileRenderScale != profile.renderScale { profileRenderScale = profile.renderScale }
         applyingProfile = false
@@ -1098,7 +1098,7 @@ final class AppModel: ObservableObject {
         var options = Options()
         options.multiplier = profile.mode.rawValue
         options.content = profile.content
-        options.engine = profile.engine
+        options.engine = engine
         options.hdrMode = hdrMode
 
         do {
@@ -1153,7 +1153,7 @@ final class AppModel: ObservableObject {
             guard generation == sessionGeneration, session === s else { return }
             sessionTargetIsRetina = targetIsRetina
             running = true
-            updateStatus(.running, "Running on \(s.targetDescription) · \(profile.content.label) · \(profile.mode.label) · \(profile.engine.label)")
+            updateStatus(.running, "Running on \(s.targetDescription) · \(profile.content.label) · \(profile.mode.label)")
         } catch {
             guard generation == sessionGeneration else { return }
             if let error = error as? FGError, error.isPermission {
