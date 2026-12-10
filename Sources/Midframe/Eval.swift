@@ -148,10 +148,12 @@ enum Eval {
             let px = try row.frames.map { try loadBGRA(o.dir.appendingPathComponent($0)) }
             let (w, h) = (px[0].w, px[0].h)
             guard px.allSatisfy({ $0.w == w && $0.h == h }) else { return nil }
-            let (fa, fc) = try makePair(px[0].data, px[2].data, w, h, cache: cache, flow: flow, detector: detector)
+            let content = o.content ?? ContentType(rawValue: row.content == "animation" ? "video" : row.content) ?? .video
+            let (fa, fc) = try makePair(px[0].data, px[2].data, w, h, content: content,
+                                        cache: cache, flow: flow, detector: detector)
             guard let field = fc.aux?.flowFromPrev else { return nil }
             let attachedNeural = try attachNeural(neural, to: fa, fc)
-            renderer.content = o.content ?? ContentType(rawValue: row.content == "animation" ? "video" : row.content) ?? .video
+            renderer.content = content
             let t = Float(row.t.map { min(max($0, 0.05), 0.95) } ?? 0.5)
             let job = Renderer.Job.interpolate(fa, fc, flow: field, t: t)
             renderer.engine = .classic
@@ -264,7 +266,7 @@ enum Eval {
         let detector = try ChangeDetector(device: device, pool: flow.pool)
         let renderer = try Renderer(device: device, pixelFormat: .bgra8Unorm)
         renderer.content = content
-        let (fa, fb) = try makePair(a.data, b.data, w, h, cache: cache, flow: flow, detector: detector)
+        let (fa, fb) = try makePair(a.data, b.data, w, h, content: content, cache: cache, flow: flow, detector: detector)
         guard let auxB = fb.aux, let field = auxB.flowFromPrev else { throw FGError("cannot estimate flow for replay pair") }
 
         var usesNeural = false
@@ -315,13 +317,14 @@ enum Eval {
     // MARK: Helpers
 
     private static func makePair(_ a: [UInt8], _ b: [UInt8], _ w: Int, _ h: Int,
-                                 cache: CVMetalTextureCache, flow: FlowEstimator, detector: ChangeDetector)
+                                 content: ContentType, cache: CVMetalTextureCache,
+                                 flow: FlowEstimator, detector: ChangeDetector)
         throws -> (CapturedFrame, CapturedFrame) {
         let first = try frame(cache, a, w, h)
         let second = try frame(cache, b, w, h)
         let auxA = flow.process(frame: first.tex, prev: nil).0
         let mask = detector.compare(first.tex, second.tex).mask
-        let auxB = flow.process(frame: second.tex, prev: auxA, changeMask: mask).0
+        let auxB = flow.process(frame: second.tex, prev: auxA, changeMask: mask, content: content).0
         let fa = CapturedFrame(index: 1, pixelBuffer: first.pb, cvTexture: first.cv, texture: first.tex,
                                displayTime: 0, arrivalTime: 0, aux: auxA)
         let fb = CapturedFrame(index: 2, pixelBuffer: second.pb, cvTexture: second.cv, texture: second.tex,
@@ -369,14 +372,14 @@ enum Eval {
     }
 
     static func render(_ device: MTLDevice, _ renderer: Renderer, _ job: Renderer.Job, _ w: Int, _ h: Int,
-                       debugMode: Int32 = 0) throws -> [UInt8] {
+                       debugMode: Int32 = 0, useFastPass: Bool = true) throws -> [UInt8] {
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
         d.usage = .renderTarget
         d.storageMode = .shared
         guard let target = device.makeTexture(descriptor: d), let cmd = renderer.makeCommandBuffer() else {
             throw FGError("cannot allocate offscreen render resources")
         }
-        renderer.encode(job, into: target, cmd: cmd, debugMode: debugMode)
+        renderer.encode(job, into: target, cmd: cmd, debugMode: debugMode, useFastPass: useFastPass)
         cmd.commit()
         cmd.waitUntilCompleted()
         guard cmd.status == .completed else { throw cmd.error ?? FGError("offscreen render failed") }

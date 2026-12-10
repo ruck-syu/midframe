@@ -31,7 +31,7 @@ struct MenuBarPopoverView: View {
             header
             if model.needsPermission { permissionCard }
             if model.running {
-                MenuBarTelemetryCard(telemetry: model.telemetry, engine: model.engine, mode: model.mode,
+                MenuBarTelemetryCard(telemetry: model.telemetry, mode: model.mode,
                                      steadyPacing: model.content.steadyPacing, copyAudioDelay: model.copyAudioDelay)
             }
             targetCard
@@ -110,32 +110,60 @@ struct MenuBarPopoverView: View {
     private var targetCard: some View {
         MenuBarCard {
             VStack(alignment: .leading, spacing: 7) {
-                Picker("Capture target", selection: $model.targetKind) {
-                    Text("App").tag(AppModel.TargetKind.app)
-                    Text("Display").tag(AppModel.TargetKind.display)
+                HStack(spacing: 8) {
+                    Text("Capture")
+                        .fixedSize()
+                        .accessibilityHidden(true)
+
+                    Picker("Capture target", selection: $model.targetKind) {
+                        Text("App").tag(AppModel.TargetKind.app)
+                        Text("Display").tag(AppModel.TargetKind.display)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .trailing)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
 
                 HStack(spacing: 6) {
+                    Group {
+                        if model.targetKind == .app, let icon = model.currentTargetApp?.icon {
+                            Image(nsImage: icon)
+                        } else {
+                            Image(systemName: model.targetKind == .app ? "macwindow" : "display")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 16, height: 16)
+                    .accessibilityHidden(true)
+
+                    Spacer(minLength: 0)
+                    iconButton("Refresh capture targets", symbol: "arrow.clockwise", action: refreshTargets)
+
                     if model.targetKind == .app {
                         appPicker
                     } else {
                         displayPicker
                     }
-                    iconButton("Refresh capture targets", symbol: "arrow.clockwise", action: refreshTargets)
                 }
                 if model.targetKind == .app, let app = model.currentTargetApp, app.windows.count > 1 {
-                    Picker("Window", selection: $model.selectedWindow) {
-                        Text("Automatic").tag(CGWindowID(0))
-                        ForEach(app.windows) { window in
-                            let title = window.title.isEmpty ? "Untitled window" : window.title
-                            let name = title.count > 40 ? String(title.prefix(39)) + "…" : title
-                            Text(window.onScreen ? name : "\(name) · Other desktop")
-                                .tag(window.windowID)
+                    HStack(spacing: 8) {
+                        Text("Window")
+                            .fixedSize()
+                            .accessibilityHidden(true)
+
+                        Picker("Window", selection: $model.selectedWindow) {
+                            Text("Automatic").tag(CGWindowID(0))
+                            ForEach(app.windows) { window in
+                                let title = window.title.isEmpty ? "Untitled window" : window.title
+                                let name = title.count > 40 ? String(title.prefix(39)) + "…" : title
+                                Text(window.onScreen ? name : "\(name) · Other desktop")
+                                    .tag(window.windowID)
+                            }
                         }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .pickerStyle(.menu)
                 }
                 let showsAutoStart = model.targetKind == .app && model.autoStartForSelectedApp
                 if model.hasSavedProfileForCurrentTarget || showsAutoStart {
@@ -168,49 +196,32 @@ struct MenuBarPopoverView: View {
     }
 
     private var appPicker: some View {
-        Group {
-            if let icon = model.currentTargetApp?.icon {
-                Image(nsImage: icon).frame(width: 16, height: 16)
-                    .accessibilityHidden(true)
-            } else {
-                Image(systemName: "macwindow").foregroundStyle(.secondary)
-                    .frame(width: 16)
-                    .accessibilityHidden(true)
+        Picker("App", selection: $model.selectedApp) {
+            if model.currentTargetApp == nil {
+                let name = model.selectedApp.replacingOccurrences(of: "name:", with: "")
+                Text(name.isEmpty ? "No app selected" : "\(name) (not running)").tag(model.selectedApp)
             }
-            Picker("App", selection: $model.selectedApp) {
-                if model.currentTargetApp == nil {
-                    let name = model.selectedApp.replacingOccurrences(of: "name:", with: "")
-                    Text(name.isEmpty ? "No app selected" : "\(name) (not running)").tag(model.selectedApp)
-                }
-                ForEach(model.apps) { app in
-                    Text(app.onCurrentDesktop ? app.name : "\(app.name) · Other desktop").tag(app.key)
-                }
+            ForEach(model.apps) { app in
+                Text(app.onCurrentDesktop ? app.name : "\(app.name) · Other desktop").tag(app.key)
             }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .frame(maxWidth: .infinity)
-            .disabled(model.apps.isEmpty)
         }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .disabled(model.apps.isEmpty)
     }
 
     private var displayPicker: some View {
-        Group {
-            Image(systemName: "display").foregroundStyle(.secondary)
-                .frame(width: 16)
-                .accessibilityHidden(true)
-            Picker("Display", selection: $model.selectedDisplay) {
-                if model.currentTargetDisplay == nil {
-                    Text("No display selected").tag(model.selectedDisplay)
-                }
-                ForEach(model.displays) { display in
-                    Text("\(display.name) · \(display.hz) Hz").tag(display.displayID)
-                }
+        Picker("Display", selection: $model.selectedDisplay) {
+            if model.currentTargetDisplay == nil {
+                Text("No display selected").tag(model.selectedDisplay)
             }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .frame(maxWidth: .infinity)
-            .disabled(model.displays.isEmpty)
+            ForEach(model.displays) { display in
+                Text("\(display.name) · \(display.hz) Hz").tag(display.displayID)
+            }
         }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .disabled(model.displays.isEmpty)
     }
 
     private var quickControls: some View {
@@ -226,9 +237,9 @@ struct MenuBarPopoverView: View {
                         Text(mode == .off ? "Off" : mode.label).tag(mode)
                     }
                 }
-                segmentedPickerRow("Engine", selection: $model.engine) {
-                    ForEach(Engine.allCases, id: \.self) { engine in
-                        Text(engine.label).tag(engine)
+                segmentedPickerRow("Scale", selection: $model.renderScale) {
+                    ForEach(RenderScale.allCases) { scale in
+                        Text(scale.shortLabel).tag(scale)
                     }
                 }
             }
@@ -236,14 +247,16 @@ struct MenuBarPopoverView: View {
             Divider()
 
             HStack(spacing: 8) {
-                Toggle("HUD", isOn: $model.showHUD)
-                    .toggleStyle(.switch)
-                    .fixedSize()
-                Spacer()
+                Text("HUD")
+                    .accessibilityHidden(true)
+                Spacer(minLength: 0)
                 Text("\(model.hudStyle.label) · \(model.hudCorner.label)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                Toggle("HUD", isOn: $model.showHUD)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
                     .fixedSize()
             }
 
@@ -287,7 +300,7 @@ struct MenuBarPopoverView: View {
             Picker(title, selection: selection, content: options)
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
 
@@ -392,7 +405,6 @@ private struct VibrantGlassActionButtonStyle: ButtonStyle {
 
 private struct MenuBarTelemetryCard: View {
     @ObservedObject var telemetry: TelemetryModel
-    let engine: Engine
     let mode: AppModel.Mode
     let steadyPacing: Bool
     let copyAudioDelay: () -> Void
@@ -426,10 +438,12 @@ private struct MenuBarTelemetryCard: View {
                 HStack(spacing: 6) {
                     metric("Latency", value: latency > 0 ? String(format: "%.0f ms", latency) : "—")
                     metric("Generated", value: generated)
-                    if let stats, engine == .neural && mode != .off && stats.neuralMs > 0 {
+                    if mode == .off {
+                        metric("Engine", value: "Off")
+                    } else if let stats, stats.neuralMs > 0 {
                         metric("Model", value: String(format: "%.1f ms", stats.neuralMs))
                     } else {
-                        metric("Engine", value: mode == .off ? "Off" : engine.label)
+                        metric("Model", value: "Neural")
                     }
                 }
 

@@ -51,11 +51,16 @@ final class Session: NSObject {
             let lowFPS = sourceFPS > 0 && sourceFPS <= 40.0
             let flowOverload = lowFPS ? 8.0 : 5.0
             let flowClean = lowFPS ? 5.5 : 3.5
+            let highFPSOverload = max(78.0, Double(maxFPS) * 0.65)
+            let highFPSClean = max(69.6, Double(maxFPS) * 0.58)
+            let refreshMs = maxFPS > 0 ? 1000.0 / Double(maxFPS) : 16.67
+            let captureOverload = max(12.0, refreshMs * 1.1)
+            let captureClean = max(6.0, refreshMs * 0.6)
             let overloaded = drawableWaitMs > 3.5
                 || drawableMisses > 0
                 || flowMs > flowOverload
-                || captureLatencyMs > 12.0
-                || sourceFPS > Double(maxFPS) * 0.65
+                || captureLatencyMs > captureOverload
+                || sourceFPS > highFPSOverload
             if overloaded {
                 isActive = true
                 cleanWindows = 0
@@ -65,8 +70,8 @@ final class Session: NSObject {
                 let clean = drawableWaitMs < 2.0
                     && drawableMisses == 0
                     && flowMs < flowClean
-                    && captureLatencyMs < 6.0
-                    && sourceFPS <= Double(maxFPS) * 0.58
+                    && captureLatencyMs < captureClean
+                    && sourceFPS <= highFPSClean
                 if clean {
                     cleanWindows += 1
                     if cleanWindows >= 6 {
@@ -133,6 +138,7 @@ final class Session: NSObject {
     private var phase: Double = 0
     private var pacerGeneration: UInt64 = 0
     private var pacer: Pacer
+    private var nativePassthrough = false
     private var lastShownIndex: UInt64 = 0
     private var lastJob = ""
     private var ended = false
@@ -460,10 +466,21 @@ final class Session: NSObject {
         lastShownIndex = 0
         phase = 0
         emptyStoreSince = nil
-        pacer.reset()
+        resetPacer()
         capture?.setNeuralDeadlineBudget(nil)
         resetGPUContentionRelief()
         setDisplayLinkIdle(false)
+    }
+
+    private func resetPacer() {
+        pacer.reset()
+        setNativePassthrough(false)
+    }
+
+    private func setNativePassthrough(_ active: Bool) {
+        guard nativePassthrough != active else { return }
+        nativePassthrough = active
+        capture?.setNativePassthrough(active)
     }
 
     private func resetGPUContentionRelief() {
@@ -703,6 +720,14 @@ final class Session: NSObject {
 
     // MARK: Per-vsync
 
+    nonisolated static func neuralDeadlineBudget(period: Double, maxFPS: Int) -> Double {
+        let displayFloor = maxFPS > 0 ? min(0.0165, 0.95 / Double(maxFPS)) : 0.006
+        if period >= 1.0 / 35 {
+            return min(0.022, max(displayFloor, period * 0.65))
+        }
+        return max(0.006, displayFloor, period * 0.50)
+    }
+
     private func tick(_ link: CADisplayLink) {
         guard link === displayLink else { return }
         if let pending = lateLatch {
@@ -735,7 +760,7 @@ final class Session: NSObject {
 
         let snapshot = store.snapshot()
         if snapshot.generation != pacerGeneration {
-            pacer.reset()
+            resetPacer()
             pacerGeneration = snapshot.generation
         }
         let frames = snapshot.frames
@@ -750,8 +775,11 @@ final class Session: NSObject {
         pacer.updateDelay(interval: period,
                           readyLatency: cadence.readyLatency, now: CACurrentMediaTime(), target: target,
                           refresh: target - link.timestamp, times: times)
+        setNativePassthrough(options.multiplier != 1 && pacer.isNativePassthrough)
         if engine == .neural, options.content == .games {
-            capture?.setNeuralDeadlineBudget(min(0.018, max(0.006, period * 0.50)))
+            // Uneven low-FPS games can have short gaps within a much slower source cadence.
+            let budgetPeriod = max(period, cadence.interval)
+            capture?.setNeuralDeadlineBudget(Self.neuralDeadlineBudget(period: budgetPeriod, maxFPS: effectiveDisplayFPS))
         }
         let r = target - pacer.delay
         guard let decision = pacer.decide(times: times, contentTime: r) else { return }
@@ -808,7 +836,7 @@ final class Session: NSObject {
         }
         let snapshot = store.snapshot()
         if snapshot.generation != pacerGeneration {
-            pacer.reset()
+            resetPacer()
             pacerGeneration = snapshot.generation
         }
         let canDrawFallback = snapshot.generation == pending.generation
@@ -1349,7 +1377,7 @@ final class Session: NSObject {
     private func setDisplayFPS(_ fps: Int) {
         guard effectiveDisplayFPS != fps else { return }
         effectiveDisplayFPS = fps
-        pacer.reset()
+        resetPacer()
         updateDisplayLinkRate()
     }
 

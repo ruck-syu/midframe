@@ -79,4 +79,34 @@ final class Wave7Tests: XCTestCase {
             XCTAssertEqual(reloaded.renderScale, .performance)
         }
     }
+
+    func testAppModelNormalizesLegacyClassicEngineInGUIPreferences() async throws {
+        try await MainActor.run {
+            let suite = "Wave7Tests.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let app = "com.example.player"
+            let legacyProfile = Data(#"{"content":"video","mode":2,"engine":"classic","halfResolution":true}"#.utf8)
+            let decoder = JSONDecoder()
+            let profile = try decoder.decode(AppProfile.self, from: legacyProfile)
+            XCTAssertEqual(profile.engine, .classic)
+            defaults.set("classic", forKey: "engine")
+            defaults.set(app, forKey: "selectedApp")
+            defaults.set(try JSONEncoder().encode([app: profile]), forKey: "appProfiles")
+
+            let model = AppModel(defaults: defaults)
+            XCTAssertEqual(model.engine, .neural)
+            XCTAssertEqual(model.renderScale, .half)
+
+            model.perAppProfilesEnabled = false
+            XCTAssertEqual(model.engine, .neural)
+            model.perAppProfilesEnabled = true
+            model.renderScale = .performance
+
+            XCTAssertEqual(defaults.string(forKey: "engine"), "neural")
+            let savedData = try XCTUnwrap(defaults.data(forKey: "appProfiles"))
+            let savedProfiles = try decoder.decode([String: AppProfile].self, from: savedData)
+            XCTAssertEqual(savedProfiles[app]?.engine, .neural)
+        }
+    }
 }
