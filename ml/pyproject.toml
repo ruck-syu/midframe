@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "MidNet: a small frame-interpolation network for Midframe, distilled from RIFE"
 readme = "README.md"
 authors = [
-    { name = "ruck-syu", email = "vishal.shekhar104@gmail.com" }
+    { name = "ruck-syu" }
 ]
 requires-python = ">=3.12"
 dependencies = [

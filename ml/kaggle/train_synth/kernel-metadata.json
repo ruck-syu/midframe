@@ -1,5 +1,5 @@
 {
-  "id": "dedruck/midframe-train-synth",
+  "id": "<KAGGLE_USER>/midframe-train-synth",
   "title": "midframe-train-synth",
   "code_file": "midframe_train_synth.py",
   "language": "python",
@@ -9,8 +9,8 @@
   "enable_tpu": "false",
   "enable_internet": "false",
   "machine_shape": "NvidiaTeslaT4",
-  "dataset_sources": ["dedruck/midframe-ml-code", "dedruck/midframe-ckpt", "dedruck/midframe-ckpt-synth"],
+  "dataset_sources": ["<KAGGLE_USER>/midframe-ml-code", "<KAGGLE_USER>/midframe-ckpt", "<KAGGLE_USER>/midframe-ckpt-synth"],
   "competition_sources": [],
-  "kernel_sources": ["dedruck/midframe-prep"],
+  "kernel_sources": ["<KAGGLE_USER>/midframe-prep"],
   "model_sources": []
 }

@@ -103,6 +103,9 @@ final class TelemetryModel: ObservableObject {
 /// State behind the settings window and menu bar item.
 @MainActor
 final class AppModel: ObservableObject {
+    let updater = AppUpdater()
+    @Published var settingsTab: SettingsView.Tab = .general
+
     enum TargetKind: String, CaseIterable, Identifiable {
         case app, display
         var id: String { rawValue }
@@ -155,6 +158,7 @@ final class AppModel: ObservableObject {
 
     private static let autoStartAppsDefaultsKey = "midframe.autoStartApps"
     private static let keepANEWarmDefaultsKey = "midframe.keepANEWarm"
+    private static let developerToolsDefaultsKey = "midframe.developerToolsEnabled"
     private static let dumpShortcutDefaultsKey = "midframe.shortcut.dump"
     private static let renderScaleDefaultsKey = "midframe.renderScale"
     static let defaultDumpDirectory: URL = {
@@ -182,6 +186,8 @@ final class AppModel: ObservableObject {
     private var lastTelemetryPublish: ContinuousClock.Instant?
     private var copyFeedbackTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
+    private var screenParametersObserver: NSObjectProtocol?
+    private var hasRequestedScreenCapture = false
     private var autoAttachObservers: [NSObjectProtocol] = []
     private var autoStartPollTimer: Timer?
     private var handledAutoStartPIDs = AutoStartPIDTracker()
@@ -266,9 +272,14 @@ final class AppModel: ObservableObject {
         }
     }
     @Published private(set) var launchAtLogin = false
+    @Published private(set) var launchAtLoginRequiresApproval = false
     @Published private(set) var launchAtLoginStatusNote: String?
     @Published var hdrMode: HDRMode = .auto {
-        didSet { defaults.set(hdrMode.rawValue, forKey: "midframe.hdrMode") }
+        didSet {
+            guard oldValue != hdrMode else { return }
+            defaults.set(hdrMode.rawValue, forKey: "midframe.hdrMode")
+            scheduleRestart()
+        }
     }
     @Published var showHUD: Bool {
         didSet { defaults.set(showHUD, forKey: "showHUD"); session?.setHUDVisible(showHUD) }
@@ -285,17 +296,19 @@ final class AppModel: ObservableObject {
             session?.setHUDCorner(hudCorner)
         }
     }
+    @Published var developerToolsEnabled: Bool = false {
+        didSet {
+            guard oldValue != developerToolsEnabled else { return }
+            defaults.set(developerToolsEnabled, forKey: Self.developerToolsDefaultsKey)
+            if !developerToolsEnabled && debugView != .off {
+                debugView = .off
+            }
+        }
+    }
     @Published var debugView: DebugView = .off {
         didSet {
             guard oldValue != debugView else { return }
             session?.setDebugView(debugView)
-        }
-    }
-    var showFlow: Bool {
-        get { debugView != .off }
-        set {
-            guard newValue != showFlow else { return }
-            debugView = newValue ? .flow : .off
         }
     }
     @Published var keepANEWarm: Bool = false {
@@ -373,7 +386,7 @@ final class AppModel: ObservableObject {
         self.defaults = defaults
         targetKind = TargetKind(rawValue: defaults.string(forKey: "targetKind") ?? "") ?? .app
         selectedApp = defaults.string(forKey: "selectedApp") ?? ""
-        selectedDisplay = CGDirectDisplayID(defaults.integer(forKey: "selectedDisplay"))
+        selectedDisplay = UInt32(exactly: defaults.integer(forKey: "selectedDisplay")) ?? 0
         let defaultProfile = AppProfile(
             content: ContentType(rawValue: defaults.string(forKey: "content") ?? "") ?? .games,
             mode: Mode(rawValue: defaults.integer(forKey: "mode")) ?? .auto,
@@ -419,6 +432,7 @@ final class AppModel: ObservableObject {
         hdrMode = defaults.string(forKey: "midframe.hdrMode").flatMap(HDRMode.init(rawValue:)) ?? .auto
         hudStyle = HUDStyle(rawValue: defaults.string(forKey: "hudStyle") ?? "") ?? .compact
         hudCorner = HUDCorner(rawValue: defaults.string(forKey: "hudCorner") ?? "") ?? .topLeft
+        developerToolsEnabled = defaults.bool(forKey: Self.developerToolsDefaultsKey)
         keepANEWarm = defaults.bool(forKey: Self.keepANEWarmDefaultsKey)
         if savedAutoStartApps == nil { saveAutoStartKeys() }
         if startStopShortcut == toggleHUDShortcut {
@@ -433,11 +447,19 @@ final class AppModel: ObservableObject {
         refreshLaunchAtLoginStatus()
 
         // Refresh rates and arrangement shown in the display list change with System Settings.
-        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
-                                               object: nil, queue: .main) { [weak self] _ in
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
             MainActor.assumeIsolated {
                 _ = Task { await self?.refreshTargets() }
             }
+        }
+    }
+
+    isolated deinit {
+        if let screenParametersObserver {
+            NotificationCenter.default.removeObserver(screenParametersObserver)
         }
     }
 
@@ -473,11 +495,13 @@ final class AppModel: ObservableObject {
     func refreshLaunchAtLoginStatus() {
         guard canSetLaunchAtLogin else {
             launchAtLogin = false
+            launchAtLoginRequiresApproval = false
             launchAtLoginStatusNote = "Launch at Login is available when you run Midframe.app."
             return
         }
         let serviceStatus = SMAppService.mainApp.status
         launchAtLogin = serviceStatus == .enabled || serviceStatus == .requiresApproval
+        launchAtLoginRequiresApproval = serviceStatus == .requiresApproval
         switch serviceStatus {
         case .enabled, .notRegistered:
             launchAtLoginStatusNote = nil
@@ -557,6 +581,12 @@ final class AppModel: ObservableObject {
     private func profileSettingsDidChange() {
         guard !applyingProfile else { return }
         let profile = currentProfile
+        defaultProfile = profile
+        defaults.set(profile.content.rawValue, forKey: "content")
+        defaults.set(profile.mode.rawValue, forKey: "mode")
+        defaults.set(profile.engine.rawValue, forKey: "engine")
+        defaults.set(profile.halfResolution, forKey: "halfResolution")
+        defaults.set(profile.renderScale?.rawValue, forKey: Self.renderScaleDefaultsKey)
         let key = runningTarget == nil ? currentProfileKey : runningProfileKey
         if perAppProfilesEnabled, let key {
             var savedProfile = profile
@@ -565,12 +595,6 @@ final class AppModel: ObservableObject {
             saveProfiles()
         }
         hasSavedProfileForCurrentTarget = perAppProfilesEnabled && currentProfileKey.flatMap { appProfiles[$0] } != nil
-        defaultProfile = profile
-        defaults.set(profile.content.rawValue, forKey: "content")
-        defaults.set(profile.mode.rawValue, forKey: "mode")
-        defaults.set(profile.engine.rawValue, forKey: "engine")
-        defaults.set(profile.halfResolution, forKey: "halfResolution")
-        defaults.set(profile.renderScale?.rawValue, forKey: Self.renderScaleDefaultsKey)
         scheduleRestart()
     }
 
@@ -591,10 +615,30 @@ final class AppModel: ObservableObject {
         return keys
     }
 
+    private var autoStartNeedsWindowsProgram: Bool {
+        autoStartKeys.contains { key in
+            guard key.hasPrefix("name:") else { return false }
+            let lower = key.lowercased()
+            return lower.hasSuffix(".exe") || lower.contains("\\") || lower.contains("/")
+        }
+    }
+
+    private func shouldInspectWindowsProgram(for app: NSRunningApplication?) -> Bool {
+        guard let bundleID = app?.bundleIdentifier, !bundleID.isEmpty else {
+            return true
+        }
+        let lower = bundleID.lowercased()
+        if lower.contains("wine") || lower.contains("crossover") || lower.contains("whisky") || lower.contains("portingkit") {
+            return true
+        }
+        return autoStartNeedsWindowsProgram
+    }
+
     private func autoStartKeys(forPID pid: pid_t, app: NSRunningApplication?, ownerName: String? = nil) -> [String] {
-        Self.autoStartCandidateKeys(bundleIdentifier: app?.bundleIdentifier,
-                                    localizedName: app?.localizedName ?? ownerName,
-                                    windowsProgram: Targeting.windowsProgram(pid))
+        let windowsProgram = shouldInspectWindowsProgram(for: app) ? Targeting.windowsProgram(pid) : nil
+        return Self.autoStartCandidateKeys(bundleIdentifier: app?.bundleIdentifier,
+                                           localizedName: app?.localizedName ?? ownerName,
+                                           windowsProgram: windowsProgram)
     }
 
     func startAutoAttachMonitoring() {
@@ -718,7 +762,7 @@ final class AppModel: ObservableObject {
     }
 
     private func pollAutoStartWindows() {
-        guard shouldDiscoverAutoStart else { return }
+        guard shouldDiscoverAutoStart, !needsPermission else { return }
         handledAutoStartPIDs.prune(isAlive: Self.isProcessAlive)
         for (pid, name) in autoStartWindowOwners() {
             let app = NSRunningApplication(processIdentifier: pid)
@@ -993,17 +1037,49 @@ final class AppModel: ObservableObject {
                 selectedDisplay = displays.first?.displayID ?? 0
             }
         } catch {
-            reportPermissionRequired()
+            if let fgError = error as? FGError, fgError.isPermission {
+                reportPermissionRequired()
+            } else if !running {
+                let message = (error as? FGError)?.description.components(separatedBy: ";").first
+                    ?? error.localizedDescription
+                updateStatus(.error, message)
+            }
         }
         return windows
     }
 
+    func openScreenRecordingSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     func requestPermission() {
-        // First time: registers Midframe and shows the system prompt. If it was already answered,
-        // macOS won't prompt again, so open the right System Settings pane instead.
-        if !CGRequestScreenCaptureAccess() {
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                NSWorkspace.shared.open(url)
+        // First click: register Midframe and show the system prompt without popping System Settings on top.
+        if !hasRequestedScreenCapture {
+            hasRequestedScreenCapture = true
+            if CGRequestScreenCaptureAccess() {
+                Task { await refreshTargets() }
+            }
+            return
+        }
+        if CGRequestScreenCaptureAccess() {
+            Task { await refreshTargets() }
+            return
+        }
+        openScreenRecordingSettings()
+    }
+
+    func relaunchApp() {
+        Task {
+            await stop()
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.createsNewApplicationInstance = true
+            do {
+                _ = try await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)
+                NSApp.terminate(nil)
+            } catch {
+                updateStatus(.error, "Couldn’t relaunch Midframe: \(error.localizedDescription)")
             }
         }
     }
@@ -1141,7 +1217,12 @@ final class AppModel: ObservableObject {
                 self.session = nil
                 self.sessionGeneration &+= 1
                 self.pendingRestart = false
-                self.finishSession(reason == nil ? .idle : .error, status: reason ?? "Stopped")
+                if reason != nil && !CGPreflightScreenCaptureAccess() {
+                    self.needsPermission = true
+                    self.finishSession(.permission, status: "Screen Recording permission is required")
+                } else {
+                    self.finishSession(reason == nil ? .idle : .error, status: reason ?? "Stopped")
+                }
             }
             session = s
             do {

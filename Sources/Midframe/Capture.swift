@@ -65,9 +65,17 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var inFlightInferences = 0
     private var inferenceBusy: Bool { inFlightInferences > 0 }
     /// Called (on an arbitrary queue) if the stream stops by itself.
-    var onError: ((Error) -> Void)?
+    private var errorHandler: ((Error) -> Void)?
+    var onError: ((Error) -> Void)? {
+        get { stateLock.withLock { errorHandler } }
+        set { stateLock.withLock { errorHandler = newValue } }
+    }
     /// Called on the capture queue when a failed update restores the previous pixel formats.
-    var onFormatUpdateFailed: ((_ appliedHDR: Bool, _ appliedNV12: Bool) -> Void)?
+    private var formatUpdateFailedHandler: ((_ appliedHDR: Bool, _ appliedNV12: Bool) -> Void)?
+    var onFormatUpdateFailed: ((_ appliedHDR: Bool, _ appliedNV12: Bool) -> Void)? {
+        get { stateLock.withLock { formatUpdateFailedHandler } }
+        set { stateLock.withLock { formatUpdateFailedHandler = newValue } }
+    }
     /// Called on the queue that publishes a distinct frame.
     private var newFrameHandler: (() -> Void)?
     var onNewFrame: (() -> Void)? {

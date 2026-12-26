@@ -1173,7 +1173,10 @@ final class Renderer {
             releaseRenderSlot()
             return false
         }
-        encode(job, into: drawable.texture, cmd: cmd, debugFlow: debugFlow, debugMode: debugMode)
+        guard encode(job, into: drawable.texture, cmd: cmd, debugFlow: debugFlow, debugMode: debugMode) else {
+            releaseRenderSlot()
+            return false
+        }
         if let targetTime, let stats {
             drawable.addPresentedHandler { d in
                 if d.presentedTime > 0 { stats.recordPresented(offset: d.presentedTime - targetTime) }
@@ -1211,8 +1214,9 @@ final class Renderer {
         }
     }
 
+    @discardableResult
     func encode(_ job: Job, into target: MTLTexture, cmd: MTLCommandBuffer, debugFlow: Bool = false,
-                debugMode: Int32? = nil, useFastPass: Bool = true) {
+                debugMode: Int32? = nil, useFastPass: Bool = true) -> Bool {
         let debug = debugMode ?? (debugFlow ? DebugView.flow : .off).mode
         let content = self.content
         let lowOverhead: Int32 = content == .games && lowOverheadGamesWarp ? 1 : 0
@@ -1235,7 +1239,7 @@ final class Renderer {
             }
         }
         let useStencil = pass.stencilAttachment?.texture != nil
-        guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return false }
         enc.setFragmentSamplerState(sampler, index: 0)
 
         let pipeline: MTLRenderPipelineState
@@ -1322,6 +1326,7 @@ final class Renderer {
         enc.setRenderPipelineState(pipeline)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
+        return true
     }
 
     func makeCommandBuffer() -> MTLCommandBuffer? { queue.makeCommandBuffer() }

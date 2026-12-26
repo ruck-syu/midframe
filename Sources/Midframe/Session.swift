@@ -91,6 +91,7 @@ final class Session: NSObject {
 
     private var pointPixelScale: CGFloat = 2
     private var displayLink: CADisplayLink?
+    private var displayLinkScreenID: CGDirectDisplayID?
     private final class DisplayLinkTarget: NSObject {
         private weak var session: Session?
 
@@ -142,7 +143,10 @@ final class Session: NSObject {
     private var lastShownIndex: UInt64 = 0
     private var lastJob = ""
     private var ended = false
+    private var isSleeping = false
     private var spaceObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
     private var engine: Engine
     private var engineNote = ""
@@ -217,10 +221,16 @@ final class Session: NSObject {
     deinit {
         pendingHDRRendererTask?.cancel()
         powerMonitor?.stop()
+        lateLatch?.timeout.cancel()
+        refreshWork?.cancel()
+        displaySpaceRefresh?.cancel()
+        for timeout in dumpTimeouts.values { timeout.cancel() }
         displayLink?.invalidate()
         trackTimer?.invalidate()
         hudTimer?.invalidate()
         if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
+        if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
     }
 
@@ -397,9 +407,60 @@ final class Session: NSObject {
             forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.spaceChanged() }
         }
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleWillSleep() }
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleDidWake() }
+        }
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateDisplayConfiguration() }
+        }
+    }
+
+    private func handleWillSleep() {
+        guard !ended else { return }
+        isSleeping = true
+        cancelLateLatch()
+        displayLink?.isPaused = true
+        refreshWork?.cancel()
+        refreshWork = nil
+        refreshIsResumeFallback = false
+        displaySpaceRefresh?.cancel()
+        displaySpaceRefresh = nil
+        capture?.setPaused(true)
+        resetPresentation()
+    }
+
+    private func handleDidWake() {
+        guard !ended else { return }
+        isSleeping = false
+        switch target {
+        case .window(let w):
+            if !pipelinePaused {
+                awaitingFreshFrame = true
+                capture?.setPaused(false)
+                resetTimeline()
+                installDisplayLink(on: currentScreen())
+                scheduleRefresh(after: 0.5)
+            }
+            trackWindow(w.windowID)
+        case .display(let display, _):
+            guard let screen = Targeting.screen(for: display) else {
+                Task { await self.end("Target display was disconnected") }
+                return
+            }
+            capture?.setPaused(false)
+            awaitingFreshFrame = true
+            displaySpaceSettling = true
+            suppressInterpolationUntil = CACurrentMediaTime() + 0.50
+            resetTimeline()
+            updateDisplayConfiguration()
+            installDisplayLink(on: screen)
+            scheduleDisplaySpaceRefresh(after: 0.5)
         }
     }
 
@@ -418,7 +479,11 @@ final class Session: NSObject {
             setPipelinePaused(true)
             scheduleRefresh()
             trackWindow(w.windowID)
-        case .display(_, let screen):
+        case .display(let display, _):
+            guard let screen = Targeting.screen(for: display) else {
+                Task { await self.end("Target display was disconnected") }
+                return
+            }
             hideOverlay()
             awaitingFreshFrame = true
             displaySpaceSettling = true
@@ -559,6 +624,8 @@ final class Session: NSObject {
             capture.resize(to: CGSize(width: frame.width * pointPixelScale, height: frame.height * pointPixelScale))
             capture.crop = crop
             try await capture.restart(filter: filter)
+        } catch let error as FGError where error.isPermission {
+            await end(error.localizedDescription)
         } catch {
             fputs("warning: could not restart capture: \(error.localizedDescription)\n", stderr)
             scheduleRefresh(after: 2)
@@ -609,14 +676,26 @@ final class Session: NSObject {
         displayLink?.invalidate()
         displayLink = nil
         capture?.onNewFrame = nil
+        capture?.onError = nil
+        capture?.onFormatUpdateFailed = nil
         trackTimer?.invalidate()
         refreshWork?.cancel()
+        refreshWork = nil
+        refreshIsResumeFallback = false
         displaySpaceRefresh?.cancel()
         displaySpaceRefresh = nil
         hudTimer?.invalidate()
         if let spaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
             self.spaceObserver = nil
+        }
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+            self.sleepObserver = nil
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
         }
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
@@ -734,7 +813,7 @@ final class Session: NSObject {
             cancelLateLatch()
             recordUndrawnHold(frame: pending.fallback, period: pending.period)
         }
-        guard !pipelinePaused, !displayLinkIdle, !displaySpaceSettling, !ended else { return }
+        guard !isSleeping, !pipelinePaused, !displayLinkIdle, !displaySpaceSettling, !ended else { return }
         let target = link.targetTimestamp
 
         let awaitingDisplayFrame = awaitingFreshFrame && displayFilter != nil
@@ -1013,7 +1092,7 @@ final class Session: NSObject {
     }
 
     private func updatePipelineScheduling() {
-        displayLink?.isPaused = pipelinePaused || displayLinkIdle
+        displayLink?.isPaused = isSleeping || pipelinePaused || displayLinkIdle
         updateTrackingRate()
     }
 
@@ -1022,10 +1101,12 @@ final class Session: NSObject {
         displayLink?.invalidate()
         let target = DisplayLinkTarget(session: self)
         let selector = #selector(DisplayLinkTarget.tick(_:))
-        let link = screen?.displayLink(target: target, selector: selector)
+        let resolvedScreen = screen ?? currentScreen()
+        displayLinkScreenID = Self.screenID(for: resolvedScreen)
+        let link = resolvedScreen?.displayLink(target: target, selector: selector)
             ?? window.metalView.displayLink(target: target, selector: selector)
         displayLink = link
-        link.isPaused = pipelinePaused || displayLinkIdle
+        link.isPaused = isSleeping || pipelinePaused || displayLinkIdle
         updateDisplayLinkRate()
         link.add(to: .main, forMode: .common)
     }
@@ -1137,7 +1218,7 @@ final class Session: NSObject {
     private func currentScreen() -> NSScreen? {
         switch target {
         case .window: return window.screen ?? NSScreen.screens.first { $0.frame.intersects(window.frame) }
-        case .display(let display, let fallbackScreen): return Targeting.screen(for: display) ?? fallbackScreen
+        case .display(let display, _): return Targeting.screen(for: display)
         }
     }
 
@@ -1165,11 +1246,42 @@ final class Session: NSObject {
         guard !ended else { return }
         guard let screen = currentScreen(), let screenID = Self.screenID(for: screen) else {
             cancelPendingHDRSwitch()
+            if case .display = target {
+                Task { await self.end("Target display was disconnected") }
+            }
             return
         }
         let screenChanged = currentScreenID != nil && currentScreenID != screenID
         currentScreenID = screenID
         if screenChanged { failedHDRAutoTarget = nil }
+        if case .display = target {
+            let frame = screen.frame
+            let sizeChanged = frame.size != window.frame.size
+            if frame != window.frame {
+                setOverlayFrame(frame)
+            }
+            let expectedScale = screen.backingScaleFactor * CGFloat(options.renderScale)
+            let scaleChanged = abs(expectedScale - pointPixelScale) > 1e-3
+            if scaleChanged { pointPixelScale = expectedScale }
+            if sizeChanged || scaleChanged {
+                capture?.resize(to: CGSize(width: frame.width * pointPixelScale,
+                                           height: frame.height * pointPixelScale))
+                resetTimeline()
+            }
+            if screenChanged || sizeChanged || displayLinkScreenID != screenID {
+                installDisplayLink(on: screen)
+            }
+        } else if case .window = target {
+            let hz = screen.maximumFramesPerSecond
+            let rateChanged = hz > 0 && hz != maxFPS
+            if screenChanged || rateChanged || displayLinkScreenID != screenID {
+                if rateChanged {
+                    maxFPS = hz
+                    resetCaptureFPS()
+                }
+                installDisplayLink(on: screen)
+            }
+        }
         guard options.hdrMode == .auto else { return }
         let desired = OverlayWindow.screenSupportsHDR(screen, currentlyHDR: useHDR)
         guard desired != useHDR else {
@@ -1249,9 +1361,13 @@ final class Session: NSObject {
     /// Follow refresh-rate changes (System Settings → Displays, or the overlay moving to another
     /// monitor): the display link's range and the capture rate are both set from it.
     private func updateRefreshRate() {
-        if let hz = currentScreen()?.maximumFramesPerSecond, hz > 0, hz != maxFPS {
-            maxFPS = hz
+        guard !ended else { return }
+        if let screen = currentScreen(), screen.maximumFramesPerSecond > 0, screen.maximumFramesPerSecond != maxFPS {
+            maxFPS = screen.maximumFramesPerSecond
             resetCaptureFPS()
+            if case .window = target {
+                installDisplayLink(on: screen)
+            }
         }
         updateDisplayConfiguration(pollHDR: true)
     }

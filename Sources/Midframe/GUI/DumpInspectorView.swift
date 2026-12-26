@@ -241,7 +241,11 @@ struct DumpInspectorView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
                     Picker("View", selection: $mode) {
-                        ForEach(Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        ForEach(Mode.allCases, id: \.self) { candidate in
+                            Text(candidate.rawValue)
+                                .tag(candidate)
+                                .disabled(candidate.imageURLs(for: dump).isEmpty)
+                        }
                     }
                     .fixedSize()
 
@@ -410,18 +414,23 @@ struct DumpInspectorView: View {
     }
 
     private func delete(_ dump: FrameDumpEntry) {
-        let neighbor = dumps.firstIndex { $0.id == dump.id }.flatMap { index in
+        let url = dump.id
+        let neighbor = dumps.firstIndex { $0.id == url }.flatMap { index in
             let next = index + 1
             if dumps.indices.contains(next) { return dumps[next].id }
             return index > 0 ? dumps[index - 1].id : nil
         }
-        do {
-            try FileManager.default.trashItem(at: dump.id, resultingItemURL: nil)
-            onDelete(dump.id)
-            refresh(selecting: neighbor)
-        } catch {
-            deletionError = error.localizedDescription
-            refresh(selecting: selection)
+        Task { @MainActor in
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                }.value
+                onDelete(url)
+                refresh(selecting: neighbor)
+            } catch {
+                deletionError = error.localizedDescription
+                refresh(selecting: selection)
+            }
         }
     }
 }

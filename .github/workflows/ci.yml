@@ -15,6 +15,7 @@ concurrency:
 jobs:
   swift:
     runs-on: macos-26
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Identify Swift toolchain
@@ -31,12 +32,36 @@ jobs:
           key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.version_hash }}-${{ hashFiles('Package.swift') }}
       - run: swift build
       - run: swift test
-      - run: swift build -c release
       - name: Package app (ad-hoc)
         env:
           SIGN_IDENTITY: "-"
+          MIDFRAME_RELEASE_REPO: "ruck-syu/midframe"
         run: |
           ./scripts/build-app.sh
+          ./scripts/release.sh --check-package
           build/Midframe.app/Contents/MacOS/Midframe --help
           test -d build/Midframe.app/Contents/Resources/MidNet.mlmodelc
+          test -d build/Midframe.app/Contents/Resources/MidNet-anime.mlmodelc
+          test -d build/Midframe.app/Contents/Resources/MidNet-game.mlmodelc
+          TMP_EXTRACT="$(mktemp -d)"
+          trap 'rm -rf "$TMP_EXTRACT"' EXIT
+          /usr/bin/tar -xf build/Midframe-*.zip -C "$TMP_EXTRACT" Midframe.app
+          codesign --verify --deep --strict "$TMP_EXTRACT/Midframe.app"
       # Midframe selftest requires a GPU-equipped macOS host and is verified locally.
+
+  website:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build

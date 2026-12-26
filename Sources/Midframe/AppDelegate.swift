@@ -39,7 +39,10 @@ final class CLIAppDelegate: NSObject, NSApplicationDelegate {
 
     private func installStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.title = "MF"
+        if let button = item.button {
+            button.image = StatusIcon.running
+            button.toolTip = "Midframe"
+        }
         let menu = NSMenu()
         let hud = NSMenuItem(title: "Toggle HUD", action: #selector(toggleHUD), keyEquivalent: "h")
         hud.target = self

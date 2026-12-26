@@ -40,12 +40,14 @@ final class ChangeDetector {
         if (gid.x < mask.get_width() && gid.y < mask.get_height()) {
             uint2 base = gid * 8;
             uint w = a.get_width(), h = a.get_height();
-            for (uint y = 0; y < 8 && c == 0; y += 2)
-                for (uint x = 0; x < 8; x += 2) {
-                    uint2 p = min(base + uint2(x, y), uint2(w - 1, h - 1));
-                    float3 d = abs(a.read(p).rgb - b.read(p).rgb);
-                    if (max3(d.x, d.y, d.z) > (2.0 / 255.0)) { c = 1; break; }
-                }
+            if (w > 0 && h > 0) {
+                for (uint y = 0; y < 8 && c == 0; y += 2)
+                    for (uint x = 0; x < 8; x += 2) {
+                        uint2 p = min(base + uint2(x, y), uint2(w - 1, h - 1));
+                        float3 d = abs(a.read(p).rgb - b.read(p).rgb);
+                        if (max3(d.x, d.y, d.z) > (2.0 / 255.0)) { c = 1; break; }
+                    }
+            }
             mask.write(half4(half(c)), gid);
         }
         uint s = simd_sum(c);
@@ -61,10 +63,14 @@ final class ChangeDetector {
                                   texture2d<half, access::write> mask [[texture(2)]],
                                   device atomic_uint* changed [[buffer(0)]],
                                   uint2 gid [[thread_position_in_grid]]) {
+        uint outWidth = mask.get_width() * 4, outHeight = mask.get_height();
+        if (gid.x >= outWidth || gid.y >= outHeight) return;
+        uint w = a.get_width(), h = a.get_height();
+        if (w == 0 || h == 0) return;
         uint column = gid.x % 4;
         uint2 block = uint2(gid.x / 4, gid.y);
         uint2 base = block * 8 + uint2(column * 2, 0);
-        uint2 limit = uint2(a.get_width() - 1, a.get_height() - 1);
+        uint2 limit = uint2(w - 1, h - 1);
         uint c = 0;
         for (uint y = 0; y < 8 && c == 0; y += 2) {
             uint2 p = min(base + uint2(0, y), limit);
@@ -97,12 +103,15 @@ final class ChangeDetector {
         uint c = 0;
         if (gid.x < mask.get_width() && gid.y < mask.get_height()) {
             uint2 base = gid * 8;
-            uint2 limit = uint2(a.get_width() - 1, a.get_height() - 1);
-            for (uint y = 0; y < 8 && c == 0; y += 2)
-                for (uint x = 0; x < 8; x += 2) {
-                    uint2 p = min(base + uint2(x, y), limit);
-                    if (hdr_pixel_changed(a.read(p).rgb, b.read(p).rgb)) { c = 1; break; }
-                }
+            uint w = a.get_width(), h = a.get_height();
+            if (w > 0 && h > 0) {
+                uint2 limit = uint2(w - 1, h - 1);
+                for (uint y = 0; y < 8 && c == 0; y += 2)
+                    for (uint x = 0; x < 8; x += 2) {
+                        uint2 p = min(base + uint2(x, y), limit);
+                        if (hdr_pixel_changed(a.read(p).rgb, b.read(p).rgb)) { c = 1; break; }
+                    }
+            }
             mask.write(half4(half(c)), gid);
         }
         uint s = simd_sum(c);
@@ -116,10 +125,14 @@ final class ChangeDetector {
                                       texture2d<half, access::write> mask [[texture(2)]],
                                       device atomic_uint* changed [[buffer(0)]],
                                       uint2 gid [[thread_position_in_grid]]) {
+        uint outWidth = mask.get_width() * 4, outHeight = mask.get_height();
+        if (gid.x >= outWidth || gid.y >= outHeight) return;
+        uint w = a.get_width(), h = a.get_height();
+        if (w == 0 || h == 0) return;
         uint column = gid.x % 4;
         uint2 block = uint2(gid.x / 4, gid.y);
         uint2 base = block * 8 + uint2(column * 2, 0);
-        uint2 limit = uint2(a.get_width() - 1, a.get_height() - 1);
+        uint2 limit = uint2(w - 1, h - 1);
         uint c = 0;
         for (uint y = 0; y < 8 && c == 0; y += 2) {
             uint2 p = min(base + uint2(0, y), limit);
@@ -135,8 +148,10 @@ final class ChangeDetector {
 
     inline bool nv12_luma_changed(texture2d<float, access::read> a, texture2d<float, access::read> b,
                                   uint2 block, uint column) {
+        uint w = a.get_width(), h = a.get_height();
+        if (w == 0 || h == 0) return false;
         uint2 base = block * 8 + uint2(column * 2, 0);
-        uint2 limit = uint2(a.get_width() - 1, a.get_height() - 1);
+        uint2 limit = uint2(w - 1, h - 1);
         for (uint y = 0; y < 8; y += 2) {
             uint2 p = min(base + uint2(0, y), limit);
             if (abs(a.read(p).r - b.read(p).r) > (2.0 / 255.0)) return true;
@@ -146,7 +161,9 @@ final class ChangeDetector {
 
     inline bool nv12_chroma_changed(texture2d<float, access::read> a, texture2d<float, access::read> b,
                                     uint2 block, uint column) {
-        uint2 limit = uint2(a.get_width() - 1, a.get_height() - 1);
+        uint w = a.get_width(), h = a.get_height();
+        if (w == 0 || h == 0) return false;
+        uint2 limit = uint2(w - 1, h - 1);
         uint2 p = min(block * 4 + uint2(column % 2, column / 2) * 2, limit);
         float2 d = abs(a.read(p).rg - b.read(p).rg);
         return max(d.x, d.y) > (1.0 / 255.0);
@@ -159,6 +176,8 @@ final class ChangeDetector {
                              texture2d<float, access::read> cbcrB [[texture(4)]],
                              device atomic_uint* changed [[buffer(0)]],
                              uint2 gid [[thread_position_in_grid]]) {
+        uint outWidth = mask.get_width() * 4, outHeight = mask.get_height();
+        if (gid.x >= outWidth || gid.y >= outHeight) return;
         uint column = gid.x % 4;
         uint2 block = uint2(gid.x / 4, gid.y);
         uint c = quad_or_flag(nv12_luma_changed(yA, yB, block, column));
@@ -178,6 +197,8 @@ final class ChangeDetector {
                                     texture2d<float, access::read> cbcrB [[texture(4)]],
                                     device atomic_uint* changed [[buffer(0)]],
                                     uint2 block [[thread_position_in_grid]]) {
+        uint outWidth = mask.get_width(), outHeight = mask.get_height();
+        if (block.x >= outWidth || block.y >= outHeight) return;
         uint c = 0;
         for (uint column = 0; column < 4 && c == 0; ++column) {
             c = nv12_luma_changed(yA, yB, block, column) || nv12_chroma_changed(cbcrA, cbcrB, block, column);
@@ -218,7 +239,8 @@ final class ChangeDetector {
     /// Blocks until the GPU finishes.
     func compare(_ a: MTLTexture, _ b: MTLTexture) -> (changedBlocks: Int, mask: MTLTexture?) {
         let isHDR = a.pixelFormat == .rgba16Float
-        guard a.width == b.width, a.height == b.height, isHDR == (b.pixelFormat == .rgba16Float) else {
+        guard a.width > 0, a.height > 0, a.width == b.width, a.height == b.height,
+              isHDR == (b.pixelFormat == .rgba16Float) else {
             return (Int.max, nil)
         }
         if isHDR {
@@ -229,8 +251,10 @@ final class ChangeDetector {
 
     func compareNV12(yA: MTLTexture, cbcrA: MTLTexture, yB: MTLTexture, cbcrB: MTLTexture)
         -> (changedBlocks: Int, mask: MTLTexture?) {
-        guard yA.width == yB.width, yA.height == yB.height,
-              cbcrA.width == cbcrB.width, cbcrA.height == cbcrB.height else { return (Int.max, nil) }
+        guard yA.width > 0, yA.height > 0, yA.width == yB.width, yA.height == yB.height,
+              cbcrA.width > 0, cbcrA.height > 0, cbcrA.width == cbcrB.width, cbcrA.height == cbcrB.height else {
+            return (Int.max, nil)
+        }
         return compare(yA, yB, chroma: (cbcrA, cbcrB), pipeline: nv12Pipeline, threadsPerBlock: nv12ThreadsPerBlock)
     }
 
@@ -238,7 +262,7 @@ final class ChangeDetector {
                          pipeline: MTLComputePipelineState, threadsPerBlock: Int)
         -> (changedBlocks: Int, mask: MTLTexture?) {
         let mw = (a.width + Self.block - 1) / Self.block, mh = (a.height + Self.block - 1) / Self.block
-        let mask = pool.make(mw, mh, .r8Unorm)
+        guard let mask = pool.make(mw, mh, .r8Unorm) else { return (Int.max, nil) }
         counter.contents().storeBytes(of: UInt32(0), as: UInt32.self)
         guard let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else {
             pool.recycle(mask); return (Int.max, nil)

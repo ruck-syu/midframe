@@ -31,7 +31,7 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>
-    <string>Midframe prototype</string>
+    <string>Copyright © 2026 Midframe Contributors</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Midframe captures the app or display you choose so it can generate in-between frames.</string>
 </dict>

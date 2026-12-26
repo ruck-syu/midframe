@@ -7,11 +7,12 @@
 # Writes Models/MidNet-<content>.mlpackage (Midframe uses it automatically for that content mode)
 # only if it beats the general model; sheets go to ml/runs/compare/ft_<content>/.
 set -euo pipefail
+KAGGLE_USER="${KAGGLE_USER:?Set KAGGLE_USER to your Kaggle username}"
 cd "$(dirname "$0")/.."
 CONTENT=${1:?content: anime, game or video}
 KG="uvx --from kaggle kaggle"
 OUT=runs/ft_$CONTENT; rm -rf "$OUT"; mkdir -p "$OUT"
-$KG kernels output dedruck/midframe-$CONTENT-tune -p "$OUT" --force >/dev/null
+$KG kernels output "$KAGGLE_USER/midframe-$CONTENT-tune" -p "$OUT" --force >/dev/null
 CK=$(find "$OUT" -name best.pt | head -1); [[ -n $CK ]] || { echo "no best.pt in the notebook output" >&2; exit 1; }
 grep val_psnr "$(dirname "$CK")/log.jsonl" | tail -3 || true
 uv run python -m midframe_ml.export --checkpoint "$CK" --out "exports/MidNet-$CONTENT.mlpackage" | grep -v Warn

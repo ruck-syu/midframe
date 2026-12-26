@@ -30,6 +30,8 @@ private final class FirstMouseHostingView<Content: View>: NSHostingView<Content>
 @MainActor
 final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let model = AppModel()
+    private let launchDate = Date()
+    private var quitInProgress = false
     private let menuPanel = MenuBarPanel()
     private var menuPanelMonitors: [Any] = []
     private var statusItem: NSStatusItem?
@@ -43,6 +45,8 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var cancellables: Set<AnyCancellable> = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // A previous update never confirmed a healthy launch: put the old version back and quit.
+        if model.updater.recoverAtLaunch() { return }
         let launchedAsLoginItem: Bool = {
             guard let event = NSAppleEventManager.shared().currentAppleEvent else { return false }
             return event.eventID == kAEOpenApplication
@@ -58,9 +62,12 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .store(in: &cancellables)
         Publishers.CombineLatest4(model.$startStopShortcut, model.$toggleHUDShortcut,
                                   model.$dumpShortcut, model.$isRecordingShortcut)
-            .sink { [weak self] startStop, toggleHUD, dump, recording in
+            .combineLatest(model.$developerToolsEnabled)
+            .sink { [weak self] shortcuts, developerToolsEnabled in
+                let (startStop, toggleHUD, dump, recording) = shortcuts
                 // Use the emitted values so recording releases the Carbon registrations immediately.
-                self?.syncHotKeys(startStop: startStop, toggleHUD: toggleHUD, dump: dump, recording: recording)
+                self?.syncHotKeys(startStop: startStop, toggleHUD: toggleHUD, dump: dump,
+                                  recording: recording, developerToolsEnabled: developerToolsEnabled)
             }
             .store(in: &cancellables)
         model.$hotkeyWarning
@@ -72,11 +79,34 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                           !self.model.isRecordingShortcut else { return }
                     self.syncHotKeys(startStop: self.model.startStopShortcut,
                                      toggleHUD: self.model.toggleHUDShortcut,
-                                     dump: self.model.dumpShortcut, recording: false)
+                                     dump: self.model.dumpShortcut, recording: false,
+                                     developerToolsEnabled: self.model.developerToolsEnabled)
                 }
             }
             .store(in: &cancellables)
         model.startAutoAttachMonitoring()
+        model.updater.relaunch = { [weak self] in
+            guard let self else { throw CancellationError() }
+            self.model.stopAutoAttachMonitoring()
+            await self.model.stop()
+            // Free the global shortcuts before the new instance registers them.
+            self.startStopHotKey = nil
+            self.toggleHUDHotKey = nil
+            self.dumpHotKey = nil
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.createsNewApplicationInstance = true
+            let app = try await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)
+            return { app.isTerminated }
+        }
+        // The update was abandoned or rolled back after `relaunch` stopped things.
+        model.updater.resume = { [weak self] in
+            guard let self else { return }
+            self.model.startAutoAttachMonitoring()
+            self.syncHotKeys(startStop: self.model.startStopShortcut, toggleHUD: self.model.toggleHUDShortcut,
+                             dump: self.model.dumpShortcut, recording: self.model.isRecordingShortcut,
+                             developerToolsEnabled: self.model.developerToolsEnabled)
+        }
+        model.updater.schedule(launch: true)
         if !launchedAsLoginItem { showSettings() }
     }
 
@@ -90,6 +120,10 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Only confirm an update once the process has stayed healthy for the required interval.
+        if Date().timeIntervalSince(launchDate) >= UpdateRecovery.healthyLaunch {
+            model.updater.confirmLaunch()
+        }
         model.stopAutoAttachMonitoring()
         closeMenuPanel()
         // Best effort; the capture stream stops with the process anyway.
@@ -99,7 +133,8 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Global shortcuts
 
-    private func syncHotKeys(startStop: KeyShortcut, toggleHUD: KeyShortcut?, dump: KeyShortcut?, recording: Bool) {
+    private func syncHotKeys(startStop: KeyShortcut, toggleHUD: KeyShortcut?, dump: KeyShortcut?,
+                             recording: Bool, developerToolsEnabled: Bool) {
         startStopHotKey = nil
         toggleHUDHotKey = nil
         dumpHotKey = nil
@@ -115,12 +150,18 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if startStopHotKey == nil { failures.append("Start / Stop (\(startStop.displayString))") }
 
         if let toggleHUD {
-            toggleHUDHotKey = HotKey(shortcut: toggleHUD) { [weak self] in self?.model.toggleHUD() }
+            toggleHUDHotKey = HotKey(shortcut: toggleHUD) { [weak self] in
+                guard let self, !self.model.isRecordingShortcut else { return }
+                self.model.toggleHUD()
+            }
             if toggleHUDHotKey == nil { failures.append("Toggle HUD (\(toggleHUD.displayString))") }
         }
 
-        if let dump {
-            dumpHotKey = HotKey(shortcut: dump) { [weak self] in self?.captureFrameDump() }
+        if developerToolsEnabled, let dump {
+            dumpHotKey = HotKey(shortcut: dump) { [weak self] in
+                guard let self, !self.model.isRecordingShortcut, self.model.developerToolsEnabled else { return }
+                self.captureFrameDump()
+            }
             if dumpHotKey == nil { failures.append("Capture frame dump (\(dump.displayString))") }
         }
 
@@ -131,7 +172,8 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 model.hotkeyWarning = nil
             }
         } else {
-            let warning = "Couldn’t register \(failures.joined(separator: " and ")). Choose a different shortcut in Settings."
+            let joined = ListFormatter.localizedString(byJoining: failures)
+            let warning = "Couldn’t register \(joined). Choose a different shortcut in Settings."
             registrationWarning = warning
             model.hotkeyWarning = warning
         }
@@ -169,12 +211,7 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func updateStatusItem(running: Bool, status: String) {
         guard let button = statusItem?.button else { return }
-        let name = running ? "square.stack.3d.forward.dottedline.fill" : "square.stack.3d.forward.dottedline"
-        let fallback = running ? "rectangle.stack.fill" : "rectangle.stack"
-        let image = NSImage(systemSymbolName: name, accessibilityDescription: "Midframe")
-            ?? NSImage(systemSymbolName: fallback, accessibilityDescription: "Midframe")
-        image?.isTemplate = true
-        button.image = image
+        button.image = running ? StatusIcon.running : StatusIcon.idle
         button.toolTip = "Midframe · \(status)"
     }
 
@@ -208,11 +245,18 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let right = max(left, visible.maxX - 8 - size.width)
         let x = min(max(buttonFrame.midX - size.width / 2, left), right)
         let top = min(buttonFrame.minY, visible.maxY) - 4
-        let frame = NSRect(x: x, y: top - size.height, width: size.width, height: size.height)
+        let y = max(visible.minY + 4, top - size.height)
+        let frame = NSRect(x: x, y: y, width: size.width, height: size.height)
         if menuPanel.frame != frame { menuPanel.setFrame(frame, display: true) }
     }
 
+    private func removeMenuPanelMonitors() {
+        menuPanelMonitors.forEach(NSEvent.removeMonitor)
+        menuPanelMonitors.removeAll()
+    }
+
     private func installMenuPanelMonitors() {
+        removeMenuPanelMonitors()
         let mouseEvents: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
         let global = NSEvent.addGlobalMonitorForEvents(matching: mouseEvents) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -243,8 +287,7 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func closeMenuPanel() {
-        menuPanelMonitors.forEach(NSEvent.removeMonitor)
-        menuPanelMonitors.removeAll()
+        removeMenuPanelMonitors()
         if menuPanel.isVisible { menuPanel.orderOut(nil) }
         if model.popoverVisible { model.popoverVisible = false }
     }
@@ -264,13 +307,24 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let hud = shortcutMenuItem("Toggle HUD", action: #selector(toggleHUD), shortcut: model.toggleHUDShortcut)
         hud.state = model.showHUD ? .on : .off
         menu.addItem(hud)
-        let capture = shortcutMenuItem("Capture Frame Dump", action: #selector(captureFrameDump),
-                                       shortcut: model.dumpShortcut)
-        capture.isEnabled = model.canCaptureFrameDump
-        menu.addItem(capture)
-        menu.addItem(shortcutMenuItem("Inspect Dumps…", action: #selector(openDumpInspector), shortcut: nil))
+        if model.developerToolsEnabled {
+            let capture = shortcutMenuItem("Capture Frame Dump", action: #selector(captureFrameDump),
+                                           shortcut: model.dumpShortcut)
+            capture.isEnabled = model.canCaptureFrameDump
+            menu.addItem(capture)
+            menu.addItem(shortcutMenuItem("Inspect Dumps…", action: #selector(openDumpInspector), shortcut: nil))
+        }
         menu.addItem(.separator())
 
+        let about = NSMenuItem(title: "About Midframe", action: #selector(openAbout), keyEquivalent: "")
+        about.target = self
+        menu.addItem(about)
+        if model.updater.enabled {
+            let check = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+            check.target = self
+            check.isEnabled = !model.updater.busy
+            menu.addItem(check)
+        }
         let settings = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
@@ -298,6 +352,7 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func captureFrameDump() {
+        guard model.developerToolsEnabled else { return }
         guard model.canCaptureFrameDump else {
             NSSound.beep()
             return
@@ -309,12 +364,34 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.openDumpInspector()
     }
 
+    @objc private func openAbout() {
+        model.settingsTab = .about
+        showSettings()
+    }
+
+    @objc private func checkForUpdates() {
+        model.settingsTab = .about
+        showSettings()
+        model.updater.check()
+    }
+
     @objc private func openSettings() {
         showSettings()
     }
 
     @objc private func quit() {
+        guard !quitInProgress else { return }
         closeMenuPanel()
+        if model.updater.busy {
+            let alert = NSAlert()
+            alert.messageText = "An update is in progress"
+            alert.informativeText = "Quitting Midframe now will interrupt the active update."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Quit Anyway")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+        }
+        quitInProgress = true
         Task {
             await model.stop()
             NSApp.terminate(nil)

@@ -5,13 +5,14 @@
 #
 #  1. prepares training triplets from every video in the folder (locally, with ffmpeg):
 #     anime: held drawings collapsed (twos/threes); 50/60 fps games: 1- and 2-frame gaps
-#  2. uploads them as the private dataset dedruck/midframe-ft-<content>
+#  2. uploads them as the private dataset $KAGGLE_USER/midframe-ft-<content>
 #  3. refreshes the code dataset and starts the fine-tune notebook on a Kaggle T4
 # Afterwards: ml/kaggle/fetch_finetuned.sh <content>
 # DRY_RUN=1 stops after step 1 (check the triplet counts first).
 # GAME_STRIDE=16 samples high-frame-rate game footage every 16 frames (default: 4).
 # REUSE_PREPARED=1 uploads the triplets from a completed dry run.
 set -euo pipefail
+KAGGLE_USER="${KAGGLE_USER:?Set KAGGLE_USER to your Kaggle username}"
 CONTENT=${1:?content: anime, game or video}; SRC=${2:?folder with clips}
 case "$CONTENT" in anime|game|video) ;; *) echo "content must be anime, game or video" >&2; exit 2 ;; esac
 if [[ -d $SRC ]]; then SRC=$(cd "$SRC" && pwd); fi
@@ -59,13 +60,13 @@ PY
 [[ -n ${DRY_RUN:-} ]] && exit 0
 
 # Start the game run from the synthetic checkpoint. Other runs can use the older base.
-CHECKPOINTS='"dedruck/midframe-ckpt"'
+CHECKPOINTS="\"$KAGGLE_USER/midframe-ckpt\""
 SLUG=midframe-$CONTENT-tune
 if [[ $CONTENT == game ]]; then
-    $KG datasets status dedruck/midframe-ckpt-synth
-    CHECKPOINTS='"dedruck/midframe-ckpt-synth"'
-elif $KG datasets status dedruck/midframe-ckpt-synth >/dev/null 2>&1; then
-    CHECKPOINTS+=', "dedruck/midframe-ckpt-synth"'
+    $KG datasets status "$KAGGLE_USER/midframe-ckpt-synth"
+    CHECKPOINTS="\"$KAGGLE_USER/midframe-ckpt-synth\""
+elif $KG datasets status "$KAGGLE_USER/midframe-ckpt-synth" >/dev/null 2>&1; then
+    CHECKPOINTS+=", \"$KAGGLE_USER/midframe-ckpt-synth\""
 fi
 
 echo "==> Uploading dataset midframe-ft-$CONTENT"
@@ -73,8 +74,8 @@ DS=kaggle/ft_ds_$CONTENT
 rm -rf "$DS"; mkdir -p "$DS"
 COPYFILE_DISABLE=1 tar -cf "$DS/triplets_ft_$CONTENT.tar" -C "$DATA" --exclude manifest.jsonl .
 cp "$DATA/manifest.jsonl" "$DS/"
-echo "{\"title\": \"midframe-ft-$CONTENT\", \"id\": \"dedruck/midframe-ft-$CONTENT\", \"licenses\": [{\"name\": \"other\"}]}" > "$DS/dataset-metadata.json"
-if $KG datasets status dedruck/midframe-ft-$CONTENT >/dev/null 2>&1; then
+echo "{\"title\": \"midframe-ft-$CONTENT\", \"id\": \"$KAGGLE_USER/midframe-ft-$CONTENT\", \"licenses\": [{\"name\": \"other\"}]}" > "$DS/dataset-metadata.json"
+if $KG datasets status "$KAGGLE_USER/midframe-ft-$CONTENT" >/dev/null 2>&1; then
     $KG datasets version -p "$DS" -m "clips $(date +%F_%H%M)" -q
 else
     $KG datasets create -p "$DS" -q
@@ -90,14 +91,14 @@ rm -rf "$K"; mkdir -p "$K"
 sed "s/__CONTENT__/$CONTENT/" kaggle/finetune/midframe_finetune.py > "$K/midframe_ft_$CONTENT.py"
 cat > "$K/kernel-metadata.json" <<META
 {
-  "id": "dedruck/$SLUG", "title": "$SLUG", "code_file": "midframe_ft_$CONTENT.py",
+  "id": "$KAGGLE_USER/$SLUG", "title": "$SLUG", "code_file": "midframe_ft_$CONTENT.py",
   "language": "python", "kernel_type": "script", "is_private": "true", "enable_gpu": "true",
   "enable_tpu": "false", "enable_internet": "false", "machine_shape": "NvidiaTeslaT4",
-  "dataset_sources": ["dedruck/midframe-ml-code", "dedruck/midframe-ft-$CONTENT", $CHECKPOINTS],
-  "competition_sources": [], "kernel_sources": ["dedruck/midframe-prep"], "model_sources": []
+  "dataset_sources": ["$KAGGLE_USER/midframe-ml-code", "$KAGGLE_USER/midframe-ft-$CONTENT", $CHECKPOINTS],
+  "competition_sources": [], "kernel_sources": ["$KAGGLE_USER/midframe-prep"], "model_sources": []
 }
 META
 echo "    (waiting a minute for the datasets to finish processing)"; sleep 60
 $KG kernels push -p "$K"
-echo "==> Submitted: https://www.kaggle.com/code/dedruck/$SLUG"
+echo "==> Submitted: https://www.kaggle.com/code/$KAGGLE_USER/$SLUG"
 echo "    When it finishes: ml/kaggle/fetch_finetuned.sh $CONTENT"

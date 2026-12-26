@@ -1,5 +1,5 @@
 {
-  "id": "dedruck/midframe-train-m",
+  "id": "<KAGGLE_USER>/midframe-train-m",
   "title": "midframe-train-m",
   "code_file": "midframe_train_m.py",
   "language": "python",
@@ -10,11 +10,11 @@
   "enable_internet": "false",
   "machine_shape": "NvidiaTeslaT4",
   "dataset_sources": [
-    "dedruck/midframe-ml-code"
+    "<KAGGLE_USER>/midframe-ml-code"
   ],
   "competition_sources": [],
   "kernel_sources": [
-    "dedruck/midframe-prep"
+    "<KAGGLE_USER>/midframe-prep"
   ],
   "model_sources": []
 }

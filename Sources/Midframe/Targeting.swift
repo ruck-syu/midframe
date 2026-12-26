@@ -24,11 +24,25 @@ enum ResolvedTarget {
 }
 
 enum Targeting {
+    static func isPermissionDenied(_ error: Error, hasAccess: Bool) -> Bool {
+        if !hasAccess { return true }
+        let nsError = error as NSError
+        return nsError.domain == SCStreamErrorDomain
+            && (nsError.code == SCStreamError.userDeclined.rawValue || nsError.code == -3801)
+    }
+
+    static func classifyContentError(_ error: Error, hasAccess: Bool) -> Error {
+        if isPermissionDenied(error, hasAccess: hasAccess) {
+            return FGError.permission(error)
+        }
+        return FGError("could not read shareable content: \(error.localizedDescription)")
+    }
+
     static func content(onScreenOnly: Bool = true) async throws -> SCShareableContent {
         do {
             return try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: onScreenOnly)
         } catch {
-            throw FGError.permission(error)
+            throw classifyContentError(error, hasAccess: CGPreflightScreenCaptureAccess())
         }
     }
 

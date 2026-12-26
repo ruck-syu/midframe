@@ -30,19 +30,27 @@ final class TexturePool {
     init(device: MTLDevice) { self.device = device }
 
     func make(_ w: Int, _ h: Int, _ fmt: MTLPixelFormat, renderTarget: Bool = false,
-              frameCopy: Bool = false) -> MTLTexture {
+              frameCopy: Bool = false) -> MTLTexture? {
         // Frame copies can use lossless compression when shader writes are disabled.
         let usage: MTLTextureUsage = renderTarget ? [.shaderRead, .renderTarget]
             : frameCopy ? [.shaderRead] : [.shaderRead, .shaderWrite]
         return make(w, h, fmt, usage: usage, frameCopy: frameCopy)
     }
 
-    func makePlaneCopy(of plane: MTLTexture) -> MTLTexture {
+    func makePlaneCopyOptional(of plane: MTLTexture) -> MTLTexture? {
         make(plane.width, plane.height, plane.pixelFormat, usage: [.shaderRead])
     }
 
+    func makePlaneCopy(of plane: MTLTexture) -> MTLTexture {
+        guard let texture = makePlaneCopyOptional(of: plane) else {
+            preconditionFailure("failed to allocate plane copy texture (\(plane.width)x\(plane.height))")
+        }
+        return texture
+    }
+
     private func make(_ w: Int, _ h: Int, _ fmt: MTLPixelFormat, usage: MTLTextureUsage,
-                      frameCopy: Bool = false) -> MTLTexture {
+                      frameCopy: Bool = false) -> MTLTexture? {
+        guard w > 0, h > 0 else { return nil }
         let shape = Shape(w: w, h: h, format: fmt)
         let key = Key(shape: shape, usage: usage.rawValue, frameCopy: frameCopy)
         lock.lock()
@@ -55,16 +63,17 @@ final class TexturePool {
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: w, height: h, mipmapped: false)
         d.usage = usage
         d.storageMode = .private
-        return device.makeTexture(descriptor: d)!
+        return device.makeTexture(descriptor: d)
     }
 
     private var freeBuffers: [Int: [MTLBuffer]] = [:]
 
-    func makeBuffer(length: Int) -> MTLBuffer {
+    func makeBuffer(length: Int) -> MTLBuffer? {
+        guard length > 0 else { return nil }
         lock.lock()
         if let b = freeBuffers[length]?.popLast() { lock.unlock(); return b }
         lock.unlock()
-        return device.makeBuffer(length: length, options: .storageModeShared)!
+        return device.makeBuffer(length: length, options: .storageModeShared)
     }
 
     func recycle(_ b: MTLBuffer) {
@@ -673,9 +682,15 @@ final class FlowEstimator {
 
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 1, height: 1, mipmapped: false)
         d.usage = [.shaderRead]
-        zeroFlow = device.makeTexture(descriptor: d)!
+        guard let zeroTexture = device.makeTexture(descriptor: d) else {
+            throw FGError("failed to allocate zero-flow texture")
+        }
+        zeroFlow = zeroTexture
         let zero = [UInt16](repeating: 0, count: 4)
-        zero.withUnsafeBytes { zeroFlow.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: 8) }
+        zero.withUnsafeBytes {
+            guard let base = $0.baseAddress else { return }
+            zeroFlow.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: base, bytesPerRow: 8)
+        }
     }
 
     static func levelSizes(width: Int, height: Int) -> [(Int, Int)] {
@@ -763,11 +778,14 @@ final class FlowEstimator {
               previousInputs.pyramid[0].height == currentInputs.pyramid[0].height,
               let copy = aux.copy else { return nil }
         return { [self] in
-            let fallback = encodeFields(frameWidth: copy.width,
-                                        sizes: Self.levelSizes(width: copy.width, height: copy.height),
-                                        pyramid: currentInputs.pyramid, previousInputs: previousInputs,
-                                        globals: aux.globalMotion, changeMask: aux.changeMask.map(FlowMask.dilated),
-                                        subpixel: true, lightweightFlow: false)
+            guard let fallback = encodeFields(frameWidth: copy.width,
+                                              sizes: Self.levelSizes(width: copy.width, height: copy.height),
+                                              pyramid: currentInputs.pyramid, previousInputs: previousInputs,
+                                              globals: aux.globalMotion, changeMask: aux.changeMask.map(FlowMask.dilated),
+                                              subpixel: true, lightweightFlow: false) else {
+                aux.markFlowFailed()
+                return 0
+            }
             fallback.command.commit()
             withExtendedLifetime((previousInputs, currentInputs)) { fallback.command.waitUntilCompleted() }
             fallback.scratch.forEach(pool.recycle)
@@ -794,36 +812,22 @@ final class FlowEstimator {
     private func prepare(frame: FlowInput, prev: FrameAux?, changeMask: MTLTexture?, neural: NeuralFlow?,
                          content: ContentType, subpixel: Bool, skipGlobalMotion: Bool, lightweightFlow: Bool)
         -> (FrameAux, Double, EncodedFlow?) {
+        let tileSetID = Self.nextTileSetID()
         let source: MTLTexture
         let copy: MTLTexture
         let lumaPipeline: MTLComputePipelineState
         let tilePipeline: MTLComputePipelineState
         let conversion: (sourceCbCr: MTLTexture, matrix: YCbCrMatrix, location: ChromaLocation, y: MTLTexture, cbcr: MTLTexture)?
-        switch frame {
-        case .bgra(let texture):
-            let isHDR = texture.pixelFormat == .rgba16Float
-            source = texture
-            copy = pool.make(texture.width, texture.height, texture.pixelFormat, frameCopy: true)
-            lumaPipeline = isHDR ? down8HDR : down8
-            tilePipeline = isHDR ? tilesHDRPipe : tilesPipe
-            conversion = nil
-        case .nv12(let y, let cbcr, let matrix, let location):
-            source = y
-            copy = pool.make(y.width, y.height, .bgra8Unorm, renderTarget: true, frameCopy: true)
-            lumaPipeline = down8Y
-            tilePipeline = tilesYPipe
-            conversion = (cbcr, matrix, location, pool.makePlaneCopy(of: y), pool.makePlaneCopy(of: cbcr))
-        }
-        let sizes = Self.levelSizes(width: copy.width, height: copy.height)
-        let pyramid = sizes.map { pool.make($0.0, $0.1, .r16Float) }
-        let n = GlobalMotion.tileSize
-        let origins = skipGlobalMotion ? [] : GlobalMotion.tileOrigins(width: copy.width, height: copy.height)
-        let tiles = origins.isEmpty ? nil : pool.makeBuffer(length: origins.count * n * n * 4)
-        let tileSetID = Self.nextTileSetID()
+        var allocatedCopy: MTLTexture?
+        var allocatedConversionY: MTLTexture?
+        var allocatedConversionCbCr: MTLTexture?
+        var pyramid: [MTLTexture] = []
+        var tiles: MTLBuffer?
 
         func failed(_ gpuSeconds: Double = 0) -> (FrameAux, Double, EncodedFlow?) {
-            pool.recycle(copy, frameCopy: true)
-            if let conversion { pool.recycle(conversion.y); pool.recycle(conversion.cbcr) }
+            if let allocatedCopy { pool.recycle(allocatedCopy, frameCopy: true) }
+            if let allocatedConversionY { pool.recycle(allocatedConversionY) }
+            if let allocatedConversionCbCr { pool.recycle(allocatedConversionCbCr) }
             pyramid.forEach(pool.recycle)
             if let tiles { pool.recycle(tiles) }
             if let changeMask { pool.recycle(changeMask) }
@@ -832,6 +836,43 @@ final class FlowEstimator {
             aux.isCut = true
             return (aux, gpuSeconds, nil)
         }
+
+        switch frame {
+        case .bgra(let texture):
+            let isHDR = texture.pixelFormat == .rgba16Float
+            source = texture
+            guard let frameCopy = pool.make(texture.width, texture.height, texture.pixelFormat, frameCopy: true) else {
+                return failed()
+            }
+            allocatedCopy = frameCopy
+            copy = frameCopy
+            lumaPipeline = isHDR ? down8HDR : down8
+            tilePipeline = isHDR ? tilesHDRPipe : tilesPipe
+            conversion = nil
+        case .nv12(let y, let cbcr, let matrix, let location):
+            source = y
+            guard let frameCopy = pool.make(y.width, y.height, .bgra8Unorm, renderTarget: true, frameCopy: true) else {
+                return failed()
+            }
+            allocatedCopy = frameCopy
+            guard let yCopy = pool.makePlaneCopyOptional(of: y) else { return failed() }
+            allocatedConversionY = yCopy
+            guard let cbcrCopy = pool.makePlaneCopyOptional(of: cbcr) else { return failed() }
+            allocatedConversionCbCr = cbcrCopy
+            copy = frameCopy
+            lumaPipeline = down8Y
+            tilePipeline = tilesYPipe
+            conversion = (cbcr, matrix, location, yCopy, cbcrCopy)
+        }
+        let sizes = Self.levelSizes(width: copy.width, height: copy.height)
+        for size in sizes {
+            guard let level = pool.make(size.0, size.1, .r16Float) else { return failed() }
+            pyramid.append(level)
+        }
+        let n = GlobalMotion.tileSize
+        let origins = skipGlobalMotion ? [] : GlobalMotion.tileOrigins(width: copy.width, height: copy.height)
+        tiles = origins.isEmpty ? nil : pool.makeBuffer(length: origins.count * n * n * 4)
+        let activeTileCount = tiles == nil ? 0 : origins.count
 
         // 1. Tiled copy, pyramid, tiles and optional model input.
         guard let cmd1 = queue.makeCommandBuffer(), let blit = cmd1.makeBlitCommandEncoder() else { return failed() }
@@ -848,14 +889,17 @@ final class FlowEstimator {
         for l in 1..<Self.levels {
             dispatch(enc1, down2, textures: [pyramid[l - 1], pyramid[l]], size: sizes[l])
         }
-        if let tiles {
+        if let tiles, activeTileCount > 0 {
             var nn = Int32(n)
             enc1.setComputePipelineState(tilePipeline)
             enc1.setTexture(lumaSource, index: 0)
             enc1.setBuffer(tiles, offset: 0, index: 0)
-            origins.withUnsafeBytes { enc1.setBytes($0.baseAddress!, length: $0.count, index: 1) }
+            origins.withUnsafeBytes {
+                guard let base = $0.baseAddress else { return }
+                enc1.setBytes(base, length: $0.count, index: 1)
+            }
             enc1.setBytes(&nn, length: 4, index: 2)
-            enc1.dispatchThreads(MTLSize(width: n, height: n * origins.count, depth: 1),
+            enc1.dispatchThreads(MTLSize(width: n, height: n * activeTileCount, depth: 1),
                                  threadsPerThreadgroup: threadgroup(tilePipeline))
         }
         let shrink = neural?.encodeShrink(from: copy, on: enc1)
@@ -867,13 +911,13 @@ final class FlowEstimator {
 
         let motion = prev.flatMap { prev in
             encodeFlow(frameWidth: copy.width, sizes: sizes, pyramid: pyramid,
-                       tiles: tiles, tileCount: origins.count, tileSetID: tileSetID,
+                       tiles: tiles, tileCount: activeTileCount, tileSetID: tileSetID,
                        prev: prev, changeMask: changeMask, content: content,
                        subpixel: subpixel, lightweightFlow: lightweightFlow)
         }
         if motion == nil, let changeMask { pool.recycle(changeMask) }
         let aux = FrameAux(pyramid: pyramid, flowFromPrev: motion?.fields, tiles: tiles,
-                           tileCount: origins.count, tileSetID: tileSetID, globalMotion: motion?.globals ?? [],
+                           tileCount: activeTileCount, tileSetID: tileSetID, globalMotion: motion?.globals ?? [],
                            changeMask: motion?.mask, copy: copy,
                            nv12: conversion.map { ($0.y, $0.cbcr, $0.matrix, $0.location) }, pool: pool)
         if let shrink { aux.small = shrink.buffer }
@@ -923,43 +967,67 @@ final class FlowEstimator {
         case dilated(MTLTexture)
     }
 
+    static func clampMotionRadius(_ value: Float, maxRadius: Float = 4096) -> Int32 {
+        guard value.isFinite, value > 0 else { return 0 }
+        return Int32(ceil(min(value, maxRadius)))
+    }
+
     private func encodeFields(frameWidth: Int, sizes: [(Int, Int)], pyramid: [MTLTexture],
                               previousInputs: FrameAux.AnalysisInputs, globals: [SIMD2<Float>],
-                              changeMask: FlowMask?, subpixel: Bool, lightweightFlow: Bool) -> EncodedFlow {
+                              changeMask: FlowMask?, subpixel: Bool, lightweightFlow: Bool) -> EncodedFlow? {
         // 3. Grow the mask by half the largest dominant motion plus a margin for local motion.
         // Flow uses a wider mask because the warp checks neighbouring vectors and samples
         // both fields at reprojected positions.
-        let cmd2 = queue.makeCommandBuffer()!
-        let enc = cmd2.makeComputeCommandEncoder()!
+        guard let cmd2 = queue.makeCommandBuffer(), let enc = cmd2.makeComputeCommandEncoder() else {
+            return nil
+        }
         var scratch: [MTLTexture] = []
+        var rawToRecycle: MTLTexture?
         var masks: [MTLTexture] = []
+        var fields: [MTLTexture] = []
         var renderMask: MTLTexture?
+
+        func abort() -> EncodedFlow? {
+            enc.endEncoding()
+            scratch.forEach(pool.recycle)
+            fields.forEach(pool.recycle)
+            return nil
+        }
+
         if let changeMask {
-            let maxG = globals.map { simd_length($0) }.max() ?? 0
+            let rawMaxG = globals.map { simd_length($0) }.max() ?? 0
+            let maxG = (rawMaxG.isFinite && rawMaxG >= 0) ? min(rawMaxG, Float(max(frameWidth, 0))) : 0
             let block = Float(ChangeDetector.block)
-            let flowMargin = max(24, 10 + Int32(ceil(maxG / block)))
+            let flowMargin = max(24, 10 + Self.clampMotionRadius(maxG / block))
             let (w, h) = sizes[0]
-            let tmp = pool.make(w, h, .r8Unorm)
+            guard let tmp = pool.make(w, h, .r8Unorm) else { return abort() }
             scratch.append(tmp)
             let dilated: MTLTexture
             switch changeMask {
             case .raw(let raw, let content):
                 let localMargin: Float = content == .video ? 32 : 16
-                let renderRadius = Int32(ceil((maxG / 2 + localMargin) / block))
-                dilated = pool.make(w, h, .r8Unorm)
+                let renderRadius = Self.clampMotionRadius((maxG / 2 + localMargin) / block)
+                guard let allocatedDilated = pool.make(w, h, .r8Unorm) else { return abort() }
+                dilated = allocatedDilated
                 dilate(enc, from: raw, via: tmp, to: dilated, radius: renderRadius)
-                scratch.append(raw)
+                rawToRecycle = raw
             case .dilated(let mask):
                 dilated = mask
             }
-            let flowMask = pool.make(w, h, .r8Unorm)
+            guard let flowMask = pool.make(w, h, .r8Unorm) else {
+                if case .raw = changeMask { pool.recycle(dilated) }
+                return abort()
+            }
             dilate(enc, from: dilated, via: tmp, to: flowMask, radius: flowMargin)
             renderMask = dilated
             scratch.append(flowMask)
             masks.append(flowMask)
             for l in 1..<Self.levels {
                 let (w, h) = sizes[l]
-                let downsampled = pool.make(w, h, .r8Unorm)
+                guard let downsampled = pool.make(w, h, .r8Unorm) else {
+                    if case .raw = changeMask { pool.recycle(dilated) }
+                    return abort()
+                }
                 dispatch(enc, maskDown2, textures: [masks[l - 1], downsampled], size: sizes[l])
                 masks.append(downsampled)
                 scratch.append(downsampled)
@@ -967,7 +1035,6 @@ final class FlowEstimator {
         }
 
         // 4. Flow, coarsest → finest, once per grid (α = 0: on prev's grid, α = 1: on this frame's grid).
-        var fields: [MTLTexture] = []
         let globalsBuf = globals.isEmpty ? [SIMD2<Float>(0, 0)] : globals
         let hasMask: Int32 = masks.isEmpty ? 0 : 1
         for alpha: Float in [0, 1] {
@@ -975,9 +1042,22 @@ final class FlowEstimator {
             var coarse: MTLTexture = zeroFlow
             for l in stride(from: Self.levels - 1, through: 0, by: -1) {
                 let (w, h) = sizes[l]
-                let raw = pool.make(w, h, .rgba16Float)
+                guard let raw = pool.make(w, h, .rgba16Float) else {
+                    if case .raw = changeMask, let renderMask { pool.recycle(renderMask) }
+                    return abort()
+                }
                 let lightweightLevel = lightweightFlow && l == 0
-                let filtered = lightweightLevel ? raw : pool.make(w, h, .rgba16Float)
+                let filtered: MTLTexture
+                if lightweightLevel {
+                    filtered = raw
+                } else {
+                    guard let allocatedFiltered = pool.make(w, h, .rgba16Float) else {
+                        pool.recycle(raw)
+                        if case .raw = changeMask, let renderMask { pool.recycle(renderMask) }
+                        return abort()
+                    }
+                    filtered = allocatedFiltered
+                }
                 let coarsest = l == Self.levels - 1
                 let mask = masks.isEmpty ? zeroFlow : masks[l]
                 var params = SearchParams(
@@ -997,7 +1077,10 @@ final class FlowEstimator {
                 enc.setTexture(raw, index: 3)
                 enc.setTexture(mask, index: 4)
                 enc.setBytes(&params, length: MemoryLayout<SearchParams>.stride, index: 0)
-                globalsBuf.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 1) }
+                globalsBuf.withUnsafeBytes {
+                    guard let base = $0.baseAddress else { return }
+                    enc.setBytes(base, length: $0.count, index: 1)
+                }
                 enc.dispatchThreads(MTLSize(width: w, height: h, depth: 1),
                                     threadsPerThreadgroup: threadgroup(search))
                 if !lightweightLevel {
@@ -1009,6 +1092,11 @@ final class FlowEstimator {
             }
         }
         enc.endEncoding()
+        guard fields.count == 2 else {
+            if case .raw = changeMask, let renderMask { pool.recycle(renderMask) }
+            return abort()
+        }
+        if let rawToRecycle { scratch.append(rawToRecycle) }
         return EncodedFlow(command: cmd2, fields: (a: fields[0], b: fields[1]), globals: globals,
                            mask: renderMask, scratch: scratch, previousInputs: previousInputs)
     }

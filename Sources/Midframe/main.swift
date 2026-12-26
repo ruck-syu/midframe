@@ -76,7 +76,7 @@ struct Options {
 }
 
 let usage = """
-midframe — screen-capture frame generation prototype
+midframe — screen-capture frame generation for macOS
 
 USAGE:
   midframe                          (no arguments) menu bar app with a settings window
@@ -115,7 +115,7 @@ OPTIONS:
   --log                             Print stats to stdout every 0.5 s
   -h, --help                        Show this help
 
-Quit with Ctrl-C or the "MF" menu bar item.
+Quit with Ctrl-C or the Midframe menu bar icon.
 """
 
 func parseArgs(_ args: [String]) throws -> Options {
@@ -271,9 +271,14 @@ MainActor.assumeIsolated {
         withExtendedLifetime(delegate) { app.run() }
     } else {
         let options = parseArgs()
-        signal(SIGINT) { _ in exit(0) }
+        signal(SIGINT, SIG_IGN)
+        let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        sigintSource.setEventHandler {
+            app.terminate(nil)
+        }
+        sigintSource.resume()
         let delegate = CLIAppDelegate(options: options)
         app.delegate = delegate
-        withExtendedLifetime(delegate) { app.run() }
+        withExtendedLifetime((delegate, sigintSource)) { app.run() }
     }
 }

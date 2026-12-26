@@ -121,16 +121,30 @@ final class NeuralFlow {
     private static func compiled(_ url: URL) throws -> URL {
         guard url.pathExtension == "mlpackage" else { return url }
         let fm = FileManager.default
-        let cacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Midframe")
+        let baseCache = fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+        let cacheDir = baseCache.appendingPathComponent("Midframe")
         let stamp = ((try? fm.attributesOfItem(atPath: url.appendingPathComponent("Data").path)[.modificationDate]) as? Date)?
             .timeIntervalSince1970 ?? 0
         let dest = cacheDir.appendingPathComponent("\(url.deletingPathExtension().lastPathComponent)-\(Int(stamp)).mlmodelc")
         if fm.fileExists(atPath: dest.path) { return dest }
-        let tmp = try MLModel.compileModel(at: url)
         try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        try? fm.removeItem(at: dest)
-        try fm.moveItem(at: tmp, to: dest)
-        return dest
+        let tmp = try MLModel.compileModel(at: url)
+        let staging = cacheDir.appendingPathComponent("\(dest.lastPathComponent).tmp-\(UUID().uuidString)")
+        do {
+            try fm.moveItem(at: tmp, to: staging)
+        } catch {
+            try? fm.removeItem(at: tmp)
+            if fm.fileExists(atPath: dest.path) { return dest }
+            throw error
+        }
+        do {
+            try fm.moveItem(at: staging, to: dest)
+            return dest
+        } catch {
+            try? fm.removeItem(at: staging)
+            if fm.fileExists(atPath: dest.path) { return dest }
+            throw error
+        }
     }
 
     init(device: MTLDevice, content: ContentType? = nil, computeUnits: MLComputeUnits = .cpuAndNeuralEngine) throws {
@@ -271,6 +285,25 @@ final class NeuralFlow {
         return (try? model.prediction(from: warmUpInput)) != nil
     }
 
+    static func validateOutputLayout(strides: [Int], channels: Int, height: Int, width: Int,
+                                     elementSize: Int, byteCount: Int) -> Bool {
+        guard strides.count == 4, channels >= 5, height > 0, width > 0, elementSize > 0 else { return false }
+        let cs = strides[1], ys = strides[2], xs = strides[3]
+        guard cs >= 0, ys >= 0, xs >= 0 else { return false }
+        let (cSpan, cOverflow) = (channels - 1).multipliedReportingOverflow(by: cs)
+        let (ySpan, yOverflow) = (height - 1).multipliedReportingOverflow(by: ys)
+        let (xSpan, xOverflow) = (width - 1).multipliedReportingOverflow(by: xs)
+        guard !cOverflow, !yOverflow, !xOverflow else { return false }
+        let (cy, cyOverflow) = cSpan.addingReportingOverflow(ySpan)
+        let (maxIndex, mOverflow) = cy.addingReportingOverflow(xSpan)
+        guard !cyOverflow, !mOverflow else { return false }
+        let (elementCount, eOverflow) = maxIndex.addingReportingOverflow(1)
+        guard !eOverflow else { return false }
+        let (requiredBytes, bOverflow) = elementCount.multipliedReportingOverflow(by: elementSize)
+        guard !bOverflow else { return false }
+        return requiredBytes <= byteCount
+    }
+
     /// Runs the model on two shrunk frames (prev, next). Returns the flow (rgba16Float) and blend
     /// mask (r16Float, or rg16Float with confidence in G) textures at 1/4 input resolution.
     /// Give them back with `recycle`.
@@ -306,8 +339,12 @@ final class NeuralFlow {
             guard arr.shape == outputShape else { throw FGError("unexpected model output shape \(arr.shape)") }
             strides = arr.strides
         }
+        guard strides.count == 4 else { throw FGError("unexpected model output strides \(strides)") }
         let cs = strides[1].intValue, ys = strides[2].intValue, xs = strides[3].intValue
-        let tex = makeOutputs()
+        let elementSize = dataType == .float32 ? MemoryLayout<Float>.stride : MemoryLayout<Float16>.stride
+        guard let tex = makeOutputs() else {
+            throw FGError("failed to allocate neural output textures")
+        }
         let region = MTLRegionMake2D(0, 0, w, h)
         let flow = flowStaging
 
@@ -345,67 +382,86 @@ final class NeuralFlow {
             tex.mask.replace(region: region, mipmapLevel: 0, withBytes: mask, bytesPerRow: w * 2)
         }
 
-        arr.withUnsafeBytes { bytes in
-            if dataType == .float32 {
-                uploadStrided(bytes.bindMemory(to: Float.self).baseAddress!, convert: Float16.init)
-            } else {
-                let p = bytes.bindMemory(to: Float16.self).baseAddress!
-                if xs == 1, ys == w {
-                    let c1 = p + cs, c2 = c1 + cs, c3 = c2 + cs
-                    let pixels = w * h
-                    let vectorEnd = pixels - pixels % 4
-                    for i in stride(from: 0, to: vectorEnd, by: 4) {
-                        let x0 = UnsafeRawPointer(p + i).loadUnaligned(as: SIMD4<Float16>.self)
-                        let y0 = UnsafeRawPointer(c1 + i).loadUnaligned(as: SIMD4<Float16>.self)
-                        let x1 = UnsafeRawPointer(c2 + i).loadUnaligned(as: SIMD4<Float16>.self)
-                        let y1 = UnsafeRawPointer(c3 + i).loadUnaligned(as: SIMD4<Float16>.self)
-                        flow[i] = SIMD4(x0[0], y0[0], x1[0], y1[0])
-                        flow[i + 1] = SIMD4(x0[1], y0[1], x1[1], y1[1])
-                        flow[i + 2] = SIMD4(x0[2], y0[2], x1[2], y1[2])
-                        flow[i + 3] = SIMD4(x0[3], y0[3], x1[3], y1[3])
+        do {
+            try arr.withUnsafeBytes { bytes in
+                guard Self.validateOutputLayout(strides: strides.map(\.intValue), channels: outputChannels,
+                                                height: h, width: w, elementSize: elementSize,
+                                                byteCount: bytes.count) else {
+                    throw FGError("model output buffer is smaller than expected")
+                }
+                if dataType == .float32 {
+                    guard let p = bytes.bindMemory(to: Float.self).baseAddress else {
+                        throw FGError("model output buffer has no base address")
                     }
-                    for i in vectorEnd..<pixels {
-                        flow[i] = SIMD4(p[i], c1[i], c2[i], c3[i])
+                    uploadStrided(p, convert: Float16.init)
+                } else {
+                    guard let p = bytes.bindMemory(to: Float16.self).baseAddress else {
+                        throw FGError("model output buffer has no base address")
                     }
-                    let c4 = c3 + cs
-                    if let maskConf = maskConfStaging {
-                        let c5 = c4 + cs
+                    if xs == 1, ys == w {
+                        let c1 = p + cs, c2 = c1 + cs, c3 = c2 + cs
+                        let pixels = w * h
+                        let vectorEnd = pixels - pixels % 4
                         for i in stride(from: 0, to: vectorEnd, by: 4) {
-                            let m = UnsafeRawPointer(c4 + i).loadUnaligned(as: SIMD4<Float16>.self)
-                            let conf = UnsafeRawPointer(c5 + i).loadUnaligned(as: SIMD4<Float16>.self)
-                            maskConf[i] = SIMD2(m[0], conf[0])
-                            maskConf[i + 1] = SIMD2(m[1], conf[1])
-                            maskConf[i + 2] = SIMD2(m[2], conf[2])
-                            maskConf[i + 3] = SIMD2(m[3], conf[3])
+                            let x0 = UnsafeRawPointer(p + i).loadUnaligned(as: SIMD4<Float16>.self)
+                            let y0 = UnsafeRawPointer(c1 + i).loadUnaligned(as: SIMD4<Float16>.self)
+                            let x1 = UnsafeRawPointer(c2 + i).loadUnaligned(as: SIMD4<Float16>.self)
+                            let y1 = UnsafeRawPointer(c3 + i).loadUnaligned(as: SIMD4<Float16>.self)
+                            flow[i] = SIMD4(x0[0], y0[0], x1[0], y1[0])
+                            flow[i + 1] = SIMD4(x0[1], y0[1], x1[1], y1[1])
+                            flow[i + 2] = SIMD4(x0[2], y0[2], x1[2], y1[2])
+                            flow[i + 3] = SIMD4(x0[3], y0[3], x1[3], y1[3])
                         }
                         for i in vectorEnd..<pixels {
-                            maskConf[i] = SIMD2(c4[i], c5[i])
+                            flow[i] = SIMD4(p[i], c1[i], c2[i], c3[i])
                         }
-                        tex.mask.replace(region: region, mipmapLevel: 0, withBytes: maskConf, bytesPerRow: w * 4)
+                        let c4 = c3 + cs
+                        if let maskConf = maskConfStaging {
+                            let c5 = c4 + cs
+                            for i in stride(from: 0, to: vectorEnd, by: 4) {
+                                let m = UnsafeRawPointer(c4 + i).loadUnaligned(as: SIMD4<Float16>.self)
+                                let conf = UnsafeRawPointer(c5 + i).loadUnaligned(as: SIMD4<Float16>.self)
+                                maskConf[i] = SIMD2(m[0], conf[0])
+                                maskConf[i + 1] = SIMD2(m[1], conf[1])
+                                maskConf[i + 2] = SIMD2(m[2], conf[2])
+                                maskConf[i + 3] = SIMD2(m[3], conf[3])
+                            }
+                            for i in vectorEnd..<pixels {
+                                maskConf[i] = SIMD2(c4[i], c5[i])
+                            }
+                            tex.mask.replace(region: region, mipmapLevel: 0, withBytes: maskConf, bytesPerRow: w * 4)
+                        } else {
+                            tex.mask.replace(region: region, mipmapLevel: 0, withBytes: c4, bytesPerRow: w * 2)
+                        }
                     } else {
-                        tex.mask.replace(region: region, mipmapLevel: 0, withBytes: c4, bytesPerRow: w * 2)
+                        uploadStrided(p, convert: { $0 })
                     }
-                } else {
-                    uploadStrided(p, convert: { $0 })
                 }
             }
+        } catch {
+            recycle(tex)
+            throw error
         }
         tex.flow.replace(region: region, mipmapLevel: 0, withBytes: flow, bytesPerRow: w * 8)
         return tex
     }
 
-    private func makeOutputs() -> (flow: MTLTexture, mask: MTLTexture) {
+    private func makeOutputs() -> (flow: MTLTexture, mask: MTLTexture)? {
         lock.lock()
         if let t = freeOutputs.popLast() { lock.unlock(); return t }
         lock.unlock()
-        func make(_ fmt: MTLPixelFormat) -> MTLTexture {
+        func make(_ fmt: MTLPixelFormat) -> MTLTexture? {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: outputWidth,
                                                              height: outputHeight, mipmapped: false)
             d.usage = [.shaderRead]
             d.storageMode = .shared
-            return device.makeTexture(descriptor: d)!
+            return device.makeTexture(descriptor: d)
         }
-        return (make(.rgba16Float), make(hasConfidenceChannel ? .rg16Float : .r16Float))
+        guard let flow = make(.rgba16Float),
+              let mask = make(hasConfidenceChannel ? .rg16Float : .r16Float) else {
+            return nil
+        }
+        return (flow, mask)
     }
 
     func recycle(_ t: (flow: MTLTexture, mask: MTLTexture)) {

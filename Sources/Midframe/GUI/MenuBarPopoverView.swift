@@ -30,6 +30,25 @@ struct MenuBarPopoverView: View {
         VStack(alignment: .leading, spacing: 10) {
             header
             if model.needsPermission { permissionCard }
+            if let notice = model.updater.rollbackNotice {
+                updateNoticeCard(
+                    title: "Update Rolled Back",
+                    message: notice,
+                    symbol: "arrow.uturn.backward.circle.fill",
+                    tint: .orange,
+                    openAction: openAboutSettings,
+                    dismissAction: model.updater.dismissRollbackNotice
+                )
+            } else if case .failed = model.updater.phase {
+                updateNoticeCard(
+                    title: "Update Failed",
+                    message: "Open About to view details or try again.",
+                    symbol: "exclamationmark.triangle.fill",
+                    tint: .red,
+                    openAction: openAboutSettings,
+                    dismissAction: model.updater.dismissError
+                )
+            }
             if model.running {
                 MenuBarTelemetryCard(telemetry: model.telemetry, mode: model.mode,
                                      steadyPacing: model.content.steadyPacing, copyAudioDelay: model.copyAudioDelay)
@@ -37,6 +56,7 @@ struct MenuBarPopoverView: View {
             targetCard
             quickControls
             footer
+            AboutButton(updater: model.updater, action: openAboutSettings)
         }
         .padding(12)
         .frame(width: 348)
@@ -93,16 +113,65 @@ struct MenuBarPopoverView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Label("Screen Recording Required", systemImage: "lock.shield.fill")
                     .font(.subheadline.weight(.semibold))
-                Text("Allow Midframe to capture your app or display in Screen & System Audio Recording.")
+                Text("Allow Midframe in Screen & System Audio Recording, then quit and reopen Midframe.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    Button("Open System Settings", action: model.requestPermission)
-                        .buttonStyle(VibrantGlassActionButtonStyle(color: Color(red: 0.02, green: 0.37, blue: 0.82)))
-                    Button("Check Again", action: refreshTargets)
-                        .menuBarGlassButton(fallback: .bordered)
+                    .fixedSize(horizontal: false, vertical: true)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        Button("Open System Settings", action: model.requestPermission)
+                            .buttonStyle(VibrantGlassActionButtonStyle(color: Color(red: 0.02, green: 0.37, blue: 0.82)))
+                        Button("Relaunch", action: model.relaunchApp)
+                            .menuBarGlassButton(fallback: .bordered)
+                        Button("Check Again", action: refreshTargets)
+                            .menuBarGlassButton(fallback: .bordered)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button("Open System Settings", action: model.requestPermission)
+                            .buttonStyle(VibrantGlassActionButtonStyle(color: Color(red: 0.02, green: 0.37, blue: 0.82)))
+                        HStack(spacing: 6) {
+                            Button("Relaunch", action: model.relaunchApp)
+                                .menuBarGlassButton(fallback: .bordered)
+                            Button("Check Again", action: refreshTargets)
+                                .menuBarGlassButton(fallback: .bordered)
+                        }
+                    }
                 }
                 .controlSize(.small)
+            }
+        }
+    }
+
+    private func updateNoticeCard(
+        title: String, message: String, symbol: String, tint: Color,
+        openAction: @escaping () -> Void, dismissAction: @escaping () -> Void
+    ) -> some View {
+        MenuBarCard {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: symbol)
+                    .foregroundStyle(tint)
+                    .accessibilityHidden(true)
+                Button(action: openAction) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title).font(.caption.weight(.semibold))
+                        Text(message)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Button(action: dismissAction) {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16, height: 16)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss notice")
+                .help("Dismiss")
             }
         }
     }
@@ -260,28 +329,30 @@ struct MenuBarPopoverView: View {
                     .fixedSize()
             }
 
-            HStack(spacing: 8) {
-                if model.running {
-                    Button("Dump Frame", action: model.captureFrameDump)
-                        .menuBarGlassButton(fallback: .bordered)
-                        .disabled(!model.canCaptureFrameDump)
-                        .fixedSize()
-                }
-                if model.lastDumpURL != nil {
-                    Button("Reveal Dump", action: model.revealLastDump)
+            if model.developerToolsEnabled {
+                HStack(spacing: 8) {
+                    if model.running {
+                        Button("Dump Frame", action: model.captureFrameDump)
+                            .menuBarGlassButton(fallback: .bordered)
+                            .disabled(!model.canCaptureFrameDump)
+                            .fixedSize()
+                    }
+                    if model.lastDumpURL != nil {
+                        Button("Reveal Dump", action: model.revealLastDump)
+                            .buttonStyle(.borderless)
+                            .fixedSize()
+                    }
+                    Button("Inspect", action: model.openDumpInspector)
                         .buttonStyle(.borderless)
                         .fixedSize()
-                }
-                Button("Inspect", action: model.openDumpInspector)
-                    .buttonStyle(.borderless)
-                    .fixedSize()
-                Spacer(minLength: 0)
-                if let status = model.dumpStatus {
-                    Text(status)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .help(status)
+                    Spacer(minLength: 0)
+                    if let status = model.dumpStatus {
+                        Text(status)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .help(status)
+                    }
                 }
             }
         }
@@ -354,8 +425,70 @@ struct MenuBarPopoverView: View {
         .help(title)
     }
 
+    private func openAboutSettings() {
+        model.settingsTab = .about
+        openSettings()
+    }
+
     private func refreshTargets() {
         Task { await model.refreshTargets() }
+    }
+}
+
+private struct AboutButton: View {
+    @ObservedObject var updater: AppUpdater
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Label("About Midframe", systemImage: "info.circle")
+                Spacer()
+                statusLabel
+                Image(systemName: "chevron.right").accessibilityHidden(true)
+            }
+            .font(.callout)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var statusLabel: some View {
+        switch updater.phase {
+        case .checking:
+            Text("Checking for updates…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .downloading:
+            Text("Downloading update…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .installing:
+            Text("Installing update…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .failed:
+            Label("Update failed", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.red)
+        case .available:
+            if let release = updater.available {
+                Text("Update to \(release.version.string)")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(Color.accentColor)
+            }
+        case .idle, .current:
+            if let release = updater.available {
+                Text("Update to \(release.version.string)")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(Color.accentColor)
+            } else if updater.rollbackNotice != nil {
+                Label("Rolled back", systemImage: "arrow.uturn.backward.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+            }
+        }
     }
 }
 
