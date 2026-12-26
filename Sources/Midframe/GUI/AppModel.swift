@@ -103,6 +103,9 @@ final class TelemetryModel: ObservableObject {
 /// State behind the settings window and menu bar item.
 @MainActor
 final class AppModel: ObservableObject {
+    let updater = AppUpdater()
+    @Published var settingsTab: SettingsView.Tab = .general
+
     enum TargetKind: String, CaseIterable, Identifiable {
         case app, display
         var id: String { rawValue }

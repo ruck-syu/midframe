@@ -35,8 +35,10 @@ jobs:
       - name: Package app (ad-hoc)
         env:
           SIGN_IDENTITY: "-"
+          MIDFRAME_RELEASE_REPO: "ruck-syu/midframe"
         run: |
           ./scripts/build-app.sh
+          ./scripts/release.sh --check-package
           build/Midframe.app/Contents/MacOS/Midframe --help
           test -d build/Midframe.app/Contents/Resources/MidNet.mlmodelc
       # Midframe selftest requires a GPU-equipped macOS host and is verified locally.

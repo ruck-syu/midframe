@@ -37,6 +37,10 @@ struct MenuBarPopoverView: View {
             targetCard
             quickControls
             footer
+            AboutButton(updater: model.updater) {
+                model.settingsTab = .about
+                openSettings()
+            }
         }
         .padding(12)
         .frame(width: 348)
@@ -356,6 +360,29 @@ struct MenuBarPopoverView: View {
 
     private func refreshTargets() {
         Task { await model.refreshTargets() }
+    }
+}
+
+private struct AboutButton: View {
+    @ObservedObject var updater: AppUpdater
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack {
+                Label("About Midframe", systemImage: "info.circle")
+                Spacer()
+                if let release = updater.available {
+                    Text("Update to \(release.version.string)")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(Color.accentColor)
+                }
+                Image(systemName: "chevron.right").accessibilityHidden(true)
+            }
+            .font(.callout)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

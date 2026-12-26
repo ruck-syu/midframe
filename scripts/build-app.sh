@@ -13,6 +13,9 @@
 #   NOTARY_PROFILE=<profile>    also notarize and staple (needs SIGN_IDENTITY; create the profile
 #                               once with `xcrun notarytool store-credentials <profile>`)
 #
+# TEST_BUILD=1                  unversioned test build: no version in Info.plist, and the outputs
+#                               are build/Midframe.zip and build/Midframe.dmg
+#
 # Output: build/Midframe.app and build/Midframe-<version>.zip
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -65,6 +68,12 @@ cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 echo "==> Compiling the motion models (Models/*.mlpackage)"
 for m in Models/*.mlpackage; do xcrun coremlcompiler compile "$m" "$APP/Contents/Resources/" >/dev/null; done
 sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD/" Packaging/Info.plist > "$APP/Contents/Info.plist"
+if [[ -n "${MIDFRAME_RELEASE_REPO:-}" ]]; then
+    plutil -insert MidframeReleaseRepository -string "$MIDFRAME_RELEASE_REPO" "$APP/Contents/Info.plist"
+fi
+if [[ -n "${TEST_BUILD:-}" ]]; then
+    /usr/libexec/PlistBuddy -c "Delete :CFBundleShortVersionString" -c "Delete :CFBundleVersion" "$APP/Contents/Info.plist"
+fi
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
 if [[ "$IDENTITY" == "-" ]]; then
@@ -79,7 +88,7 @@ else
 fi
 codesign --verify --strict --verbose=2 "$APP"
 
-ZIP="build/Midframe-$VERSION.zip"
+if [[ -n "${TEST_BUILD:-}" ]]; then ZIP="build/Midframe.zip"; else ZIP="build/Midframe-$VERSION.zip"; fi
 rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
 
@@ -96,5 +105,17 @@ if [[ -n "${NOTARY_PROFILE:-}" ]]; then
     spctl --assess --type execute --verbose "$APP"
 fi
 
-echo "==> Done: $APP ($VERSION, build $BUILD)"
-echo "    $ZIP"
+if [[ -n "${TEST_BUILD:-}" ]]; then
+    echo "==> Packaging build/Midframe.dmg"
+    STAGE="$(mktemp -d)"
+    ditto "$APP" "$STAGE/Midframe.app"
+    ln -s /Applications "$STAGE/Applications"
+    hdiutil create -volname Midframe -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov build/Midframe.dmg >/dev/null
+    rm -rf "$STAGE"
+    echo "==> Done: $APP (unversioned test build)"
+    echo "    $ZIP"
+    echo "    build/Midframe.dmg"
+else
+    echo "==> Done: $APP ($VERSION, build $BUILD)"
+    echo "    $ZIP"
+fi

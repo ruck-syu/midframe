@@ -43,6 +43,8 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var cancellables: Set<AnyCancellable> = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // A previous update never confirmed a healthy launch: put the old version back and quit.
+        if model.updater.recoverAtLaunch() { return }
         let launchedAsLoginItem: Bool = {
             guard let event = NSAppleEventManager.shared().currentAppleEvent else { return false }
             return event.eventID == kAEOpenApplication
@@ -77,6 +79,27 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             .store(in: &cancellables)
         model.startAutoAttachMonitoring()
+        model.updater.relaunch = { [weak self] in
+            guard let self else { throw CancellationError() }
+            self.model.stopAutoAttachMonitoring()
+            await self.model.stop()
+            // Free the global shortcuts before the new instance registers them.
+            self.startStopHotKey = nil
+            self.toggleHUDHotKey = nil
+            self.dumpHotKey = nil
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.createsNewApplicationInstance = true
+            let app = try await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)
+            return { app.isTerminated }
+        }
+        // The update was abandoned or rolled back after `relaunch` stopped things.
+        model.updater.resume = { [weak self] in
+            guard let self else { return }
+            self.model.startAutoAttachMonitoring()
+            self.syncHotKeys(startStop: self.model.startStopShortcut, toggleHUD: self.model.toggleHUDShortcut,
+                             dump: self.model.dumpShortcut, recording: self.model.isRecordingShortcut)
+        }
+        model.updater.schedule(launch: true)
         if !launchedAsLoginItem { showSettings() }
     }
 
@@ -90,6 +113,8 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // A clean quit is not a crash: don't roll back an update the user simply closed.
+        model.updater.confirmLaunch()
         model.stopAutoAttachMonitoring()
         closeMenuPanel()
         // Best effort; the capture stream stops with the process anyway.
@@ -169,12 +194,7 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func updateStatusItem(running: Bool, status: String) {
         guard let button = statusItem?.button else { return }
-        let name = running ? "square.stack.3d.forward.dottedline.fill" : "square.stack.3d.forward.dottedline"
-        let fallback = running ? "rectangle.stack.fill" : "rectangle.stack"
-        let image = NSImage(systemSymbolName: name, accessibilityDescription: "Midframe")
-            ?? NSImage(systemSymbolName: fallback, accessibilityDescription: "Midframe")
-        image?.isTemplate = true
-        button.image = image
+        button.image = running ? StatusIcon.running : StatusIcon.idle
         button.toolTip = "Midframe · \(status)"
     }
 

@@ -38,6 +38,24 @@ Midframe runs in the menu bar (no Dock icon). The settings window lets you:
 
 The version comes from `VERSION`. The bundle id is `dev.midframe.Midframe`.
 
+### Updates and publishing
+
+Open **About Midframe** in the menu bar popover or **Settings → About**. Versioned GUI builds check on launch and every 24 hours while running. A manual check resets the daily timer. The popover shows the available version. Downloads, installation and restart require a click. Unversioned `TEST_BUILD=1` builds and CLI sessions skip checks.
+
+The updater fetches `releases/latest/download/latest.json` over HTTPS without using the rate-limited GitHub API. The release tag must be `vMAJOR.MINOR.PATCH`, with a `Midframe-MAJOR.MINOR.PATCH.zip` asset. The manifest supplies the version, notes, archive size in bytes and SHA-256 digest. Midframe checks the size and digest before extraction, then requires the signed app to satisfy the running app's macOS designated requirement, bundle ID and advertised version. Developer ID updates must keep the same team. Local builds require the same local certificate. Moving from local or ad-hoc builds to Developer ID requires a manual install.
+
+**Private source repository.** The default `ruck-syu/midframe` is private. Anonymous checks will report an unavailable release until there is a public feed. Create an initialized public distribution repository with a default branch for **only** the ZIP, manifest and release notes. Set `MIDFRAME_RELEASE_REPO=owner/repository` when building the first distributed app and all subsequent releases. Changing the repository requires delivering a build with the new setting through the old channel or reinstalling manually. If binaries must stay private, this anonymous channel is unsuitable. Never ship a GitHub token in the bundle.
+
+On the publishing Mac, ensure `jq` and the GitHub CLI are available and sign in with `gh auth login` using an account with Contents write access to the distribution repository. Install the Developer ID identity and create the notary profile as above. From a clean checkout, set `VERSION` to a higher stable version, prepare public release notes, then run the following with your actual repository and identity.
+
+```sh
+MIDFRAME_RELEASE_REPO=ruck-syu/midframe-releases \
+SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" \
+NOTARY_PROFILE=fg ./scripts/release.sh release-notes.md
+```
+
+The script builds, signs, notarizes and staples via `scripts/build-app.sh`, validates the package and publishes a latest GitHub Release. With a separate distribution repository, GitHub tags its default branch. Keep the corresponding source revision in the private repo. CI runs the offline `--check-package` path with ad-hoc signing. It needs no distribution secrets. Install the first signed ZIP manually in a writable Applications folder and reopen it there. A read-only disk image or App Translocation prevents in-place updates.
+
 ## Command line
 
 Run with arguments, the same binary works as a CLI. When the binary runs from a terminal, the terminal holds the Screen Recording permission.
@@ -65,7 +83,7 @@ ml/scripts/compare_clip.sh clip.mp4 game              # …on any video, with si
 | `--log` | print the stats to stdout |
 | `--no-hud` | hide the on-screen stats |
 
-Quit with Ctrl-C or with the **FG** menu bar item.
+Quit with Ctrl-C or choose **Quit Midframe** from the three-frame icon in the menu bar.
 
 ## HUD
 
