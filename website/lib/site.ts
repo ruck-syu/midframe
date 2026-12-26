@@ -1,3 +1,11 @@
+const releaseRepo = process.env.NEXT_PUBLIC_RELEASE_REPO?.trim() || ''
+const downloadUrl = process.env.NEXT_PUBLIC_DOWNLOAD_URL?.trim() || null
+const repoUrl = releaseRepo
+  ? /^https?:\/\//.test(releaseRepo)
+    ? releaseRepo
+    : `https://github.com/${releaseRepo.replace(/^\/+|\/+$/g, '')}`
+  : 'https://github.com/ruck-syu/midframe'
+
 /**
  * Facts about Midframe that the site displays. Every value here must come
  * from the repository (README, VERSION, Packaging/Info.plist) — never invent
@@ -7,14 +15,18 @@ export const site = {
   name: 'Midframe',
   /** From ../VERSION at build time. */
   version: process.env.NEXT_PUBLIC_MIDFRAME_VERSION || null,
-  /** git remote origin. The repository is currently private. */
-  repoUrl: 'https://github.com/ruck-syu/midframe',
-  repoIsPublic: false,
   /**
-   * Set this to a published release asset when one exists. While it is null
-   * the Download buttons lead to the build-from-source instructions.
+   * Release repository URL. Set NEXT_PUBLIC_RELEASE_REPO (e.g. "owner/repo"
+   * or a full URL) when publishing to a public repository.
    */
-  downloadUrl: null as string | null,
+  repoUrl,
+  repoIsPublic: Boolean(releaseRepo),
+  /**
+   * Set NEXT_PUBLIC_DOWNLOAD_URL to a published release asset when one exists.
+   * While it is null the Download buttons lead to the build-from-source
+   * instructions.
+   */
+  downloadUrl,
   /** LSMinimumSystemVersion in Packaging/Info.plist. */
   minMacOS: '14.0',
   bundleId: 'dev.midframe.Midframe',

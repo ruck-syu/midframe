@@ -25,7 +25,8 @@ function tex(w: number, h: number, paint: (g: CanvasRenderingContext2D) => void,
   const c = document.createElement('canvas')
   c.width = w
   c.height = h
-  paint(c.getContext('2d')!)
+  const g = c.getContext('2d')
+  if (g) paint(g)
   const t = new THREE.CanvasTexture(c)
   t.colorSpace = THREE.SRGBColorSpace
   t.wrapS = t.wrapT = THREE.RepeatWrapping

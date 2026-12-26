@@ -120,7 +120,7 @@ final class QualityGate {
                               lowConfidenceFraction: 0)
         }
         let blockCount = grid.width * grid.height
-        let lumaDelta = Float(abs(Int64(sums.y) - Int64(sums.x))) / (1024 * Float(blockCount))
+        let lumaDelta = blockCount > 0 ? Float(abs(Int64(sums.y) - Int64(sums.x))) / (1024 * Float(blockCount)) : 0
         let fraction = sums.z > 0 ? Float(sums.w) / Float(sums.z) : 0
         let isGame = content == .games
         let hardFlash = lumaDelta > (isGame ? 0.28 : 0.25)
@@ -240,8 +240,8 @@ final class HUDMaskTracker {
                 streak = (previous, next)
             }
         }
-        guard let streak, let enc = commandBuffer()?.makeComputeCommandEncoder() else { return nil }
-        let mask = pool.make(w, h, .r8Unorm)
+        guard let streak, let mask = pool.make(w, h, .r8Unorm),
+              let enc = commandBuffer()?.makeComputeCommandEncoder() else { return nil }
         var flags = SIMD2<UInt32>(changeMask == nil ? 0 : 1, hasPreviousStreak ? 1 : 0)
         enc.setComputePipelineState(pipeline)
         enc.setTexture(prevLuma, index: 0)
@@ -316,6 +316,8 @@ kernel void fg_quality_gate(texture2d<float, access::read> prev [[texture(0)]],
                             device atomic_uint* counters [[buffer(0)]],
                             constant GateParams& P [[buffer(1)]],
                             uint2 gid [[thread_position_in_grid]]) {
+    uint outWidth = prev.get_width(), outHeight = prev.get_height();
+    if (gid.x >= outWidth || gid.y >= outHeight) return;
     constexpr sampler linear(coord::normalized, filter::linear, address::clamp_to_edge);
     float a = prev.read(gid).r;
     float b = cur.read(gid).r;
@@ -365,6 +367,8 @@ kernel void fg_hud_track(texture2d<float, access::read> prev [[texture(0)]],
                           texture2d<half, access::write> hud [[texture(5)]],
                           constant uint2& flags [[buffer(0)]],
                           uint2 gid [[thread_position_in_grid]]) {
+    uint outWidth = prev.get_width(), outHeight = prev.get_height();
+    if (gid.x >= outWidth || gid.y >= outHeight) return;
     float a = prev.read(gid).r;
     float b = cur.read(gid).r;
     bool consistent = flags.x != 0 ? change.read(gid).r == 0.0h : abs(a - b) < 0.01;

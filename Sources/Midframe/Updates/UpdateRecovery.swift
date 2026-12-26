@@ -76,8 +76,9 @@ struct UpdateRecovery {
 
     /// Called by the new version after a healthy period or on a clean quit.
     @discardableResult
-    func confirm() -> Bool {
+    func confirm(expectedVersion: String? = nil) -> Bool {
         guard var marker = load(), !marker.confirmed, marker.launches > 0 else { return false }
+        if let expectedVersion, marker.installed != expectedVersion { return false }
         marker.confirmed = true
         try? save(marker)
         return true
@@ -106,7 +107,9 @@ struct UpdateRecovery {
 
     private func discard(_ marker: UpdateMarker) {
         let folder = marker.backup.deletingLastPathComponent()
-        if folder.lastPathComponent.hasPrefix(UpdateInstaller.stagePrefix) {
+        if folder.lastPathComponent.hasPrefix(UpdateInstaller.stagePrefix),
+           let values = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+           values.isDirectory == true, values.isSymbolicLink != true {
             try? FileManager.default.removeItem(at: folder)
         }
         remove()

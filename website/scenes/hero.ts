@@ -32,8 +32,8 @@ function makeCanvas(w: number, h: number, paint: (g: CanvasRenderingContext2D) =
   const c = document.createElement('canvas')
   c.width = w
   c.height = h
-  const g = c.getContext('2d')!
-  paint(g)
+  const g = c.getContext('2d')
+  if (g) paint(g)
   const tex = new THREE.CanvasTexture(c)
   tex.colorSpace = THREE.SRGBColorSpace
   tex.anisotropy = 4

@@ -202,15 +202,17 @@ function roadster(g: Brush, x: number, y: number, t: number) {
 export function createRoadScene() {
   const sky = document.createElement('canvas')
   const frame = document.createElement('canvas')
-  const g = frame.getContext('2d')!
+  const g = frame.getContext('2d')
   return create2DScene({
     maxDpr: 1,
     draw(ctx, w, h, { tCam: t }) {
+      if (!g) return
       const width = Math.ceil((w / h) * height)
       if (frame.width !== width || frame.height !== height) {
         sky.width = frame.width = width
         sky.height = frame.height = height
-        landscape(sky.getContext('2d')!, width)
+        const sg = sky.getContext('2d')
+        if (sg) landscape(sg, width)
       }
       g.drawImage(sky, 0, 0)
       for (let i = 0; i < 6; i++) {

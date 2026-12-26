@@ -1,6 +1,6 @@
 # Midframe
 
-Screen-capture frame generation prototype for Apple Silicon Macs. It captures a window or display with ScreenCaptureKit, estimates motion on the GPU, synthesizes in-between frames and presents them in a click-through overlay that is paced to the display's refresh rate.
+Screen-capture frame generation for Apple Silicon Macs. It captures a window or display with ScreenCaptureKit, estimates motion on the GPU, synthesizes in-between frames and presents them in a click-through overlay that is paced to the display's refresh rate.
 
 **Status:** packaged as a menu bar app with a settings window. Interpolation runs at 2×, 3× or "auto" (one frame per display refresh).
 
@@ -130,7 +130,7 @@ CADisplayLink ─► Pacer: content time r = vsync − delay ─► pick frames 
 - Each source frame is shrunk on the GPU to 960×544 and the model predicts, for the midpoint, where every pixel's content is in each frame plus a blend mask, at 1/4 of that size. The warp runs at full resolution, so output sharpness doesn't depend on the model's input size. Other phases (3×, auto) follow each motion trajectory back to the midpoint, so one inference serves every phase.
 - The model is pipelined with capture: it gets a whole source interval, and a frame that arrives while the previous inference is still running uses the classic fields instead of waiting.
 - **Hybrid warp:** the classic analysis still runs. Static pixels (HUD, UI, subtitles) are decided exactly as in the classic warp. A clean classic match (exact block match, or a good match on a dominant motion such as a pan or scroll) wins, because the model's soft 1/4-res fields blur rigid edges and miss periodic motion like scrolling text. Everywhere classic has no clean answer (deforming, blurred, noisy real content) the model decides.
-- **Anime** uses `Models/MidNet-anime.mlpackage`, fine-tuned on 40 anime fight clips (≤30 fps uploads only; held drawings collapsed so the model learns real drawing-to-drawing motion). Each content mode uses `Models/MidNet-<anime|game|video>` when present, else the general model; without an anime model, anime falls back to the classic anime warp.
+- **Anime** uses `Models/MidNet-anime.mlpackage`, fine-tuned on 40 anime fight clips (≤30 fps uploads only; held drawings collapsed so the model learns real drawing-to-drawing motion). Each content mode uses `Models/MidNet`, `Models/MidNet-anime`, or `Models/MidNet-game` when present, else the general model; without an anime model, anime falls back to the classic anime warp.
 
 **Classic** is the GPU-only pipeline described below.
 
@@ -147,7 +147,7 @@ On anime, a plain cross-fade still scores highest by PSNR: drawings change unpre
 
 On the synthetic self-test scenes, which are classic's home ground, neural is within 0.6 dB of classic or better everywhere. The general model was trained 32 k more steps with 30% synthetic samples (fast pans, hard-edged objects, scrolling text, HUD overlays; `ml/midframe_ml/synthetic.py`); it gained little on those samples themselves, which the 1/4-res motion output struggles to represent, so the hybrid's classic fallback remains important there.
 
-Model cost per source frame at 3456×2168: shrink ~1 ms (GPU) + inference 6–14 ms (Neural Engine; the Neural Engine is slower when idle between frames). The neural warp costs ~3.5 ms per output frame for a whole-screen pan (classic: 2.7 ms). A 768×432 model is ~1.5× faster for −0.5 dB (`python -m midframe_ml.export --width 768 --height 432`, then point `MIDFRAME_MODEL` at it).
+Model cost per source frame at 3456×2168: shrink ~1 ms (GPU) + inference 6–14 ms (Neural Engine; the Neural Engine is slower when idle between frames). The neural warp costs ~3.5 ms per output frame for a whole-screen pan (classic: 2.5 ms). A 768×432 model is ~1.5× faster for −0.5 dB (`python -m midframe_ml.export --width 768 --height 432`, then point `MIDFRAME_MODEL` at it).
 
 ## Measured (M1 Pro, 3456×2168)
 

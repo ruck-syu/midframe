@@ -87,18 +87,22 @@ export function Pipeline() {
       const fc = flowRef.current
       if (fc) {
         const { w, h, dpr } = fitCanvas(fc)
-        const g = fc.getContext('2d')!
-        g.setTransform(dpr, 0, 0, dpr, 0, 0)
-        drawFlow(g, w / dpr, h / dpr, t, st.current.sel)
+        const g = fc.getContext('2d')
+        if (g) {
+          g.setTransform(dpr, 0, 0, dpr, 0, 0)
+          drawFlow(g, w / dpr, h / dpr, t, st.current.sel)
+        }
       }
       const vc = viewRef.current
       if (vc) {
         const { w, h, dpr } = fitCanvas(vc)
-        const g = vc.getContext('2d')!
-        g.setTransform(dpr, 0, 0, dpr, 0, 0)
-        g.fillStyle = '#0B0C0F'
-        g.fillRect(0, 0, w / dpr, h / dpr)
-        STAGES[st.current.sel].draw(g, w / dpr, h / dpr, t, { vectors: st.current.vectors })
+        const g = vc.getContext('2d')
+        if (g) {
+          g.setTransform(dpr, 0, 0, dpr, 0, 0)
+          g.fillStyle = '#0B0C0F'
+          g.fillRect(0, 0, w / dpr, h / dpr)
+          STAGES[st.current.sel].draw(g, w / dpr, h / dpr, t, { vectors: st.current.vectors })
+        }
       }
       if (!reduced) id = requestAnimationFrame(loop)
     }

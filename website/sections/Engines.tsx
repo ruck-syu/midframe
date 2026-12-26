@@ -52,9 +52,11 @@ export function Engines() {
       const c = canvasRef.current
       if (c) {
         const { w, h, dpr } = fitCanvas(c)
-        const g = c.getContext('2d')!
-        g.setTransform(dpr, 0, 0, dpr, 0, 0)
-        drawEngineView(g, w / dpr, h / dpr, reduced ? 1.3 : st.current.t, st.current.engine, st.current.view)
+        const g = c.getContext('2d')
+        if (g) {
+          g.setTransform(dpr, 0, 0, dpr, 0, 0)
+          drawEngineView(g, w / dpr, h / dpr, reduced ? 1.3 : st.current.t, st.current.engine, st.current.view)
+        }
       }
       if (!reduced) id = requestAnimationFrame(loop)
     }

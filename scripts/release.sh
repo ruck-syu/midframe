@@ -16,6 +16,14 @@ if [[ ! "$repo" =~ ^[a-zA-Z0-9-]+/[a-zA-Z0-9_-][a-zA-Z0-9._-]*$ ]]; then
     exit 1
 fi
 
+tmp_paths=()
+cleanup() {
+    if [[ ${#tmp_paths[@]} -gt 0 ]]; then
+        rm -rf "${tmp_paths[@]}"
+    fi
+}
+trap cleanup EXIT
+
 app=build/Midframe.app
 zip="build/Midframe-$version.zip"
 manifest=build/latest.json
@@ -25,9 +33,27 @@ prepare_manifest() {
     test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$version"
     test "$(plutil -extract MidframeReleaseRepository raw "$plist")" = "$repo"
     codesign --verify --strict --deep "$app"
+
     local bytes digest
     bytes="$(stat -f %z "$zip")"
     test "$bytes" -le 268435456
+
+    # Validate the built ZIP itself: extract and check bundle metadata, signature, entry count and total size.
+    local extract_dir extracted_app extracted_plist entry_count extracted_bytes
+    extract_dir="$(mktemp -d)"
+    tmp_paths+=("$extract_dir")
+    /usr/bin/tar -xf "$zip" -C "$extract_dir" Midframe.app
+    extracted_app="$extract_dir/Midframe.app"
+    extracted_plist="$extracted_app/Contents/Info.plist"
+    test "$(plutil -extract CFBundleIdentifier raw "$extracted_plist")" = "dev.midframe.Midframe"
+    test -n "$(plutil -extract CFBundleVersion raw "$extracted_plist")"
+    test "$(plutil -extract CFBundleShortVersionString raw "$extracted_plist")" = "$version"
+    codesign --verify --deep --strict "$extracted_app"
+    entry_count="$(find "$extract_dir" -mindepth 1 | wc -l | tr -d ' ')"
+    test "$entry_count" -le 20000
+    extracted_bytes="$(find "$extract_dir" -type f -exec stat -f %z {} + | awk '{sum += $1} END {print sum + 0}')"
+    test "$extracted_bytes" -le 1073741824
+
     digest="$(shasum -a 256 "$zip" | cut -d ' ' -f1)"
     jq -n --arg version "$version" --rawfile notes "$1" --argjson size "$bytes" --arg sha256 "$digest" \
         '{version: $version, notes: $notes, size: $size, sha256: $sha256}' > "$manifest"
@@ -59,8 +85,8 @@ if gh api "repos/$repo/git/ref/tags/v$version" >/dev/null 2>&1 \
     exit 1
 fi
 published_json="$(mktemp)"
-trap 'rm -f "$published_json"' EXIT
-status="$(curl -sSL -o "$published_json" -w '%{http_code}' "https://github.com/$repo/releases/latest/download/latest.json")" || {
+tmp_paths+=("$published_json")
+status="$(curl -sSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 -o "$published_json" -w '%{http_code}' "https://github.com/$repo/releases/latest/download/latest.json")" || {
     echo "Couldn't fetch the published manifest from $repo." >&2
     exit 1
 }
@@ -85,8 +111,22 @@ fi
 MIDFRAME_RELEASE_REPO="$repo" ./scripts/build-app.sh
 prepare_manifest "$1"
 xcrun stapler validate "$app"
-args=(--repo "$repo" --latest --title "Midframe $version" --notes-file "$1")
+
+notes_file="$(mktemp)"
+tmp_paths+=("$notes_file")
+short_sha="$(git rev-parse --short HEAD)"
+cat "$1" > "$notes_file"
+printf '\n\n(source: %s)\n' "$short_sha" >> "$notes_file"
+
+args=(--repo "$repo" --draft --title "Midframe $version" --notes-file "$notes_file")
 if [[ "$repo" == ruck-syu/midframe ]]; then
     args+=(--target "$(git rev-parse HEAD)")
 fi
 gh release create "v$version" "$zip" "$manifest" "${args[@]}"
+
+assets="$(gh release view "v$version" --repo "$repo" --json assets --jq '.assets | map(.name)')"
+echo "$assets" | jq -e --arg z "Midframe-$version.zip" 'index($z) != null and index("latest.json") != null' >/dev/null || {
+    echo "Draft release v$version is missing expected assets; leaving it unpublished." >&2
+    exit 1
+}
+gh release edit "v$version" --repo "$repo" --draft=false --latest

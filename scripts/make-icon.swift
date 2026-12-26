@@ -135,6 +135,10 @@ frame(x: 512, y: 500, top: 0xc6ffe0, bottom: 0x58f8bf, edge: 0x14b2a0, generated
 let png = bitmap(1024)
 png.interpolationQuality = .high
 png.draw(canvas.makeImage()!, in: CGRect(x: 0, y: 0, width: 1024, height: 1024))
+guard CommandLine.arguments.count >= 2 else {
+    FileHandle.standardError.write(Data("Usage: swift scripts/make-icon.swift <out.png>\n".utf8))
+    exit(1)
+}
 let url = URL(fileURLWithPath: CommandLine.arguments[1])
 let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)!
 CGImageDestinationAddImage(destination, png.makeImage()!, nil)

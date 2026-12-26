@@ -21,7 +21,7 @@ final class GlobalMotion {
     private static let stationary = [SIMD2<Float>.zero]
     private let n = GlobalMotion.tileSize
     private let log2n: vDSP_Length
-    private let setup: FFTSetup
+    private let setup: FFTSetup?
     private let window: [Float]
     private let lock = NSLock()
     private let spatial: UnsafeMutablePointer<Float>
@@ -40,7 +40,7 @@ final class GlobalMotion {
 
     init() {
         log2n = vDSP_Length(log2(Double(GlobalMotion.tileSize)))
-        setup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))!
+        setup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
         let packedCount = n * n / 2
         spatial = .allocate(capacity: n * n)
         magnitudes = .allocate(capacity: packedCount)
@@ -57,7 +57,7 @@ final class GlobalMotion {
     }
 
     deinit {
-        vDSP_destroy_fftsetup(setup)
+        if let setup { vDSP_destroy_fftsetup(setup) }
         spatial.deallocate()
         magnitudes.deallocate()
         for spectrum in cached + [incoming, crossPower, fftScratch] {
@@ -84,6 +84,7 @@ final class GlobalMotion {
     func estimate(tilesA: UnsafePointer<Float>, tilesB: UnsafePointer<Float>, count: Int,
                   tileSetIDA: UInt64? = nil, tileSetIDB: UInt64? = nil) -> [SIMD2<Float>] {
         precondition(count >= 0 && count <= Self.maxTiles)
+        guard setup != nil else { return [] }
         lock.lock(); defer { lock.unlock() }
         let reuse = tileSetIDA != nil && tileSetIDA == cachedID
         var found = 0
@@ -188,6 +189,11 @@ final class GlobalMotion {
         vDSP_vdiv(magnitudes, 1, c.imagp, stride, c.imagp, stride, count)
     }
 
+    static func validatePeak(dx: Float, dy: Float, strength: Float) -> (v: SIMD2<Float>, strength: Float)? {
+        guard strength.isFinite, dx.isFinite, dy.isFinite, strength > 0.06 else { return nil }
+        return (SIMD2(dx * 2, dy * 2), strength)
+    }
+
     private func peak(in power: DSPSplitComplex) -> Peak? {
         var packed = power
         // The inverse packs even/odd spatial samples into real/imag and has the same scale as zip.
@@ -200,18 +206,20 @@ final class GlobalMotion {
         var maxI: vDSP_Length = 0
         vDSP_maxvi(spatial, 1, &maxV, &maxI, vDSP_Length(n * n))
         let strength = maxV / Float(n * n)
-        guard strength > 0.06 else { return nil }
+        guard strength.isFinite, strength > 0.06, Int(maxI) < n * n else { return nil }
         let px = Int(maxI) % n, py = Int(maxI) / n
         func at(_ x: Int, _ y: Int) -> Float { spatial[((y + n) % n) * n + (x + n) % n] }
         func sub(_ l: Float, _ c: Float, _ r: Float) -> Float {
             let d = l - 2 * c + r
-            return abs(d) < 1e-9 ? 0 : max(-0.5, min(0.5, 0.5 * (l - r) / d))
+            guard d.isFinite, abs(d) >= 1e-9 else { return 0 }
+            let offset = 0.5 * (l - r) / d
+            return offset.isFinite ? max(-0.5, min(0.5, offset)) : 0
         }
         var dx = Float(px) + sub(at(px - 1, py), maxV, at(px + 1, py))
         var dy = Float(py) + sub(at(px, py - 1), maxV, at(px, py + 1))
         if dx > Float(n / 2) { dx -= Float(n) }
         if dy > Float(n / 2) { dy -= Float(n) }
-        return (SIMD2(dx * 2, dy * 2), strength)          // half-res → full-res px
+        return Self.validatePeak(dx: dx, dy: dy, strength: strength)          // half-res → full-res px
     }
 
     private func statistics(_ src: UnsafePointer<Float>) -> (mean: Float, sd: Float) {
@@ -236,6 +244,7 @@ final class GlobalMotion {
     }
 
     private func transform(_ spectrum: DSPSplitComplex, direction: FFTDirection) {
+        guard let setup else { return }
         var spectrum = spectrum, scratch = fftScratch
         vDSP_fft2d_zript(setup, &spectrum, 1, 0, &scratch, log2n, log2n, direction)
     }

@@ -4,3 +4,7 @@
 DerivedData/
 build/
 Models/*.prev/
+.DS_Store
+**/.DS_Store
+.gstack/
+*.swp

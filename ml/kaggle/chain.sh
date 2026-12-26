@@ -6,6 +6,7 @@
 #   3. anime fine-tune on data/youtube_anime (~4 h) → fetch_finetuned.sh anime (installs if better)
 # Log: ml/runs/chain.log. Start with:  caffeinate -is nohup ml/kaggle/chain.sh >> ml/runs/chain.log 2>&1 &
 set -uo pipefail
+KAGGLE_USER="${KAGGLE_USER:?Set KAGGLE_USER to your Kaggle username}"
 cd "$(dirname "$0")/.."
 KG="uvx --from kaggle kaggle"
 ROOT=$(cd .. && pwd)
@@ -13,10 +14,10 @@ log() { echo "$(date '+%F %T') $*"; }
 
 wait_kernel() {   # $1 = kernel slug; 0 = complete
     while true; do
-        st=$($KG kernels status "dedruck/$1" 2>&1 | tail -1)
+        st=$($KG kernels status "$KAGGLE_USER/$1" 2>&1 | tail -1)
         case "$st" in
             *COMPLETE*) log "$1 complete"; return 0 ;;
-            *ERROR*|*CANCEL*) log "$1 failed: $st"; $KG kernels logs "dedruck/$1" 2>/dev/null | tail -20; return 1 ;;
+            *ERROR*|*CANCEL*) log "$1 failed: $st"; $KG kernels logs "$KAGGLE_USER/$1" 2>/dev/null | tail -20; return 1 ;;
         esac
         sleep 300
     done
@@ -48,8 +49,8 @@ wait_kernel midframe-train || exit 1
 # 2: the synthetic run trains on Colab (ml/colab/watch_synth.sh pulls its checkpoints); publish it.
 #    If Colab dropped the session early, Kaggle resumes the same run from the last pulled checkpoint.
 publish_dir() {   # $1 = dir with last.pt/best.pt/log.jsonl, $2 = dataset slug
-    echo "{\"title\": \"$2\", \"id\": \"dedruck/$2\", \"licenses\": [{\"name\": \"other\"}]}" > "$1/dataset-metadata.json"
-    if $KG datasets status "dedruck/$2" >/dev/null 2>&1; then $KG datasets version -p "$1" -m "checkpoint $(date +%F_%H%M)" -q
+    echo "{\"title\": \"$2\", \"id\": \"$KAGGLE_USER/$2\", \"licenses\": [{\"name\": \"other\"}]}" > "$1/dataset-metadata.json"
+    if $KG datasets status "$KAGGLE_USER/$2" >/dev/null 2>&1; then $KG datasets version -p "$1" -m "checkpoint $(date +%F_%H%M)" -q
     else $KG datasets create -p "$1" -q; fi
 }
 while [[ ! -f runs/colab_synth/STATUS ]]; do sleep 300; done
@@ -58,7 +59,7 @@ D=kaggle/ckpt_ds_synth; rm -rf "$D"; mkdir -p "$D"
 cp runs/colab_synth/last.pt runs/colab_synth/best.pt runs/colab_synth/log.jsonl "$D/" 2>/dev/null
 if [[ $(cat runs/colab_synth/STATUS) == lost ]] && ! grep -q '"step": 32000' runs/colab_synth/log.jsonl 2>/dev/null; then
     [[ -f $D/last.pt ]] && publish_dir "$D" midframe-ckpt-synth && sleep 180
-    sed -i '' 's#"dedruck/midframe-ckpt"\]#"dedruck/midframe-ckpt", "dedruck/midframe-ckpt-synth"]#' kaggle/train_synth/kernel-metadata.json
+    sed -i '' "s#\"<KAGGLE_USER>/midframe-ckpt\"\\]#\"$KAGGLE_USER/midframe-ckpt\", \"$KAGGLE_USER/midframe-ckpt-synth\"]#; s#<KAGGLE_USER>#$KAGGLE_USER#g" kaggle/train_synth/kernel-metadata.json
     push kaggle/train_synth || { log "could not start midframe-train-synth"; exit 1; }
     wait_kernel midframe-train-synth || exit 1
     ./kaggle/publish_checkpoint.sh synth && sleep 180

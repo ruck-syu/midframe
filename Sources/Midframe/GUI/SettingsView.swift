@@ -1,3 +1,4 @@
+import ServiceManagement
 import SwiftUI
 
 struct SettingsView: View {
@@ -311,6 +312,8 @@ struct SettingsView: View {
                 HStack(spacing: 8) {
                     Button("Open System Settings", action: model.requestPermission)
                         .settingsButtonStyle(prominent: true)
+                    Button("Relaunch", action: model.relaunchApp)
+                        .settingsButtonStyle()
                     Button("Check Again", action: refreshTargets)
                         .settingsButtonStyle()
                 }
@@ -475,7 +478,33 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
+
+                        if model.launchAtLoginRequiresApproval {
+                            Button("Open Login Items…") {
+                                SMAppService.openSystemSettingsLoginItems()
+                            }
+                            .settingsButtonStyle()
+                            .controlSize(.small)
+                            .padding(.top, 2)
+                        }
                     }
+                }
+
+                rowDivider
+
+                settingsRow {
+                    LabeledContent {
+                        settingsSwitch("Developer tools", isOn: $model.developerToolsEnabled)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Developer tools")
+                            Text("Show frame dump controls, diagnostics overlay, and dump shortcut.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.vertical, 3)
                 }
             }
         }
@@ -683,43 +712,45 @@ struct SettingsView: View {
                 }
             }
 
-            settingsSection("Diagnostics") {
-                settingsRow {
-                    LabeledContent("Debug Overlay") {
-                        Picker("Debug Overlay", selection: $model.debugView) {
-                            ForEach(DebugView.allCases) { view in Text(view.label).tag(view) }
+            if model.developerToolsEnabled {
+                settingsSection("Diagnostics") {
+                    settingsRow {
+                        LabeledContent("Debug Overlay") {
+                            Picker("Debug Overlay", selection: $model.debugView) {
+                                ForEach(DebugView.allCases) { view in Text(view.label).tag(view) }
+                            }
+                            .pickerStyle(.menu)
+                            .labelsHidden()
+                            .controlSize(.small)
                         }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
-                        .controlSize(.small)
                     }
-                }
 
-                rowDivider
+                    rowDivider
 
-                settingsRow {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
-                            Button("Capture Frame Dump", action: model.captureFrameDump)
-                                .settingsButtonStyle()
-                                .disabled(!model.canCaptureFrameDump)
-                            if model.lastDumpURL != nil {
-                                Button("Reveal in Finder", action: model.revealLastDump)
+                    settingsRow {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                Button("Capture Frame Dump", action: model.captureFrameDump)
+                                    .settingsButtonStyle()
+                                    .disabled(!model.canCaptureFrameDump)
+                                if model.lastDumpURL != nil {
+                                    Button("Reveal in Finder", action: model.revealLastDump)
+                                        .settingsButtonStyle()
+                                }
+                                Button("Inspect Dumps…", action: model.openDumpInspector)
                                     .settingsButtonStyle()
                             }
-                            Button("Inspect Dumps…", action: model.openDumpInspector)
-                                .settingsButtonStyle()
-                        }
-                        .controlSize(.small)
+                            .controlSize(.small)
 
-                        if let status = model.dumpStatus {
-                            Text(status)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                            if let status = model.dumpStatus {
+                                Text(status)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
@@ -751,16 +782,18 @@ struct SettingsView: View {
                     }
                 }
 
-                rowDivider
+                if model.developerToolsEnabled {
+                    rowDivider
 
-                settingsRow {
-                    LabeledContent("Capture frame dump") {
-                        ShortcutRecorderView(actionName: "Capture frame dump",
-                                             shortcut: model.dumpShortcut, allowClear: true,
-                                             isRecordingGlobally: $model.isRecordingShortcut,
-                                             conflictMessage: $model.shortcutConflictMessage,
-                                             onRecord: { model.setDumpShortcut($0) },
-                                             onClear: { model.setDumpShortcut(nil) })
+                    settingsRow {
+                        LabeledContent("Capture frame dump") {
+                            ShortcutRecorderView(actionName: "Capture frame dump",
+                                                 shortcut: model.dumpShortcut, allowClear: true,
+                                                 isRecordingGlobally: $model.isRecordingShortcut,
+                                                 conflictMessage: $model.shortcutConflictMessage,
+                                                 onRecord: { model.setDumpShortcut($0) },
+                                                 onClear: { model.setDumpShortcut(nil) })
+                        }
                     }
                 }
             }
@@ -1145,6 +1178,23 @@ private struct UpdateControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let notice = updater.rollbackNotice {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "arrow.uturn.backward.circle.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                    Text(notice)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Dismiss", action: updater.dismissRollbackNotice)
+                        .settingsButtonStyle()
+                        .controlSize(.small)
+                }
+                .padding(10)
+                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     if let current = updater.current, updater.enabled {
@@ -1162,7 +1212,11 @@ private struct UpdateControls: View {
                 }
                 Spacer()
                 if updater.enabled {
-                    Button("Check for Updates", action: updater.check)
+                    if updater.canCancel {
+                        Button("Cancel", action: updater.cancel)
+                            .settingsButtonStyle()
+                    }
+                    Button("Check for Updates") { updater.check() }
                         .settingsButtonStyle()
                         .disabled(updater.busy)
                 }
@@ -1178,17 +1232,32 @@ private struct UpdateControls: View {
             case .current:
                 Label("Midframe is up to date.", systemImage: "checkmark.circle")
             case .failed(let message):
-                Label(message, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.secondary).textSelection(.enabled)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                        .accessibilityHidden(true)
+                    Text(message)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Dismiss", action: updater.dismissError)
+                        .settingsButtonStyle()
+                        .controlSize(.small)
+                }
+                .padding(10)
+                .background(.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
             case .downloading(let bytes):
-                if let total = updater.available?.size {
-                    let fraction = Double(bytes) / Double(total)
+                if let total = updater.available?.size, total > 0 {
+                    let fraction = min(1, max(0, Double(bytes) / Double(total)))
                     ProgressView(value: fraction) {
                         Text("Downloading \(fraction.formatted(.percent.precision(.fractionLength(0))))")
                     } currentValueLabel: {
                         Text("\(formatted(bytes)) of \(formatted(total))").monospacedDigit()
                     }
                     .progressViewStyle(.linear)
+                } else {
+                    ProgressView("Downloading update…").controlSize(.small)
                 }
             case .installing:
                 ProgressView("Verifying and installing…").controlSize(.small)

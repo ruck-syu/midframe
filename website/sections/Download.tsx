@@ -81,17 +81,35 @@ open build/Midframe.app`}</code>
       </div>
 
       <footer className="bg-ink">
-        <div className="shell flex flex-col gap-5 py-9 md:flex-row md:items-center md:justify-between">
-          <a href="#top" aria-label="Midframe home">
-            <Wordmark />
-          </a>
-          <p className="max-w-xl text-sm leading-relaxed text-muted">
-            These browser demos show ideal in-between frames. They don’t run Midframe’s engine or simulate its delay. Measurements come
-            from the project README.
-          </p>
-          <a href="#top" className="shrink-0 font-semibold">
-            Back to top ↑
-          </a>
+        <div className="shell flex flex-col gap-6 py-9">
+          <div className="flex flex-col gap-5 md:flex-row md:items-center md:justify-between">
+            <a href="#top" aria-label="Midframe home">
+              <Wordmark />
+            </a>
+            <p className="max-w-xl text-sm leading-relaxed text-muted">
+              These browser demos show ideal in-between frames. They don’t run Midframe’s engine or simulate its delay. Measurements come
+              from the project README.
+            </p>
+            <a href="#top" className="shrink-0 font-semibold">
+              Back to top ↑
+            </a>
+          </div>
+          <div className="flex flex-col gap-3 border-t border-line pt-6 text-sm text-muted md:flex-row md:items-center md:justify-between">
+            <p>© 2026 Midframe</p>
+            <p className="max-w-xl leading-relaxed md:text-center">
+              All frame generation runs locally on your Mac with no telemetry. Optional update checks fetch release metadata from GitHub only.
+            </p>
+            <div className="flex flex-wrap items-center gap-4 shrink-0">
+              {site.downloadUrl && (
+                <a href={site.downloadUrl} rel="noopener" className="hover:text-fg">
+                  Releases
+                </a>
+              )}
+              <a href={site.repoUrl} rel="noopener" className="hover:text-fg">
+                GitHub{!site.repoIsPublic && ' (private)'}
+              </a>
+            </div>
+          </div>
         </div>
       </footer>
     </section>

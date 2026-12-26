@@ -38,6 +38,7 @@ struct ReleaseRepository {
 
 /// Derive download URLs from the configured repository and validated version.
 struct UpdateRelease {
+    static let maxNotesLength = 8_192
     let version: ReleaseVersion
     let notes: String
     let url: URL
@@ -60,13 +61,38 @@ struct UpdateRelease {
         }
         guard version > current else { return nil }
         let url = repository.releases.appending(path: "download/v\(version.string)/Midframe-\(version.string).zip")
-        return Self(version: version, notes: manifest.notes.trimmingCharacters(in: .whitespacesAndNewlines),
+        let trimmed = manifest.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        let boundedNotes = trimmed.count > maxNotesLength
+            ? String(trimmed.prefix(maxNotesLength - 1)) + "…"
+            : trimmed
+        return Self(version: version, notes: boundedNotes,
                     url: url, size: manifest.size, digest: manifest.sha256)
     }
 
     func verify(_ archive: Data) throws {
         guard archive.count == size,
               SHA256.hash(data: archive).map({ String(format: "%02x", $0) }).joined() == digest else {
+            throw UpdateError("The download failed its SHA-256 check. Try downloading again.")
+        }
+    }
+
+    func verify(fileAt url: URL) throws {
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true,
+              values.fileSize == size else {
+            throw UpdateError("The download failed its SHA-256 check. Try downloading again.")
+        }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        let chunkSize = 1024 * 1024
+        while true {
+            let chunk = try autoreleasepool { try handle.read(upToCount: chunkSize) }
+            guard let chunk, !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+        }
+        let computed = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        guard computed == digest else {
             throw UpdateError("The download failed its SHA-256 check. Try downloading again.")
         }
     }

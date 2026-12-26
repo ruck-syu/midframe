@@ -17,7 +17,8 @@ function grain(): HTMLCanvasElement[] {
   for (let k = 0; k < 6; k++) {
     const c = document.createElement('canvas')
     c.width = c.height = 160
-    const g = c.getContext('2d')!
+    const g = c.getContext('2d')
+    if (!g) continue
     const img = g.createImageData(160, 160)
     for (let i = 0; i < 160 * 160; i++) {
       const v = Math.floor(hash(i * 7 + k * 100003) * 255)

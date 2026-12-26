@@ -1,19 +1,38 @@
 'use client'
+import { useEffect, useState } from 'react'
 import { Wordmark } from '@/components/Logo'
 import { site } from '@/lib/site'
 
-function toggleTheme() {
-  const root = document.documentElement
-  const dark = getComputedStyle(root).colorScheme === 'dark'
-  root.dataset.theme = dark ? 'light' : 'dark'
-  try {
-    localStorage.setItem('midframe-theme', root.dataset.theme)
-  } catch {
-    // A theme switch still works for this visit if storage is disabled.
-  }
+function readIsDark() {
+  return getComputedStyle(document.documentElement).colorScheme === 'dark'
 }
 
 export function Nav() {
+  const [dark, setDark] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
+
+  useEffect(() => {
+    setDark(readIsDark())
+    const media = window.matchMedia('(prefers-color-scheme: dark)')
+    const sync = () => {
+      if (!document.documentElement.dataset.theme) setDark(media.matches)
+    }
+    media.addEventListener('change', sync)
+    return () => media.removeEventListener('change', sync)
+  }, [])
+
+  const toggleTheme = () => {
+    const root = document.documentElement
+    const next = !readIsDark()
+    root.dataset.theme = next ? 'dark' : 'light'
+    setDark(next)
+    try {
+      localStorage.setItem('midframe-theme', root.dataset.theme)
+    } catch {
+      // A theme switch still works for this visit if storage is disabled.
+    }
+  }
+
   return (
     <header id="top">
       <nav aria-label="Primary" className="shell masthead">
@@ -28,8 +47,9 @@ export function Nav() {
         <div className="flex items-center gap-1 sm:gap-5">
           <button
             type="button"
-            aria-label="Switch light or dark theme"
-            title="Switch theme"
+            aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'}
+            aria-pressed={dark}
+            title={dark ? 'Switch to light theme' : 'Switch to dark theme'}
             onClick={toggleTheme}
             className="theme-button"
           >
@@ -57,8 +77,29 @@ export function Nav() {
             </svg>
             {site.downloadUrl ? 'Download' : 'Get Midframe'}
           </a>
+          <button
+            type="button"
+            className="menu-toggle"
+            aria-label={menuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+            aria-expanded={menuOpen}
+            aria-controls="mobile-nav"
+            onClick={() => setMenuOpen((o) => !o)}
+          >
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
+              {menuOpen ? (
+                <path d="M6 6l12 12M18 6L6 18" />
+              ) : (
+                <path d="M4 7h16M4 12h16M4 17h16" />
+              )}
+            </svg>
+          </button>
         </div>
       </nav>
+      <div id="mobile-nav" className="shell mobile-nav" hidden={!menuOpen}>
+        <a href="#experience" onClick={() => setMenuOpen(false)}>Demos</a>
+        <a href="#preview" onClick={() => setMenuOpen(false)}>App preview</a>
+        <a href="#faq" onClick={() => setMenuOpen(false)}>FAQ</a>
+      </div>
     </header>
   )
 }
