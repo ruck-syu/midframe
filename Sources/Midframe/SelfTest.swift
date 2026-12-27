@@ -2314,9 +2314,51 @@ enum SelfTest {
     }
 
     static func crossfade(a: [UInt8], b: [UInt8], t: Double) -> [UInt8] {
-        var out = a
-        for i in 0..<out.count { out[i] = UInt8((Double(a[i]) * (1 - t) + Double(b[i]) * t).rounded()) }
-        return out
+        if t == 0.5 {
+            // Widen before adding so odd sums round up without overflow. Swift can
+            // vectorize this as a rounding halving add across all BGRA channels.
+            return [UInt8](unsafeUninitializedCapacity: a.count) { out, count in
+                for i in a.indices {
+                    out[i] = UInt8((UInt16(a[i]) + UInt16(b[i]) + 1) >> 1)
+                }
+                count = a.count
+            }
+        }
+        func reference(_ x: UInt8, _ y: UInt8) -> UInt8 {
+            UInt8((Double(x) * (1 - t) + Double(y) * t).rounded())
+        }
+        return [UInt8](unsafeUninitializedCapacity: a.count) { out, count in
+            count = a.count
+            // Amortize the table over at least four bytes per entry.
+            let pairCount = 256 * 256
+            guard a.count >= 4 * pairCount, (0...1).contains(t) else {
+                for i in a.indices { out[i] = reference(a[i], b[i]) }
+                return
+            }
+
+            // The weighted sum plus half a unit fits in UInt32 (255.5 * 2^24).
+            // Wrapping operators let Swift vectorize the loop without overflow checks.
+            let scale: UInt32 = 1 << 24
+            let right = UInt32((t * Double(scale)).rounded()), left = scale - right
+            func blend(_ x: UInt8, _ y: UInt8) -> UInt8 {
+                UInt8((UInt32(x) &* left &+ UInt32(y) &* right &+ scale / 2) >> 24)
+            }
+
+            // Quantizing t can change rounding near half-integers. Only use the
+            // integer loop if it agrees with Double for every possible byte pair.
+            var exact = true
+            var table = [UInt8](repeating: 0, count: pairCount)
+            for i in table.indices {
+                let x = UInt8(i >> 8), y = UInt8(i & 255)
+                table[i] = reference(x, y)
+                if table[i] != blend(x, y) { exact = false }
+            }
+            if exact {
+                for i in a.indices { out[i] = blend(a[i], b[i]) }
+            } else {
+                for i in a.indices { out[i] = table[Int(a[i]) << 8 | Int(b[i])] }
+            }
+        }
     }
 
     /// Union of the object's A and B rectangles, padded.

@@ -30,16 +30,28 @@ final class CapturedFrame {
 
 /// Thread-safe ring of the most recent *distinct* source frames, plus cadence estimates.
 final class FrameStore {
+    private static let historyLength = 5
     private let lock = NSLock()
     private var frames: [CapturedFrame] = []
     private let capacity: Int
+    // Explicit passthrough draws only the latest frame, but display pacing still needs every gap.
+    private var passthroughTimes: [Double]?
     private var interval: Double = 1.0 / 60.0
     private var readyLatency: Double = 0.005
     private var recentIntervals: [Double] = []
     private var generation: UInt64 = 0
 
-    init(capacity: Int = 5) {
+    init(capacity: Int = FrameStore.historyLength) {
         self.capacity = capacity
+    }
+
+    convenience init(sessionMultiplier: Int) {
+        if sessionMultiplier == 1 {
+            self.init(capacity: 1)
+            passthroughTimes = []
+        } else {
+            self.init()
+        }
     }
 
     /// `readyTime` is when the frame (and its flow) became usable by the renderer.
@@ -58,6 +70,8 @@ final class FrameStore {
         if lat > -0.05 && lat < 0.1 { readyLatency += 0.1 * (lat - readyLatency) }
         frames.append(frame)
         if frames.count > capacity { frames.removeFirst(frames.count - capacity) }
+        if passthroughTimes?.count == Self.historyLength { passthroughTimes?.removeFirst() }
+        passthroughTimes?.append(frame.displayTime)
     }
 
     func latest() -> CapturedFrame? {
@@ -69,6 +83,12 @@ final class FrameStore {
     func all() -> [CapturedFrame] {
         lock.lock(); defer { lock.unlock() }
         return frames
+    }
+
+    /// Oldest first, including short gaps excluded from the smoothed cadence.
+    func displayTimes() -> [Double] {
+        lock.lock(); defer { lock.unlock() }
+        return passthroughTimes ?? frames.map(\.displayTime)
     }
 
     /// Pair the frame timeline with its reset generation under the same lock.
@@ -107,6 +127,7 @@ final class FrameStore {
     private func clearLocked() {
         generation &+= 1
         frames.removeAll()
+        passthroughTimes?.removeAll(keepingCapacity: true)
         recentIntervals.removeAll()
         interval = 1.0 / 60.0
         readyLatency = 0.005

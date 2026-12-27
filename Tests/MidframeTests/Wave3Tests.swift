@@ -67,9 +67,9 @@ final class Wave3Tests: XCTestCase {
     }
 
     func testRecorderNormalizesUnevenTimesAndWritesManifestRows() throws {
-        let frames = [(path: "native/a.png", displayTime: 1.0),
-                      (path: "native/b.png", displayTime: 1.02),
-                      (path: "native/c.png", displayTime: 1.08),
+        let frames = [(path: "native/\"a\".png", displayTime: 1.0),
+                      (path: "native/雪\\b\n.png", displayTime: 1.02),
+                      (path: "native/🎮\t c.png", displayTime: 1.08),
                       (path: "native/d.png", displayTime: 1.10)]
         let triplets = Recorder.buildTriplets(frames: frames, gaps: [1])
         XCTAssertEqual(triplets.count, 2)
@@ -78,9 +78,11 @@ final class Wave3Tests: XCTestCase {
             XCTAssertEqual(triplet.t, (b - a) / (c - a), accuracy: 1e-12)
         }
 
-        let data = try Recorder.encodeJSONL(triplets, video: "P3R", content: "games", split: "val", fps: 60)
+        let video = "clip \"one\"\\\r\n雪"
+        let data = try Recorder.encodeJSONL(triplets, video: video, content: "sports", split: "train", fps: 59.97)
         let manifest = try XCTUnwrap(String(data: data, encoding: .utf8))
         XCTAssertTrue(manifest.hasSuffix("\n"))
+        XCTAssertFalse(manifest.contains(#"\/"#))
         let lines = manifest.dropLast().split(separator: "\n", omittingEmptySubsequences: false)
         XCTAssertEqual(lines.count, 2)
         for (line, triplet) in zip(lines, triplets) {
@@ -90,13 +92,45 @@ final class Wave3Tests: XCTestCase {
             XCTAssertEqual(row["frames"] as? [String], triplet.frames)
             XCTAssertEqual(try XCTUnwrap(row["t"] as? Double), triplet.t, accuracy: 1e-12)
             XCTAssertEqual(row["gap"] as? Int, triplet.gap)
-            XCTAssertEqual(row["video"] as? String, "P3R")
-            XCTAssertEqual(row["content"] as? String, "games")
-            XCTAssertEqual(row["split"] as? String, "val")
-            XCTAssertEqual(row["fps"] as? Double, 60)
+            XCTAssertEqual(row["video"] as? String, video)
+            XCTAssertEqual(row["content"] as? String, "sports")
+            XCTAssertEqual(row["split"] as? String, "train")
+            XCTAssertEqual(row["fps"] as? Double, 59.97)
             XCTAssertEqual(row["a"] as? String, triplet.a)
             XCTAssertEqual(row["b"] as? String, triplet.b)
             XCTAssertEqual(row["c"] as? String, triplet.c)
+        }
+    }
+
+    func testRecorderManifestPreservesSourceGapsAndSplitOrderAfterDrops() throws {
+        let frames = [0, 2, 4, 5, 6, 7, 8].map {
+            Recorder.RecordedFrame(path: "train/\($0).jpg", displayTime: Double($0), sourceIndex: $0)
+        }
+        let triplets = Recorder.buildTriplets(frames: frames, gaps: [1, 2])
+        XCTAssertEqual(triplets.map(\.gap), [2, 2, 1, 2, 1, 1])
+        let data = try Recorder.encodeJSONL(assignments: Recorder.assignTrainValSplits(triplets),
+                                            video: "clip", fps: 60)
+        let rows = try data.split(separator: 0x0A).map { line in
+            let row = try XCTUnwrap(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            let sorted = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys, .withoutEscapingSlashes])
+            XCTAssertEqual(line, sorted)
+            return row
+        }
+        XCTAssertEqual(rows.map { $0["split"] as? String }, ["train", "val"])
+        XCTAssertEqual(rows.map { $0["gap"] as? Int }, [2, 1])
+        XCTAssertEqual(rows.map { $0["frames"] as? [String] }, [
+            ["train/0.jpg", "train/2.jpg", "train/4.jpg"],
+            ["train/6.jpg", "train/7.jpg", "train/8.jpg"]
+        ])
+    }
+
+    func testRecorderManifestEmptyInputAndNonFiniteNumbers() throws {
+        XCTAssertTrue(try Recorder.encodeJSONL([]).isEmpty)
+        let valid = Recorder.Triplet(a: "a", b: "b", c: "c", t: 0.5, gap: 1)
+        for value in [Double.nan, .infinity, -.infinity] {
+            XCTAssertThrowsError(try Recorder.encodeJSONL([valid], fps: value))
+            let invalid = Recorder.Triplet(a: "a", b: "b", c: "c", t: value, gap: 1)
+            XCTAssertThrowsError(try Recorder.encodeJSONL([valid, invalid]))
         }
     }
 

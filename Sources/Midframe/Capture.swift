@@ -111,7 +111,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             throw FGError("failed to create CVMetalTextureCache")
         }
         textureCache = cache
-        detector = try ChangeDetector(device: device, pool: flow?.pool ?? TexturePool(device: device))
+        detector = try ChangeDetector(device: device, pool: flow?.pool)
         if let flow {
             guard let qualityQueue = device.makeCommandQueue() else {
                 throw FGError("no Metal command queue for quality gate and HUD tracker")
@@ -277,6 +277,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         if started { updateConfiguration() } else { try? await s.stopCapture() }
     }
 
+    func takeRestartModel() -> NeuralFlow.RestartModel? {
+        neural?.takeRestartModel()
+    }
+
     func stop() async {
         let s = stateLock.withLock { detachStream() }
         try? await s?.stopCapture()
@@ -336,6 +340,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         stateLock.withLock {
             guard self.paused != paused else { return }
             self.paused = paused
+            // Keep the pool warm through short window moves and fullscreen animations.
+            if let trim = flow?.pool.updateCapturePause(paused) {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2, execute: trim)
+            }
             updateWarmTimer()
             resetHistory()
             configurationUpdateRetries = 0
@@ -636,7 +644,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         var changeMask: MTLTexture?
         var changedFraction = 1.0
         var previousAux: FrameAux?
-        if let prev, let (changed, mask) = compare(input, to: prev) {
+        // At 1080p the shared flag can cost more than the mask on dense motion.
+        // Only bypass the mask for large frames when no flow stage consumes it.
+        if let prev, flow == nil, case .bgra(let texture) = input, texture.width * texture.height >= 2560 * 1440 {
+            guard detector.differs(prev.texture, texture) else { return }
+        } else if let prev, let (changed, mask) = compare(input, to: prev) {
             if let mask {
                 changedFraction = Double(changed) / Double(mask.width * mask.height)
                 previousAux = prev.aux

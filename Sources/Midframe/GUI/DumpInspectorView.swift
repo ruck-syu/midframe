@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import ImageIO
 import SwiftUI
 
@@ -29,14 +30,20 @@ struct FrameDumpEntry: Identifiable, Equatable, Sendable {
                   values.isDirectory == true, values.isSymbolicLink != true else { return nil }
 
             func imageURL(_ name: String) -> URL? {
-                let url = folder.appendingPathComponent(name)
-                let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
-                return values?.isRegularFile == true ? url : nil
+                // Avoid a directory probe when building the URL. Check the file type
+                // once without following symlinks, including for optional images.
+                let url = folder.appendingPathComponent(name, isDirectory: false)
+                return url.withUnsafeFileSystemRepresentation { path in
+                    var info = stat()
+                    guard let path, lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+                    return url
+                }
             }
 
             guard let generated = imageURL("generated.png") else { return nil }
 
-            let metadata = (try? Data(contentsOf: folder.appendingPathComponent("meta.json")))
+            let metadataURL = folder.appendingPathComponent("meta.json", isDirectory: false)
+            let metadata = (try? Data(contentsOf: metadataURL))
                 .flatMap { try? JSONDecoder().decode(Metadata.self, from: $0) }
             return FrameDumpEntry(
                 id: folder.resolvingSymlinksInPath(), folderName: folder.lastPathComponent,

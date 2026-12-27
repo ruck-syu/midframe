@@ -3,6 +3,7 @@ import CoreVideo
 import Foundation
 import ImageIO
 import Metal
+import os
 import UniformTypeIdentifiers
 
 /// `midframe eval`: both engines on real footage, through the same code path as a live session.
@@ -108,20 +109,58 @@ enum Eval {
         }
     }
 
+    static func manifestRows(_ manifest: String, options o: Options) throws -> [Row] {
+        // Cut only at standalone LF, since String.split(separator: "\n") treats CRLF
+        // as a single, different character. Each worker gets complete JSON lines.
+        let bytes = manifest.utf8
+        var chunks: [Substring] = []
+        var start = bytes.startIndex
+        while let probe = bytes.index(start, offsetBy: 128 * 1024, limitedBy: bytes.endIndex),
+              let lf = bytes[probe...].indices.first(where: {
+                  bytes[$0] == 0x0A && bytes[bytes.index(before: $0)] != 0x0D
+              }) {
+            let end = bytes.index(after: lf)
+            chunks.append(manifest[start..<end])
+            start = end
+        }
+        chunks.append(manifest[start...])
+
+        let results = OSAllocatedUnfairLock(initialState: [[Row]](repeating: [], count: chunks.count))
+        DispatchQueue.concurrentPerform(iterations: chunks.count) { [chunks, split = o.split] index in
+            let decoder = JSONDecoder()
+            let chunk = chunks[index]
+            let lines = chunk.utf8.contains(0x0D)
+                ? chunk.split(separator: "\n").map(\.utf8)
+                : chunk.utf8.split(separator: 0x0A)
+            let rows: [Row] = lines.compactMap { line in
+                guard let row = try? decoder.decode(Row.self, from: Data(line)),
+                      row.frames.count == 3, split == "all" || row.split == split else { return nil }
+                return row
+            }
+            results.withLock { $0[index] = rows }
+        }
+
+        // Sample in file order without copying every decoded row into another array.
+        let batches = results.withLock { $0 }
+        let count = batches.reduce(0) { $0 + $1.count }
+        guard count > 0 else { throw FGError("no triplets for split \(o.split) in \(o.dir.path)") }
+        guard count > o.limit else { return batches.flatMap { $0 } }
+        let step = Double(count) / Double(o.limit)
+        var batch = 0, offset = 0
+        return (0..<o.limit).map { i in
+            let target = Int(Double(i) * step)
+            while target >= offset + batches[batch].count {
+                offset += batches[batch].count
+                batch += 1
+            }
+            return batches[batch][target - offset]
+        }
+    }
+
     static func run(_ o: Options) throws -> Bool {
         guard let device = MTLCreateSystemDefaultDevice() else { throw FGError("no Metal device") }
         let manifest = try String(contentsOf: o.dir.appendingPathComponent("manifest.jsonl"), encoding: .utf8)
-        let decoder = JSONDecoder()
-        var rows: [Row] = manifest.split(separator: "\n").compactMap { line in
-            guard let row = try? decoder.decode(Row.self, from: Data(line.utf8)),
-                  row.frames.count == 3, o.split == "all" || row.split == o.split else { return nil }
-            return row
-        }
-        guard !rows.isEmpty else { throw FGError("no triplets for split \(o.split) in \(o.dir.path)") }
-        if rows.count > o.limit {   // evenly spaced sample
-            let step = Double(rows.count) / Double(o.limit)
-            rows = (0..<o.limit).map { rows[Int(Double($0) * step)] }
-        }
+        let rows = try manifestRows(manifest, options: o)
 
         let flow = try FlowEstimator(device: device)
         let neural = try NeuralFlow(device: device, content: o.content)
@@ -173,16 +212,15 @@ enum Eval {
                 let branchImage = try render(device, renderer, triplet.job, w, h, debugMode: 2)
                 let branches = BranchCounts(branchImage, usesNeural: triplet.usesNeural)
                 let fade = SelfTest.crossfade(a: px[0].data, b: px[2].data, t: Double(triplet.t))
-                let gt = px[1].data
-                let pc = psnr(triplet.classic, gt), pn = psnr(triplet.neural, gt), pf = psnr(fade, gt)
-                let artifacts = artifactScores(a: px[0].data, b: gt, c: px[2].data,
-                                               classic: triplet.classic, neural: triplet.neural, fade: fade,
-                                               width: w, height: h)
+                let scores = artifactScores(a: px[0].data, b: px[1].data, c: px[2].data,
+                                            classic: triplet.classic, neural: triplet.neural, fade: fade,
+                                            width: w, height: h)
+                let pc = scores.classicPSNR, pn = scores.neuralPSNR, pf = scores.fadePSNR
                 for key in [row.video, "all"] {
                     var s = byGroup[key] ?? Score()
                     s.classic += pc; s.neural += pn; s.fade += pf; s.n += 1; s.wins += pn > pc ? 1 : 0
-                    s.classicArtifacts.merge(artifacts.classic)
-                    s.neuralArtifacts.merge(artifacts.neural)
+                    s.classicArtifacts.merge(scores.classic)
+                    s.neuralArtifacts.merge(scores.neural)
                     s.branches.merge(branches)
                     byGroup[key] = s
                 }
@@ -429,69 +467,120 @@ enum Eval {
         }
     }
 
+    struct FrameScores {
+        let classic: ArtifactScore
+        let neural: ArtifactScore
+        let classicPSNR: Double
+        let neuralPSNR: Double
+        let fadePSNR: Double
+    }
+
     static func artifactScores(a: [UInt8], b: [UInt8], c: [UInt8], classic: [UInt8], neural: [UInt8],
-                                       fade: [UInt8], width: Int, height: Int)
-        -> (classic: ArtifactScore, neural: ArtifactScore) {
-        var classicScore = ArtifactScore(), neuralScore = ArtifactScore()
-        var classicTiles: [Double] = [], neuralTiles: [Double] = []
+                               fade: [UInt8], width: Int, height: Int) -> FrameScores {
+        // Each unaligned load below reads exactly one complete BGRA pixel.
+        let byteCount = width * height * 4
+        precondition([a, b, c, classic, neural, fade].allSatisfy { $0.count >= byteCount })
+
+        struct Totals {
+            var classicScore = ArtifactScore(), neuralScore = ArtifactScore()
+            var classicSE = 0, neuralSE = 0, fadeSE = 0
+            var classicTiles: [Double] = [], neuralTiles: [Double] = []
+        }
+        let totals = OSAllocatedUnfairLock(initialState: Totals())
         let tileSize = 64
-        let changeThreshold = 2
-        for y in stride(from: 0, to: height, by: tileSize) {
-            for x in stride(from: 0, to: width, by: tileSize) {
-                let bottom = min(height, y + tileSize), right = min(width, x + tileSize)
-                var classicSE = 0, neuralSE = 0, fadeSE = 0, repeatSE = 0
-                var moving = 0
-                var isStatic = true
-                var classicMax = 0, neuralMax = 0
-                for row in y..<bottom {
-                    for col in x..<right {
-                        let i = (row * width + col) * 4
-                        var pixelClassicSE = 0, pixelNeuralSE = 0
-                        var endpointChange = 0
-                        for channel in i..<(i + 3) {
-                            let start = Int(a[channel]), truth = Int(b[channel]), end = Int(c[channel])
-                            let ec = abs(Int(classic[channel]) - truth), en = abs(Int(neural[channel]) - truth)
-                            let ef = Int(fade[channel]) - truth, er = start - truth
-                            pixelClassicSE += ec * ec
-                            pixelNeuralSE += en * en
-                            fadeSE += ef * ef
-                            repeatSE += er * er
-                            endpointChange = max(endpointChange, abs(start - end))
-                            isStatic = isStatic && max(start, truth, end) - min(start, truth, end) <= changeThreshold
-                            classicMax = max(classicMax, ec)
-                            neuralMax = max(neuralMax, en)
-                        }
-                        classicSE += pixelClassicSE
-                        neuralSE += pixelNeuralSE
-                        if endpointChange > changeThreshold {
-                            moving += 1
-                            classicScore.movingSquaredError += Int64(pixelClassicSE)
-                            neuralScore.movingSquaredError += Int64(pixelNeuralSE)
-                        }
+        let changeThreshold: Int32 = 2
+        let columns = (width + tileSize - 1) / tileSize
+        let rows = (height + tileSize - 1) / tileSize
+        DispatchQueue.concurrentPerform(iterations: rows * columns) { index in
+            let y = index / columns * tileSize, x = index % columns * tileSize
+            let bottom = min(height, y + tileSize), right = min(width, x + tileSize)
+
+            // One BGRA pixel per vector. Keep channels independent and drop alpha before
+            // each reduction. Even 64×64×3×255² fits in Int32, so wrapping is exact.
+            typealias Channels = SIMD4<Int32>
+            func rgb(_ bgra: Channels) -> Channels {
+                var bgr = bgra
+                bgr.w = 0
+                return bgr
+            }
+            func magnitude(_ delta: Channels) -> Channels {
+                pointwiseMax(delta, .zero &- delta)
+            }
+            var classicSum = Channels.zero, neuralSum = Channels.zero
+            var fadeSum = Channels.zero, repeatSum = Channels.zero
+            var movingClassic = Channels.zero, movingNeural = Channels.zero
+            var moving = 0
+            var maxRange = Channels.zero, maxClassic = Channels.zero, maxNeural = Channels.zero
+            for row in y..<bottom {
+                for col in x..<right {
+                    let i = (row * width + col) * 4
+                    func pixel(_ image: [UInt8]) -> Channels {
+                        let bytes = image.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: i, as: SIMD4<UInt8>.self) }
+                        return Channels(truncatingIfNeeded: bytes)
+                    }
+                    let start = pixel(a), truth = pixel(b), end = pixel(c)
+                    let ec = pixel(classic) &- truth, en = pixel(neural) &- truth
+                    let ef = pixel(fade) &- truth, er = start &- truth
+                    let classicSquared = ec &* ec, neuralSquared = en &* en
+                    classicSum &+= classicSquared
+                    neuralSum &+= neuralSquared
+                    fadeSum &+= ef &* ef
+                    repeatSum &+= er &* er
+
+                    let high = pointwiseMax(start, end), low = pointwiseMin(start, end)
+                    maxRange = pointwiseMax(maxRange, pointwiseMax(high, truth) &- pointwiseMin(low, truth))
+                    maxClassic = pointwiseMax(maxClassic, magnitude(ec))
+                    maxNeural = pointwiseMax(maxNeural, magnitude(en))
+                    if rgb(high &- low).max() > changeThreshold {
+                        moving += 1
+                        movingClassic &+= classicSquared
+                        movingNeural &+= neuralSquared
                     }
                 }
-                classicScore.movingPixels += moving
-                neuralScore.movingPixels += moving
+            }
+
+            let classicSE = Int(rgb(classicSum).wrappedSum()), neuralSE = Int(rgb(neuralSum).wrappedSum())
+            let fadeSE = Int(rgb(fadeSum).wrappedSum()), repeatSE = Int(rgb(repeatSum).wrappedSum())
+            let classicMovingSE = Int64(rgb(movingClassic).wrappedSum())
+            let neuralMovingSE = Int64(rgb(movingNeural).wrappedSum())
+            let isStatic = rgb(maxRange).max() <= changeThreshold
+            let classicMax = Int(rgb(maxClassic).max()), neuralMax = Int(rgb(maxNeural).max())
+
+            // Merge once per tile. Integer sums and maxima are order independent.
+            // recordTileTail sorts the PSNR values before summing them.
+            totals.withLock { [moving] frame in
+                frame.classicSE += classicSE
+                frame.neuralSE += neuralSE
+                frame.fadeSE += fadeSE
+                frame.classicScore.movingSquaredError += classicMovingSE
+                frame.neuralScore.movingSquaredError += neuralMovingSE
+                frame.classicScore.movingPixels += moving
+                frame.neuralScore.movingPixels += moving
                 if isStatic {
-                    classicScore.hudMaxError = max(classicScore.hudMaxError ?? 0, classicMax)
-                    neuralScore.hudMaxError = max(neuralScore.hudMaxError ?? 0, neuralMax)
+                    frame.classicScore.hudMaxError = max(frame.classicScore.hudMaxError ?? 0, classicMax)
+                    frame.neuralScore.hudMaxError = max(frame.neuralScore.hudMaxError ?? 0, neuralMax)
                 }
                 if moving >= 16 {
                     let pixels = (right - x) * (bottom - y)
-                    classicTiles.append(psnr(squaredError: Double(classicSE), pixels: pixels))
-                    neuralTiles.append(psnr(squaredError: Double(neuralSE), pixels: pixels))
-                    // On the same tile, lower squared error is equivalent to higher PSNR.
+                    frame.classicTiles.append(psnr(squaredError: Double(classicSE), pixels: pixels))
+                    frame.neuralTiles.append(psnr(squaredError: Double(neuralSE), pixels: pixels))
                     let bestTrivialSE = min(fadeSE, repeatSE)
-                    if classicSE > bestTrivialSE { classicScore.worseTiles += 1 }
-                    if neuralSE > bestTrivialSE { neuralScore.worseTiles += 1 }
+                    if classicSE > bestTrivialSE { frame.classicScore.worseTiles += 1 }
+                    if neuralSE > bestTrivialSE { frame.neuralScore.worseTiles += 1 }
                 }
             }
         }
-        classicScore.movingTiles = classicTiles.count
-        neuralScore.movingTiles = neuralTiles.count
-        classicScore.recordTileTail(classicTiles)
-        neuralScore.recordTileTail(neuralTiles)
-        return (classicScore, neuralScore)
+        let frame = totals.withLock { $0 }
+        var classicScore = frame.classicScore, neuralScore = frame.neuralScore
+        classicScore.movingTiles = frame.classicTiles.count
+        neuralScore.movingTiles = frame.neuralTiles.count
+        classicScore.recordTileTail(frame.classicTiles)
+        neuralScore.recordTileTail(frame.neuralTiles)
+        let pixels = width * height
+        return FrameScores(classic: classicScore, neural: neuralScore,
+                           classicPSNR: psnr(squaredError: Double(frame.classicSE), pixels: pixels),
+                           neuralPSNR: psnr(squaredError: Double(frame.neuralSE), pixels: pixels),
+                           fadePSNR: psnr(squaredError: Double(frame.fadeSE), pixels: pixels))
     }
 
     private static func printArtifactScore(_ score: ArtifactScore, group: String, engine: Engine) {
@@ -507,25 +596,74 @@ enum Eval {
             .joined(separator: " "))
     }
 
-    private struct BranchCounts {
-        private var counts = [Int](repeating: 0, count: 6)
+    struct BranchCounts {
+        private(set) var counts = [Int](repeating: 0, count: 6)
 
         init() {}
 
         init(_ bgra: [UInt8], usesNeural: Bool) {
-            for i in stride(from: 0, to: bgra.count, by: 4) {
-                // Mode 2 emits a fixed RGB palette. Classic uses green for a two-sided match.
-                let branch: Int
-                switch (bgra[i + 2], bgra[i + 1], bgra[i]) {
-                case (38...39, 38...39, 38...39): branch = 0
-                case (76...77, 76...77, 76...77): branch = 1
-                case (51, 102, 255): branch = 2
-                case (255, 0, 255): branch = 3
-                case (0, 153, 0): branch = usesNeural ? 4 : 2
-                default: branch = 5   // Includes the anime motion fallback and Classic's red branch.
+            // Only the last alpha byte can be absent. Keep small images serial and
+            // reduce larger ones in 1 MiB blocks, with at most four local histograms.
+            precondition(bgra.count % 4 == 0 || bgra.count % 4 == 3)
+            let block = 1 << 20
+            let workers = min(4, bgra.count / block)
+            if workers < 2 {
+                add(bgra, 0..<bgra.count)
+            } else {
+                let totals = OSAllocatedUnfairLock(initialState: BranchCounts())
+                DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                    var local = BranchCounts()
+                    for start in stride(from: worker * block, to: bgra.count, by: workers * block) {
+                        local.add(bgra, start..<min(start + block, bgra.count))
+                    }
+                    totals.withLock { [local] in $0.merge(local) }
                 }
-                counts[branch] += 1
+                self = totals.withLock { $0 }
             }
+            // Classic uses green for a two-sided match.
+            if !usesNeural {
+                counts[2] += counts[4]
+                counts[4] = 0
+            }
+            counts[5] = (bgra.count + 1) / 4 - counts.reduce(0, +)
+        }
+
+        private mutating func add(_ bgra: [UInt8], _ range: Range<Int>) {
+            typealias Pixels = SIMD4<UInt32>
+            var mask = Pixels.zero, still = Pixels.zero, classic = Pixels.zero
+            var occluder = Pixels.zero, model = Pixels.zero
+
+            // Little-endian BGRA words become 0x00RRGGBB after dropping alpha.
+            // Only the two grays accept either low bit in each channel (38/39 and 76/77).
+            @inline(__always) func accumulate(_ words: Pixels) {
+                let rgb = words & 0x00ffffff
+                let gray = rgb & 0x00fefefe
+                mask &+= Pixels.zero.replacing(with: 1, where: gray .== 0x262626)
+                still &+= Pixels.zero.replacing(with: 1, where: gray .== 0x4c4c4c)
+                classic &+= Pixels.zero.replacing(with: 1, where: rgb .== 0x3366ff)
+                occluder &+= Pixels.zero.replacing(with: 1, where: rgb .== 0xff00ff)
+                model &+= Pixels.zero.replacing(with: 1, where: rgb .== 0x009900)
+            }
+
+            bgra.withUnsafeBytes { bytes in
+                var i = range.lowerBound
+                while i + 16 <= range.upperBound {
+                    accumulate(bytes.loadUnaligned(fromByteOffset: i, as: Pixels.self))
+                    i += 16
+                }
+                if i < range.upperBound {
+                    // Black padding matches no palette entry.
+                    var tail = Pixels.zero
+                    withUnsafeMutableBytes(of: &tail) { $0.copyBytes(from: bytes[i..<range.upperBound]) }
+                    accumulate(tail)
+                }
+            }
+            // Each block fits in UInt32 even if all pixels match the same color.
+            counts[0] += Int(mask.wrappedSum())
+            counts[1] += Int(still.wrappedSum())
+            counts[2] += Int(classic.wrappedSum())
+            counts[3] += Int(occluder.wrappedSum())
+            counts[4] += Int(model.wrappedSum())
         }
 
         mutating func merge(_ other: BranchCounts) {

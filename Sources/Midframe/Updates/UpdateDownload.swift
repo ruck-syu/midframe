@@ -5,7 +5,7 @@ import Foundation
 /// delegate queue. Bound the response even when the server omits Content-Length.
 final class UpdateDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private enum Sink {
-        case memory(Data)
+        case memory
         case file(URL, FileHandle, Int)
     }
 
@@ -41,16 +41,18 @@ final class UpdateDownload: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     private let finishData: ((Result<Data, Error>) -> Void)?
     private let finishFile: ((Result<URL, Error>) -> Void)?
     private var sink: Sink
+    // Mutate in place. Extracting Data from the enum keeps a second owner alive during append.
+    private var buffer = Data()
     private var failure: Error?
     private var lastProgress = Date.distantPast
 
-    private init(limit: Int, progress: @escaping @Sendable (Int) -> Void,
-                 finishData: @escaping (Result<Data, Error>) -> Void) {
+    init(limit: Int, progress: @escaping @Sendable (Int) -> Void,
+         finishData: @escaping (Result<Data, Error>) -> Void) {
         self.limit = limit
         self.progress = progress
         self.finishData = finishData
         self.finishFile = nil
-        self.sink = .memory(Data())
+        self.sink = .memory
     }
 
     private init(fileURL: URL, handle: FileHandle, limit: Int, progress: @escaping @Sendable (Int) -> Void,
@@ -144,15 +146,14 @@ final class UpdateDownload: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive bytes: Data) {
         let newCount: Int
         switch sink {
-        case .memory(var data):
-            guard bytes.count <= limit, data.count <= limit - bytes.count else {
+        case .memory:
+            guard bytes.count <= limit, buffer.count <= limit - bytes.count else {
                 failure = URLError(.dataLengthExceedsMaximum)
                 dataTask.cancel()
                 return
             }
-            data.append(bytes)
-            newCount = data.count
-            sink = .memory(data)
+            buffer.append(bytes)
+            newCount = buffer.count
         case .file(let fileURL, let handle, let count):
             guard bytes.count <= limit, count <= limit - bytes.count else {
                 failure = URLError(.dataLengthExceedsMaximum)
@@ -178,11 +179,11 @@ final class UpdateDownload: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let finalError = failure ?? error
         switch sink {
-        case .memory(let data):
+        case .memory:
             if let finalError {
                 finishData?(.failure(finalError))
             } else {
-                finishData?(.success(data))
+                finishData?(.success(buffer))
             }
         case .file(let fileURL, let handle, _):
             try? handle.synchronize()

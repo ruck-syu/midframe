@@ -37,7 +37,7 @@ enum RenderScale: String, CaseIterable, Codable, Identifiable {
     }
 }
 
-struct AppProfile: Codable, Equatable {
+struct AppProfile: Codable, Hashable {
     var content: ContentType
     var mode: AppModel.Mode
     var engine: Engine
@@ -53,6 +53,97 @@ struct AppProfile: Codable, Equatable {
 }
 
 extension AppProfile {
+    // Many targets share the same settings. Encode each distinct value once per
+    // save, keeping the existing JSON dictionary and synchronous defaults write.
+    static func encodeProfiles(_ profiles: [String: AppProfile]) throws -> Data {
+        let encoder = JSONEncoder()
+        var values: [AppProfile: [UInt8]] = [:]
+        var json: [UInt8] = []
+        json.reserveCapacity(profiles.count * 140)
+        json.append(UInt8(ascii: "{"))
+        for (key, profile) in profiles {
+            if json.count > 1 { json.append(UInt8(ascii: ",")) }
+            // JSON strings must escape control characters, quotes and backslashes.
+            if key.utf8.allSatisfy({ $0 >= 0x20 && $0 != UInt8(ascii: "\"") && $0 != UInt8(ascii: "\\") }) {
+                json.append(UInt8(ascii: "\""))
+                json.append(contentsOf: key.utf8)
+                json.append(UInt8(ascii: "\""))
+            } else {
+                json.append(contentsOf: try encoder.encode(key))
+            }
+            json.append(UInt8(ascii: ":"))
+            if let encoded = values[profile] {
+                json.append(contentsOf: encoded)
+            } else {
+                let encoded = Array(try encoder.encode(profile))
+                values[profile] = encoded
+                json.append(contentsOf: encoded)
+            }
+        }
+        json.append(UInt8(ascii: "}"))
+        return Data(json)
+    }
+
+    static func decodeProfiles(_ data: Data) -> [String: AppProfile] {
+        let decoder = JSONDecoder()
+        if data.count >= 64 * 1024, let profiles = decodeCompactProfiles(data, decoder: decoder) {
+            return profiles
+        }
+        return (try? decoder.decode([String: LossyAppProfile].self, from: data))?.compactMapValues(\.profile) ?? [:]
+    }
+
+    // The writer repeats identical flat objects. Decode each distinct byte sequence once
+    // per load. Fall back to the full lossy decoder for other layouts or damaged rows.
+    private static func decodeCompactProfiles(_ data: Data, decoder: JSONDecoder) -> [String: AppProfile]? {
+        guard data.first == UInt8(ascii: "{"), data.last == UInt8(ascii: "}") else { return nil }
+        return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> [String: AppProfile]? in
+            // Escaped keys need the full decoder. Detect them before building a partial result.
+            guard let base = bytes.baseAddress,
+                  memchr(base, Int32(UInt8(ascii: "\\")), bytes.count) == nil else { return nil }
+            var profiles: [String: AppProfile] = [:]
+            profiles.reserveCapacity(data.count / 128)
+            var values: [Data: AppProfile] = [:]
+            let end = bytes.count - 1
+            var i = 1
+            while i < end {
+                guard bytes[i] == UInt8(ascii: "\"") else { return nil }
+                i += 1
+                let start = i
+                while i < end, bytes[i] != UInt8(ascii: "\"") {
+                    guard bytes[i] >= 0x20 else { return nil }
+                    i += 1
+                }
+                guard i + 3 < end, bytes[i + 1] == UInt8(ascii: ":"), bytes[i + 2] == UInt8(ascii: "{"),
+                      bytes[i + 3] == UInt8(ascii: "\""),
+                      let key = String(bytes: bytes[start..<i], encoding: .utf8) else { return nil }
+                i += 2
+
+                // A nested object or brace in a string cuts the value short. In that case
+                // JSONDecoder rejects the incomplete object and we retry the whole input.
+                guard let stop = memchr(base + i, Int32(UInt8(ascii: "}")), end - i) else { return nil }
+                let close = base.distance(to: UnsafeRawPointer(stop))
+                let row = data[(data.startIndex + i)...(data.startIndex + close)]
+                let profile: AppProfile
+                if let cached = values[row] {
+                    profile = cached
+                } else {
+                    // The writer has at most 480 combinations today. Bound the cache for
+                    // imported data with different field orders or additional properties.
+                    guard values.count < 512,
+                          let decoded = try? decoder.decode(AppProfile.self, from: row) else { return nil }
+                    values[row] = decoded
+                    profile = decoded
+                }
+                guard profiles.updateValue(profile, forKey: key) == nil else { return nil }
+                i = close + 1
+                if i == end { break }
+                guard bytes[i] == UInt8(ascii: ","), i + 1 < end else { return nil }
+                i += 1
+            }
+            return profiles
+        }
+    }
+
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         content = try container.decode(ContentType.self, forKey: .content)
@@ -89,6 +180,25 @@ struct AutoStartPIDTracker {
 
     mutating func prune(isAlive: (pid_t) -> Bool) {
         handledPIDs = handledPIDs.filter(isAlive)
+    }
+
+    func eligibleWindowOwners(in info: CFArray?) -> [pid_t: String] {
+        // Keep the Core Graphics dictionaries intact. Bridging every field to Swift is
+        // expensive on each poll, especially for owners we can skip after reading the PID.
+        guard let windows = info as? [NSDictionary] else { return [:] }
+        let ownPID = getpid()
+        var owners: [pid_t: String] = [:]
+        for window in windows {
+            guard let owner = window.object(forKey: kCGWindowOwnerPID) as? NSNumber,
+                  let pid = pid_t(exactly: owner), pid != ownPID, isEligible(pid), owners[pid] == nil,
+                  let layer = window.object(forKey: kCGWindowLayer) as? NSNumber,
+                  let level = Int(exactly: layer), level >= 0,
+                  let bounds = window.object(forKey: kCGWindowBounds) as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  rect.width >= 100, rect.height >= 100 else { continue }
+            owners[pid] = window.object(forKey: kCGWindowOwnerName) as? String ?? ""
+        }
+        return owners
     }
 }
 
@@ -171,7 +281,10 @@ final class AppModel: ObservableObject {
     private let defaults: UserDefaults
     private var defaultProfile: AppProfile
     private var appProfiles: [String: AppProfile]
-    private var autoStartKeys: Set<String>
+    private var autoStartKeys: Set<String> {
+        didSet { autoStartNeedsWindowsProgram = Self.needsWindowsProgram(in: autoStartKeys) }
+    }
+    private var autoStartNeedsWindowsProgram: Bool
     private var applyingProfile = false
     private var restartScheduled = false
     private var pendingRestart = false
@@ -401,9 +514,7 @@ final class AppModel: ObservableObject {
         profileRenderScale = defaultProfile.renderScale
 
         let decoder = JSONDecoder()
-        let savedProfiles = defaults.data(forKey: "appProfiles")
-            .flatMap { try? decoder.decode([String: LossyAppProfile].self, from: $0) }?
-            .compactMapValues(\.profile) ?? [:]
+        let savedProfiles = defaults.data(forKey: "appProfiles").map(AppProfile.decodeProfiles) ?? [:]
         appProfiles = savedProfiles.mapValues { profile in
             var profile = profile
             profile.engine = .neural
@@ -413,6 +524,7 @@ final class AppModel: ObservableObject {
         autoStartKeys = Set(savedAutoStartApps ?? savedProfiles.compactMap { key, profile in
             profile.autoStart ? key : nil
         })
+        autoStartNeedsWindowsProgram = Self.needsWindowsProgram(in: autoStartKeys)
         perAppProfilesEnabled = defaults.object(forKey: "perAppProfilesEnabled") as? Bool ?? true
         startStopShortcut = defaults.data(forKey: "startStopShortcut")
             .flatMap { try? decoder.decode(KeyShortcut.self, from: $0) } ?? .defaultStartStop
@@ -543,7 +655,8 @@ final class AppModel: ObservableObject {
     }
 
     private func saveProfiles() {
-        defaults.set(try? JSONEncoder().encode(appProfiles), forKey: "appProfiles")
+        guard let data = try? AppProfile.encodeProfiles(appProfiles) else { return }
+        defaults.set(data, forKey: "appProfiles")
     }
 
     private func loadCurrentProfile() {
@@ -615,16 +728,16 @@ final class AppModel: ObservableObject {
         return keys
     }
 
-    private var autoStartNeedsWindowsProgram: Bool {
-        autoStartKeys.contains { key in
+    private static func needsWindowsProgram(in keys: Set<String>) -> Bool {
+        keys.contains { key in
             guard key.hasPrefix("name:") else { return false }
             let lower = key.lowercased()
             return lower.hasSuffix(".exe") || lower.contains("\\") || lower.contains("/")
         }
     }
 
-    private func shouldInspectWindowsProgram(for app: NSRunningApplication?) -> Bool {
-        guard let bundleID = app?.bundleIdentifier, !bundleID.isEmpty else {
+    func shouldInspectWindowsProgram(forBundleID bundleID: String?) -> Bool {
+        guard let bundleID, !bundleID.isEmpty else {
             return true
         }
         let lower = bundleID.lowercased()
@@ -635,8 +748,9 @@ final class AppModel: ObservableObject {
     }
 
     private func autoStartKeys(forPID pid: pid_t, app: NSRunningApplication?, ownerName: String? = nil) -> [String] {
-        let windowsProgram = shouldInspectWindowsProgram(for: app) ? Targeting.windowsProgram(pid) : nil
-        return Self.autoStartCandidateKeys(bundleIdentifier: app?.bundleIdentifier,
+        let bundleID = app?.bundleIdentifier
+        let windowsProgram = shouldInspectWindowsProgram(forBundleID: bundleID) ? Targeting.windowsProgram(pid) : nil
+        return Self.autoStartCandidateKeys(bundleIdentifier: bundleID,
                                            localizedName: app?.localizedName ?? ownerName,
                                            windowsProgram: windowsProgram)
     }
@@ -744,21 +858,8 @@ final class AppModel: ObservableObject {
     }
 
     private func autoStartWindowOwners() -> [pid_t: String] {
-        guard let windows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
-            as? [[String: Any]] else { return [:] }
-
-        let ownPID = getpid()
-        var owners: [pid_t: String] = [:]
-        for window in windows {
-            guard let pid = window[kCGWindowOwnerPID as String] as? pid_t, pid != ownPID,
-                  handledAutoStartPIDs.isEligible(pid), owners[pid] == nil,
-                  let layer = window[kCGWindowLayer as String] as? Int, layer >= 0,
-                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
-                  rect.width >= 100, rect.height >= 100 else { continue }
-            owners[pid] = window[kCGWindowOwnerName as String] as? String ?? ""
-        }
-        return owners
+        let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
+        return handledAutoStartPIDs.eligibleWindowOwners(in: info)
     }
 
     private func pollAutoStartWindows() {
@@ -987,10 +1088,11 @@ final class AppModel: ObservableObject {
 
             // One entry per app, with its candidate windows (on any desktop).
             windows = Targeting.candidateWindows(content)
+            var names = Targeting.AppNames()
             var byApp: [String: (app: SCRunningApplication, windows: [SCWindow])] = [:]
             for w in windows {
                 guard let a = w.owningApplication else { continue }
-                byApp[Targeting.appKey(a), default: (a, [])].windows.append(w)
+                byApp[names.key(a), default: (a, [])].windows.append(w)
             }
             let previousApps = Dictionary(uniqueKeysWithValues: apps.map { ($0.key, $0) })
             let newApps = byApp.map { key, v in
@@ -1012,7 +1114,7 @@ final class AppModel: ObservableObject {
                     icon = NSRunningApplication(processIdentifier: pid)?.icon?.copy() as? NSImage
                     icon?.size = NSSize(width: 16, height: 16)
                 }
-                return TargetApp(key: key, name: Targeting.appName(v.app), pid: pid, windows: wins,
+                return TargetApp(key: key, name: names.name(v.app), pid: pid, windows: wins,
                                  preferredWindowID: Targeting.preferredWindow(v.windows)?.windowID, icon: icon)
             }
             .sorted {
@@ -1169,7 +1271,8 @@ final class AppModel: ObservableObject {
         await startSession(spec, generation: generation, autoStartWindow: autoStartWindow)
     }
 
-    private func startSession(_ spec: TargetSpec, generation: UInt64, autoStartWindow: SCWindow? = nil) async {
+    private func startSession(_ spec: TargetSpec, generation: UInt64, autoStartWindow: SCWindow? = nil,
+                              restartingWith previous: NeuralFlow.RestartModel? = nil) async {
         let profile = currentProfile
         var options = Options()
         options.multiplier = profile.mode.rawValue
@@ -1226,7 +1329,7 @@ final class AppModel: ObservableObject {
             }
             session = s
             do {
-                try await s.start()
+                try await s.start(restartingWith: previous)
             } catch {
                 if session === s { session = nil }
                 throw error
@@ -1257,10 +1360,12 @@ final class AppModel: ObservableObject {
         await stopSession()
     }
 
-    private func stopSession() async {
-        guard let s = session else { return }
+    @discardableResult
+    private func stopSession(forRestart: Bool = false) async -> NeuralFlow.RestartModel? {
+        guard let s = session else { return nil }
         session = nil
         await s.stop()
+        return forRestart ? s.takeRestartModel() : nil
     }
 
     private func finishSession(_ kind: StatusKind, status: String) {
@@ -1334,9 +1439,9 @@ final class AppModel: ObservableObject {
             defer { self.finishStart(generation: generation) }
             self.updateStatus(.starting, "Restarting…")
             self.clearTelemetry()
-            await self.stopSession()
+            let previous = await self.stopSession(forRestart: true)
             guard generation == self.sessionGeneration else { return }
-            await self.startSession(target, generation: generation)
+            await self.startSession(target, generation: generation, restartingWith: previous)
         }
     }
 }

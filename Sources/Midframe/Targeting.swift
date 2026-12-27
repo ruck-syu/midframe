@@ -68,7 +68,32 @@ enum Targeting {
 
     /// Stable identity for an app across launches: its bundle id, or its name if it has none.
     static func appKey(_ a: SCRunningApplication) -> String {
-        a.bundleIdentifier.isEmpty ? "name:" + appName(a) : a.bundleIdentifier
+        appKey(a, name: appName(a))
+    }
+
+    private static func appKey(_ a: SCRunningApplication, name: @autoclosure () -> String) -> String {
+        a.bundleIdentifier.isEmpty ? "name:" + name() : a.bundleIdentifier
+    }
+
+    /// One synchronous pass over a content snapshot. A new pass must retry failures and reused PIDs.
+    struct AppNames {
+        private var programs: [pid_t: String?] = [:]
+
+        mutating func key(_ app: SCRunningApplication) -> String {
+            Targeting.appKey(app, name: name(app))
+        }
+
+        mutating func name(_ app: SCRunningApplication) -> String {
+            program(for: app.processID) ?? Targeting.nativeAppName(app)
+        }
+
+        mutating func program(for pid: pid_t, lookup: (pid_t) -> String? = Targeting.windowsProgram) -> String? {
+            if let cached = programs[pid] { return cached }
+            let result = lookup(pid)
+            // Keep nil for native apps and failed reads, but use each record's own fallback name.
+            programs.updateValue(result, forKey: pid)
+            return result
+        }
     }
 
     static func coversDisplay(_ r: CGRect) -> Bool {
@@ -79,7 +104,10 @@ enum Targeting {
     }
 
     static func appName(_ a: SCRunningApplication) -> String {
-        if let exe = windowsProgram(a.processID) { return exe }
+        windowsProgram(a.processID) ?? nativeAppName(a)
+    }
+
+    private static func nativeAppName(_ a: SCRunningApplication) -> String {
         if !a.applicationName.isEmpty { return a.applicationName }
         let ra = NSRunningApplication(processIdentifier: a.processID)
         return ra?.localizedName ?? ra?.executableURL?.lastPathComponent ?? "pid \(a.processID)"
@@ -155,11 +183,12 @@ enum Targeting {
             print(String(format: "  [%d] id=%u  %dx%d pt  %d Hz", i, d.displayID, d.width, d.height, hz))
         }
         print("\nWINDOWS (id  app — title  size)")
-        let windows = candidateWindows(content).sorted {
-            ($0.owningApplication.map(appName) ?? "") < ($1.owningApplication.map(appName) ?? "")
-        }
-        for w in windows {
-            let app = w.owningApplication.map(appName) ?? "?"
+        // appName reads process arguments, so resolve it once per window before sorting.
+        let windows = candidateWindows(content).map {
+            (window: $0, name: $0.owningApplication.map(appName))
+        }.sorted { ($0.name ?? "") < ($1.name ?? "") }
+        for (w, name) in windows {
+            let app = name ?? "?"
             let title = (w.title?.isEmpty == false) ? w.title! : "(untitled)"
             let whereIs = w.isOnScreen ? "" : "  (other desktop / hidden)"
             print(String(format: "  %6u  %@ — %@  %.0fx%.0f%@", w.windowID, app, title, w.frame.width, w.frame.height, whereIs))
@@ -180,11 +209,12 @@ enum Targeting {
             // Exact app key (what the GUI stores), else bundle id or a name substring (CLI).
             let needle = name.lowercased()
             let windows = candidateWindows(content)
-            var matches = windows.filter { $0.owningApplication.map(appKey) == name }
+            var names = AppNames()
+            var matches = windows.filter { $0.owningApplication.map { names.key($0) } == name }
             if matches.isEmpty {
                 matches = windows.filter { w in
                     guard let a = w.owningApplication else { return false }
-                    return appName(a).lowercased().contains(needle) || a.bundleIdentifier.lowercased() == needle
+                    return names.name(a).lowercased().contains(needle) || a.bundleIdentifier.lowercased() == needle
                 }
             }
             guard let best = preferredWindow(matches) else {

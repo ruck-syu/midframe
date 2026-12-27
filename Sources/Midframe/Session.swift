@@ -9,7 +9,7 @@ final class Session: NSObject {
     private let target: ResolvedTarget
     private let options: Options
     private let device: MTLDevice
-    private let store = FrameStore()
+    private let store: FrameStore
     private let stats = Stats()
     private var renderer: Renderer
     private var sdrRenderer: Renderer?
@@ -141,7 +141,7 @@ final class Session: NSObject {
     private var pacer: Pacer
     private var nativePassthrough = false
     private var lastShownIndex: UInt64 = 0
-    private var lastJob = ""
+    private var lastJob: Renderer.Job.Identity?
     private var ended = false
     private var isSleeping = false
     private var spaceObserver: NSObjectProtocol?
@@ -161,6 +161,7 @@ final class Session: NSObject {
     init(target: ResolvedTarget, options: Options) throws {
         self.target = target
         self.options = options
+        store = FrameStore(sessionMultiplier: options.multiplier)
         dumpDir = options.dumpDir
         hudVisible = options.showHUD
         hudStyle = options.hudStyle
@@ -198,7 +199,8 @@ final class Session: NSObject {
         case .auto: useHDR = OverlayWindow.screenSupportsHDR(screen)
         }
         self.useHDR = useHDR
-        renderer = try Renderer(device: device, pixelFormat: useHDR ? .rgba16Float : .bgra8Unorm)
+        renderer = try Renderer(device: device, pixelFormat: useHDR ? .rgba16Float : .bgra8Unorm,
+                                passthroughOnly: options.multiplier == 1)
         renderer.content = options.content
         renderer.lowOverheadGamesWarp = options.content == .games
         renderer.maxInFlightRenders = options.content == .games ? 2 : 3
@@ -234,7 +236,11 @@ final class Session: NSObject {
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
     }
 
-    func start() async throws {
+    func takeRestartModel() -> NeuralFlow.RestartModel? {
+        ended ? capture?.takeRestartModel() : nil
+    }
+
+    func start(restartingWith previous: NeuralFlow.RestartModel? = nil) async throws {
         guard !ended else { return }
         defer { if self.capture == nil { hideOverlay() } }
         // Display mode: the overlay must exist on screen before it can be excluded from the capture.
@@ -306,7 +312,7 @@ final class Session: NSObject {
         }
         if engine == .neural {
             do {
-                let n = try NeuralFlow(device: device, content: options.content)
+                let n = try NeuralFlow(device: device, content: options.content, restartingWith: previous)
                 renderer.neuralForAnime = n.specialization == "anime"
                 if let sp = n.specialization { engineNote = " (\(sp) model)" }
                 neural = n
@@ -527,7 +533,7 @@ final class Session: NSObject {
 
     private func resetPresentation() {
         cancelLateLatch()
-        lastJob = ""
+        lastJob = nil
         lastShownIndex = 0
         phase = 0
         emptyStoreSince = nil
@@ -756,7 +762,7 @@ final class Session: NSObject {
     func setDebugView(_ view: DebugView) {
         guard debugView != view else { return }
         debugView = view
-        lastJob = ""
+        lastJob = nil
         setDisplayLinkIdle(false)
     }
 
@@ -1002,7 +1008,7 @@ final class Session: NSObject {
         // Same frames at the same phase as last vsync (source slower than the output steps, or static):
         // the layer still shows that image, so skip the GPU work entirely.
         let debugMode = debugView.mode
-        let identity = job.identity + "d\(debugMode)"
+        let identity = job.identity(debugMode: debugMode)
         let drew = identity != lastJob
         if drew {
             guard renderer.draw(job, to: window.metalView.metalLayer, debugMode: debugMode, targetTime: target, stats: stats)
@@ -1303,10 +1309,12 @@ final class Session: NSObject {
         }
 
         let device = self.device
+        let passthroughOnly = options.multiplier == 1
         pendingHDRRendererTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard !Task.isCancelled else { return }
             let result = Result {
-                try Renderer(device: device, pixelFormat: newHDR ? .rgba16Float : .bgra8Unorm)
+                try Renderer(device: device, pixelFormat: newHDR ? .rgba16Float : .bgra8Unorm,
+                             passthroughOnly: passthroughOnly)
             }
             await self?.finishHDRRendererCompilation(result, hdr: newHDR)
         }
@@ -1506,7 +1514,7 @@ final class Session: NSObject {
             var steady = nearInteger60
             if steady, !options.content.steadyPacing {
                 // A game can vary its frame rate while all frame timestamps stay on the display grid.
-                let times = store.all().map(\.displayTime)
+                let times = store.displayTimes()
                 steady = times.count >= 4 && zip(times, times.dropFirst()).allSatisfy {
                     abs(60.0 * ($1 - $0) - ticksPerSourceFrame) < 0.06
                 }

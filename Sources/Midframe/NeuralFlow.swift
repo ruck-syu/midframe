@@ -24,7 +24,11 @@ final class NeuralFlow {
     var outputHeight: Int { inputHeight / 4 }
 
     let modelURL: URL
-    private let model: MLModel
+    // Protected by inferenceLock after initialization. Only a stopped session can
+    // relinquish its model. Queued work from that session must never use it again.
+    private var model: MLModel?
+    private var modelHealthy = true
+    private let restartKey: RestartKey?
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let shrinkPipelines: (sdr: MTLComputePipelineState, hdr: MTLComputePipelineState)
@@ -147,8 +151,70 @@ final class NeuralFlow {
         }
     }
 
-    init(device: MTLDevice, content: ContentType? = nil, computeUnits: MLComputeUnits = .cpuAndNeuralEngine) throws {
+    // Only consider the app's compiled resources. Source packages and custom
+    // models may be edited independently of the running app.
+    struct RestartKey: Equatable {
+        let url: URL
+        let units: MLComputeUnits
+        private struct Stamp: Equatable {
+            let inode: ino_t
+            let seconds: Int
+            let nanoseconds: Int
+        }
+        private let files: [String: Stamp]
+
+        init?(_ url: URL, units: MLComputeUnits) {
+            guard url.pathExtension == "mlmodelc", ProcessInfo.processInfo.environment["MIDFRAME_MODEL"] == nil,
+                  let entries = try? FileManager.default.subpathsOfDirectory(atPath: url.path), !entries.isEmpty else { return nil }
+            var files: [String: Stamp] = [:]
+            for path in entries + [""] {
+                var info = stat()
+                guard lstat(url.appendingPathComponent(path).path, &info) == 0, info.st_mode & S_IFMT != S_IFLNK else {
+                    return nil
+                }
+                files[path] = Stamp(inode: info.st_ino, seconds: info.st_ctimespec.tv_sec,
+                                    nanoseconds: info.st_ctimespec.tv_nsec)
+            }
+            self.url = url
+            self.units = units
+            self.files = files
+        }
+    }
+
+    /// A single-use transfer between adjacent GUI sessions, never a process cache.
+    final class RestartModel {
+        private let lock = NSLock()
+        private let key: RestartKey
+        private var model: MLModel?
+
+        fileprivate init(_ model: MLModel, key: RestartKey) {
+            self.model = model
+            self.key = key
+        }
+
+        fileprivate func take(matching key: RestartKey?) -> MLModel? {
+            lock.withLock {
+                defer { model = nil }
+                return self.key == key ? model : nil
+            }
+        }
+    }
+
+    func takeRestartModel() -> RestartModel? {
+        guard let restartKey, inferenceLock.try() else { return nil }
+        defer { inferenceLock.unlock() }
+        guard modelHealthy, let model else { return nil }
+        self.model = nil
+        return RestartModel(model, key: restartKey)
+    }
+
+    convenience init(device: MTLDevice, content: ContentType? = nil, computeUnits: MLComputeUnits = .cpuAndNeuralEngine,
+                     restartingWith previous: RestartModel? = nil) throws {
         guard let url = Self.locateModel(content: content) else { throw FGError("MidNet model not found (Models/MidNet.mlpackage)") }
+        try self.init(device: device, modelURL: url, computeUnits: computeUnits, restartingWith: previous)
+    }
+
+    init(device: MTLDevice, modelURL url: URL, computeUnits: MLComputeUnits, restartingWith previous: RestartModel? = nil) throws {
         modelURL = url
         let config = MLModelConfiguration()
         switch ProcessInfo.processInfo.environment["MIDFRAME_UNITS"] {
@@ -157,7 +223,9 @@ final class NeuralFlow {
         case "cpu": config.computeUnits = .cpuOnly
         default: config.computeUnits = computeUnits
         }
-        model = try MLModel(contentsOf: try Self.compiled(url), configuration: config)
+        restartKey = RestartKey(url, units: config.computeUnits)
+        let model = try previous?.take(matching: restartKey) ?? MLModel(contentsOf: Self.compiled(url), configuration: config)
+        self.model = model
         guard let img = model.modelDescription.inputDescriptionsByName["img0"]?.imageConstraint else {
             throw FGError("model has no image input img0")
         }
@@ -263,6 +331,7 @@ final class NeuralFlow {
     func warmUp() -> Bool {
         guard inferenceLock.try() else { return false }
         defer { inferenceLock.unlock() }
+        guard let model else { return false }
         if warmUpInput == nil {
             var buffer: CVPixelBuffer?
             guard CVPixelBufferPoolCreatePixelBuffer(nil, bufferPool, &buffer) == kCVReturnSuccess,
@@ -282,7 +351,9 @@ final class NeuralFlow {
             ])
         }
         guard let warmUpInput else { return false }
-        return (try? model.prediction(from: warmUpInput)) != nil
+        let succeeded = (try? model.prediction(from: warmUpInput)) != nil
+        if !succeeded { modelHealthy = false }
+        return succeeded
     }
 
     static func validateOutputLayout(strides: [Int], channels: Int, height: Int, width: Int,
@@ -312,6 +383,9 @@ final class NeuralFlow {
         defer { frameInferenceLock.unlock() }
         guard inferenceLock.try() else { throw FGError("neural model warm-up in progress") }
         defer { inferenceLock.unlock() }
+        guard let model else { throw FGError("neural model transferred to a new session") }
+        var succeeded = false
+        defer { if !succeeded { modelHealthy = false } }
         let input = try MLDictionaryFeatureProvider(dictionary: [
             "img0": MLFeatureValue(pixelBuffer: a),
             "img1": MLFeatureValue(pixelBuffer: b),
@@ -443,6 +517,7 @@ final class NeuralFlow {
             throw error
         }
         tex.flow.replace(region: region, mipmapLevel: 0, withBytes: flow, bytesPerRow: w * 8)
+        succeeded = true
         return tex
     }
 

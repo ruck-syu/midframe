@@ -155,7 +155,8 @@ final class QualityGate {
         enc.setTexture(changeMask ?? prevLuma, index: 5)
         enc.setBuffer(counters, offset: 0, index: 0)
         enc.setBytes(&params, length: MemoryLayout<Params>.stride, index: 1)
-        dispatchQualityGrid(enc, pipeline, prevLuma)
+        // Each SIMD group contributes one partial, reduced by the first SIMD group.
+        dispatchQualityGrid(enc, pipeline, prevLuma, rows: min(gateReductionRows, pipeline.threadExecutionWidth))
         enc.endEncoding()
         return true
     }
@@ -294,13 +295,14 @@ private func completeQualityCommands(_ commandBuffer: MTLCommandBuffer) -> Bool 
 }
 
 private func dispatchQualityGrid(_ encoder: MTLComputeCommandEncoder, _ pipeline: MTLComputePipelineState,
-                                 _ grid: MTLTexture) {
+                                 _ grid: MTLTexture, rows: Int = 8) {
     let width = pipeline.threadExecutionWidth
-    let height = min(8, pipeline.maxTotalThreadsPerThreadgroup / width)
+    let height = min(rows, pipeline.maxTotalThreadsPerThreadgroup / width)
     encoder.dispatchThreads(MTLSize(width: grid.width, height: grid.height, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: width, height: height, depth: 1))
 }
 
+private let gateReductionRows = 16
 private let qualityShaderSource = """
 #include <metal_stdlib>
 using namespace metal;
@@ -315,9 +317,11 @@ kernel void fg_quality_gate(texture2d<float, access::read> prev [[texture(0)]],
                             texture2d<half, access::read> change [[texture(5)]],
                             device atomic_uint* counters [[buffer(0)]],
                             constant GateParams& P [[buffer(1)]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint group [[simdgroup_index_in_threadgroup]],
+                            uint groupCount [[simdgroups_per_threadgroup]],
                             uint2 gid [[thread_position_in_grid]]) {
-    uint outWidth = prev.get_width(), outHeight = prev.get_height();
-    if (gid.x >= outWidth || gid.y >= outHeight) return;
+    // dispatchThreads covers exactly the grid. All threads must reach the barrier below.
     constexpr sampler linear(coord::normalized, filter::linear, address::clamp_to_edge);
     float a = prev.read(gid).r;
     float b = cur.read(gid).r;
@@ -340,15 +344,19 @@ kernel void fg_quality_gate(texture2d<float, access::read> prev [[texture(0)]],
             }
         }
     }
-    uint sumPrev = simd_sum(uint(max(a, 0.0f) * 1024.0f));
-    uint sumCur = simd_sum(uint(max(b, 0.0f) * 1024.0f));
-    uint sumMoving = simd_sum(uint(moving));
-    uint sumBad = simd_sum(uint(bad));
+    // Combine integer counts locally so only one lane per threadgroup updates device memory.
+    threadgroup uint4 partials[\(gateReductionRows)];
+    uint4 counts = uint4(uint(max(a, 0.0f) * 1024.0f), uint(max(b, 0.0f) * 1024.0f), uint(moving), uint(bad));
+    uint4 partial = simd_sum(counts);
+    if (simd_is_first()) partials[group] = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (group != 0) return;
+    uint4 total = simd_sum(lane < groupCount ? partials[lane] : uint4(0));
     if (simd_is_first()) {
-        atomic_fetch_add_explicit(&counters[0], sumPrev, memory_order_relaxed);
-        atomic_fetch_add_explicit(&counters[1], sumCur, memory_order_relaxed);
-        if (sumMoving != 0) atomic_fetch_add_explicit(&counters[2], sumMoving, memory_order_relaxed);
-        if (sumBad != 0) atomic_fetch_add_explicit(&counters[3], sumBad, memory_order_relaxed);
+        atomic_fetch_add_explicit(&counters[0], total.x, memory_order_relaxed);
+        atomic_fetch_add_explicit(&counters[1], total.y, memory_order_relaxed);
+        if (total.z != 0) atomic_fetch_add_explicit(&counters[2], total.z, memory_order_relaxed);
+        if (total.w != 0) atomic_fetch_add_explicit(&counters[3], total.w, memory_order_relaxed);
     }
 }
 

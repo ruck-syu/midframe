@@ -124,19 +124,32 @@ enum Recorder {
 
     static func encodeJSONL(_ triplets: [Triplet], video: String = "recording", content: String = "games",
                             split: String = "val", fps: Double = 0) throws -> Data {
-        try encodeJSONL(triplets.map { ($0, split) }, video: video, content: content, fps: fps)
+        try encodeJSONL(assignments: triplets.map { ($0, split) }, video: video, content: content, fps: fps)
     }
 
-    private static func encodeJSONL(_ assignments: [(triplet: Triplet, split: String)], video: String,
-                                    content: String = "games", fps: Double) throws -> Data {
+    private struct ManifestRow: Encodable {
+        let video: String
+        let content: String
+        let split: String
+        let fps: Double
+        let frames: [String]
+        let a: String
+        let b: String
+        let c: String
+        let gap: Int
+        let t: Double
+    }
+
+    static func encodeJSONL(assignments: [(triplet: Triplet, split: String)], video: String,
+                            content: String = "games", fps: Double) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         var jsonl = Data()
         for (triplet, split) in assignments {
-            let row: [String: Any] = [
-                "video": video, "content": content, "split": split, "fps": fps,
-                "frames": triplet.frames, "a": triplet.a, "b": triplet.b, "c": triplet.c,
-                "gap": triplet.gap, "t": triplet.t
-            ]
-            jsonl.append(try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys, .withoutEscapingSlashes]))
+            let row = ManifestRow(video: video, content: content, split: split, fps: fps,
+                                  frames: triplet.frames, a: triplet.a, b: triplet.b, c: triplet.c,
+                                  gap: triplet.gap, t: triplet.t)
+            jsonl.append(try encoder.encode(row))
             jsonl.append(0x0A)
         }
         return jsonl
@@ -240,7 +253,7 @@ enum Recorder {
         try encodeJSONL(buildTriplets(frames: nativeFrames, gaps: [1, 2]), video: video, fps: fps)
             .write(to: manifest, options: .atomic)
         let trainingTriplets = buildTriplets(frames: trainingFrames, gaps: [1, 2])
-        try encodeJSONL(assignTrainValSplits(trainingTriplets), video: video, fps: fps)
+        try encodeJSONL(assignments: assignTrainValSplits(trainingTriplets), video: video, fps: fps)
             .write(to: trainManifest, options: .atomic)
         let summary = Metadata(target: description, width: width, height: height, recordedFrames: result.frames.count,
                                droppedFrames: result.droppedFrames, durationSeconds: duration, avgSourceFPS: fps,
@@ -256,7 +269,7 @@ enum Recorder {
         return true
     }
 
-    private final class FrameWriter {
+    final class FrameWriter {
         struct SavedFrame {
             let stem: String
             let displayTime: Double
@@ -373,7 +386,10 @@ enum Recorder {
                 trainingImage = image
             }
 
-            try save(image, as: .png, to: nativeURL)
+            // Use the previous row as the lossless predictor so ImageIO needn't try
+            // multiple PNG filters on every scanline while capture is running.
+            let png = [kCGImagePropertyPNGCompressionFilter: IMAGEIO_PNG_FILTER_UP]
+            try save(image, as: .png, to: nativeURL, properties: [kCGImagePropertyPNGDictionary: png] as CFDictionary)
             do {
                 try save(trainingImage, as: .jpeg, to: trainURL,
                          properties: [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)

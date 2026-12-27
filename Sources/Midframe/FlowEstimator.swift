@@ -25,9 +25,38 @@ final class TexturePool {
     private let device: MTLDevice
     private let lock = NSLock()
     private var free: [Key: [MTLTexture]] = [:]
-    private var frameShape: Shape?
+    private var frameKey: Key?
+    private var pauseRevision: UInt64 = 0
 
     init(device: MTLDevice) { self.device = device }
+
+    /// Called on each pause transition. A resume or a newer pause invalidates the delayed work.
+    func updateCapturePause(_ paused: Bool) -> DispatchWorkItem? {
+        lock.withLock {
+            pauseRevision &+= 1
+            guard paused else { return nil }
+            return DispatchWorkItem { [weak self, pauseRevision] in
+                self?.trimIfPaused(revision: pauseRevision)
+            }
+        }
+    }
+
+    private func trimIfPaused(revision: UInt64) {
+        lock.lock()
+        guard pauseRevision == revision else { lock.unlock(); return }
+        let cached = (textures: free, buffers: freeBuffers)
+        free = [:]
+        freeBuffers = [:]
+        // Retain the first pair for HDR. Reallocating the second half-float copy
+        // delays the first motion estimate on resume at high resolutions.
+        if let frameKey, let copies = cached.textures[frameKey], !copies.isEmpty {
+            let keep = frameKey.shape.format == .rgba16Float ? 2 : 1
+            free[frameKey] = Array(copies.suffix(keep))
+        }
+        lock.unlock()
+        // Release the detached Metal resources outside the pool lock.
+        withExtendedLifetime(cached) {}
+    }
 
     func make(_ w: Int, _ h: Int, _ fmt: MTLPixelFormat, renderTarget: Bool = false,
               frameCopy: Bool = false) -> MTLTexture? {
@@ -54,9 +83,9 @@ final class TexturePool {
         let shape = Shape(w: w, h: h, format: fmt)
         let key = Key(shape: shape, usage: usage.rawValue, frameCopy: frameCopy)
         lock.lock()
-        if frameCopy, frameShape != shape {
-            free.removeAll()
-            frameShape = shape
+        if frameCopy {
+            if frameKey?.shape != shape { free.removeAll() }
+            frameKey = key
         }
         if let t = free[key, default: []].popLast() { lock.unlock(); return t }
         lock.unlock()
@@ -417,20 +446,30 @@ final class FlowEstimator {
     }
 
     // Separable max filter on the change mask (dilation by `r` blocks along one axis).
-    kernel void fg_dilate(texture2d<half, access::read> src [[texture(0)]],
+    kernel void fg_dilate(texture2d<half> src [[texture(0)]],
                           texture2d<half, access::write> dst [[texture(1)]],
                           constant int& r [[buffer(0)]],
                           constant int& vertical [[buffer(1)]],
                           uint2 gid [[thread_position_in_grid]]) {
         int w = dst.get_width(), h = dst.get_height();
         if (int(gid.x) >= w || int(gid.y) >= h) return;
-        half m = 0.0h;
-        for (int i = -r; i <= r && m == 0.0h; i++) {
-            int2 q = vertical != 0 ? int2(gid.x, clamp(int(gid.y) + i, 0, h - 1))
-                                   : int2(clamp(int(gid.x) + i, 0, w - 1), gid.y);
-            m = max(m, src.read(uint2(q)).r);
+        float2 axis = vertical != 0 ? float2(0, 1) : float2(1, 0);
+        // Test the first texel alone for a fast exit on dense masks. The remaining
+        // 2r texels form r pairs. Sampling each midpoint with pxs averages just
+        // that pair, so a positive result is exactly OR for the binary mask.
+        float2 p = float2(gid) + 0.5f - float(r) * axis;
+        half m = src.sample(pxs, p).r;
+        float2 firstPair = p + 1.5f * axis;
+        // Batch independent samples to amortize the early-exit check on sparse masks.
+        int i = 0;
+        for (; i + 4 <= r && m == 0.0h; i += 4) {
+            #pragma unroll
+            for (int k = 0; k < 4; k++)
+                m = max(m, src.sample(pxs, firstPair + float(2 * (i + k)) * axis).r);
         }
-        dst.write(half4(m), gid);
+        for (; i < r && m == 0.0h; i++)
+            m = src.sample(pxs, firstPair + float(2 * i) * axis).r;
+        dst.write(half4(m > 0.0h ? 1.0h : 0.0h), gid);
     }
 
     kernel void fg_mask_down2(texture2d<half, access::read> src [[texture(0)]],

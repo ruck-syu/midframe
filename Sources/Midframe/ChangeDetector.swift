@@ -12,6 +12,7 @@ final class ChangeDetector {
     static let block = 8
 
     private let queue: MTLCommandQueue
+    private let anyPipeline: MTLComputePipelineState
     private let pipeline: MTLComputePipelineState
     private let hdrPipeline: MTLComputePipelineState
     private let nv12Pipeline: MTLComputePipelineState
@@ -19,7 +20,8 @@ final class ChangeDetector {
     private let hdrThreadsPerBlock: Int
     private let nv12ThreadsPerBlock: Int
     private let counter: MTLBuffer
-    private let pool: TexturePool
+    private let pool: TexturePool?
+    private var spareMask: MTLTexture?
 
     static let shaderSource = """
     #include <metal_stdlib>
@@ -93,6 +95,29 @@ final class ChangeDetector {
     inline bool hdr_pixel_changed(float3 a, float3 b) {
         float3 d = abs(hdr_perceptual(a) - hdr_perceptual(b));
         return max3(d.x, d.y, d.z) > (2.0 / 255.0);
+    }
+
+    // Passthrough and recording only need a yes/no answer. Once a SIMD group
+    // finds a change, later groups can skip their reads. A stale zero is safe:
+    // it just means doing more comparisons. Only the CPU resets the flag.
+    kernel void fg_any_changed(texture2d<float, access::read> a [[texture(0)]],
+                               texture2d<float, access::read> b [[texture(1)]],
+                               device atomic_uint* changed [[buffer(0)]],
+                               constant bool& hdr [[buffer(1)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+        uint2 limit = uint2(a.get_width() - 1, a.get_height() - 1);
+        uint2 base = uint2(gid.x * 2, gid.y * 8);
+        for (uint y = 0; y < 8; y += 2) {
+            if (atomic_load_explicit(changed, memory_order_relaxed) != 0) return;
+            uint2 p = min(base + uint2(0, y), limit);
+            float3 lhs = a.read(p).rgb, rhs = b.read(p).rgb;
+            float3 d = abs(lhs - rhs);
+            bool diff = hdr ? hdr_pixel_changed(lhs, rhs) : max3(d.x, d.y, d.z) > (2.0 / 255.0);
+            if (simd_any(diff)) {
+                if (simd_is_first()) atomic_store_explicit(changed, 1, memory_order_relaxed);
+                return;
+            }
+        }
     }
 
     kernel void fg_diff_hdr(texture2d<float, access::read> a [[texture(0)]],
@@ -211,7 +236,7 @@ final class ChangeDetector {
     }
     """
 
-    init(device: MTLDevice, pool: TexturePool, queue: MTLCommandQueue? = nil, coalesced: Bool = true) throws {
+    init(device: MTLDevice, pool: TexturePool?, queue: MTLCommandQueue? = nil, coalesced: Bool = true) throws {
         self.pool = pool
         guard let q = queue ?? device.makeCommandQueue() else { throw FGError("no Metal command queue") }
         self.queue = q
@@ -227,6 +252,7 @@ final class ChangeDetector {
             }
             return (try makePipeline(scalar), 1)
         }
+        anyPipeline = try makePipeline("fg_any_changed")
         (pipeline, bgraThreadsPerBlock) = try selectPipeline(quad: "fg_diff_coalesced", scalar: "fg_diff")
         (hdrPipeline, hdrThreadsPerBlock) = try selectPipeline(quad: "fg_diff_coalesced_hdr", scalar: "fg_diff_hdr")
         (nv12Pipeline, nv12ThreadsPerBlock) = try selectPipeline(quad: "fg_diff_nv12", scalar: "fg_diff_nv12_scalar")
@@ -234,16 +260,24 @@ final class ChangeDetector {
         counter = buf
     }
 
+    private func compatible(_ a: MTLTexture, _ b: MTLTexture) -> Bool {
+        a.width > 0 && a.height > 0 && a.width == b.width && a.height == b.height
+            && (a.pixelFormat == .rgba16Float) == (b.pixelFormat == .rgba16Float)
+    }
+
+    /// Same samples and edge clamping as compare(), without a mask or block count.
+    /// Treat incompatible frames and GPU errors as changes so capture can proceed.
+    func differs(_ a: MTLTexture, _ b: MTLTexture) -> Bool {
+        guard compatible(a, b) else { return true }
+        return compare(a, b, chroma: nil, pipeline: anyPipeline, threadsPerBlock: 4, writeMask: false).changedBlocks != 0
+    }
+
     /// Number of changed 8×8 blocks and the per-block mask (r8Unorm, 1 = changed).
     /// Size and HDR mode transitions count as entirely changed and return no mask.
     /// Blocks until the GPU finishes.
     func compare(_ a: MTLTexture, _ b: MTLTexture) -> (changedBlocks: Int, mask: MTLTexture?) {
-        let isHDR = a.pixelFormat == .rgba16Float
-        guard a.width > 0, a.height > 0, a.width == b.width, a.height == b.height,
-              isHDR == (b.pixelFormat == .rgba16Float) else {
-            return (Int.max, nil)
-        }
-        if isHDR {
+        guard compatible(a, b) else { return (Int.max, nil) }
+        if a.pixelFormat == .rgba16Float {
             return compare(a, b, chroma: nil, pipeline: hdrPipeline, threadsPerBlock: hdrThreadsPerBlock)
         }
         return compare(a, b, chroma: nil, pipeline: pipeline, threadsPerBlock: bgraThreadsPerBlock)
@@ -259,18 +293,25 @@ final class ChangeDetector {
     }
 
     private func compare(_ a: MTLTexture, _ b: MTLTexture, chroma: (MTLTexture, MTLTexture)?,
-                         pipeline: MTLComputePipelineState, threadsPerBlock: Int)
+                         pipeline: MTLComputePipelineState, threadsPerBlock: Int, writeMask: Bool = true)
         -> (changedBlocks: Int, mask: MTLTexture?) {
         let mw = (a.width + Self.block - 1) / Self.block, mh = (a.height + Self.block - 1) / Self.block
-        guard let mask = pool.make(mw, mh, .r8Unorm) else { return (Int.max, nil) }
+        let mask = writeMask ? makeMask(mw, mh) : nil
+        guard !writeMask || mask != nil else { return (Int.max, nil) }
         counter.contents().storeBytes(of: UInt32(0), as: UInt32.self)
         guard let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else {
-            pool.recycle(mask); return (Int.max, nil)
+            if let mask { recycle(mask) }
+            return (Int.max, nil)
         }
         enc.setComputePipelineState(pipeline)
         enc.setTexture(a, index: 0)
         enc.setTexture(b, index: 1)
-        enc.setTexture(mask, index: 2)
+        if let mask {
+            enc.setTexture(mask, index: 2)
+        } else {
+            var isHDR = a.pixelFormat == .rgba16Float
+            enc.setBytes(&isHDR, length: MemoryLayout<Bool>.size, index: 1)
+        }
         if let (cbcrA, cbcrB) = chroma {
             enc.setTexture(cbcrA, index: 3)
             enc.setTexture(cbcrB, index: 4)
@@ -282,9 +323,30 @@ final class ChangeDetector {
         enc.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
-        guard cmd.status == .completed else { pool.recycle(mask); return (Int.max, nil) }
+        guard cmd.status == .completed else {
+            if let mask { recycle(mask) }
+            return (Int.max, nil)
+        }
         return (Int(counter.contents().load(as: UInt32.self)), mask)
     }
 
-    func recycle(_ mask: MTLTexture) { pool.recycle(mask) }
+    private func makeMask(_ width: Int, _ height: Int) -> MTLTexture? {
+        if let pool { return pool.make(width, height, .r8Unorm) }
+        // Without flow there are no frame copies to evict old pool sizes on resize.
+        // The serial capture queue only needs one recycled mask, like the counter.
+        if let mask = spareMask {
+            spareMask = nil
+            if mask.width == width && mask.height == height { return mask }
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: width,
+                                                           height: height, mipmapped: false)
+        desc.usage = [.shaderRead, .shaderWrite]
+        desc.storageMode = .private
+        return queue.device.makeTexture(descriptor: desc)
+    }
+
+    func recycle(_ mask: MTLTexture) {
+        if let pool { pool.recycle(mask) }
+        else { spareMask = mask }
+    }
 }

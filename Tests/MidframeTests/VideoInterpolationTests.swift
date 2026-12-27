@@ -291,6 +291,32 @@ final class VideoInterpolationTests: XCTestCase {
         }
     }
 
+    func testVideoQualityGateCountsPartialThreadgroupsAtBothEdges() throws {
+        let fixture = try Fixture()
+        let gate = try QualityGate(device: fixture.device)
+        for (w, h) in [(1, 1), (31, 1), (32, 1), (33, 17), (65, 33), (480, 270)] {
+            gate.reset()
+            let a = try fixture.texture(.r16Float, w, h) { _, _ in Float16(0.25) }
+            let b = try fixture.texture(.r16Float, w, h) { _, _ in Float16(0.375) }
+            let fa = try fixture.texture(.rgba16Float, w, h) { _, _ in SIMD4<Float16>.zero }
+            // Only the last row and column move. Only the last row fails the confidence check.
+            let fb = try fixture.texture(.rgba16Float, w, h) { _, y in
+                SIMD4<Float16>(y == h - 1 ? 8 : 0, 0, 0, 0)
+            }
+            let mask = try fixture.texture(.r8Unorm, w, h) { x, y in
+                x == w - 1 || y == h - 1 ? UInt8(255) : 0
+            }
+            let moving = w + h - 1
+            let result = gate.evaluate(prevLuma: a, curLuma: b, flowA: fa, flowB: fb, neuralFlow: nil,
+                                       changeMask: mask, changedFraction: Double(moving) / Double(w * h),
+                                       hasDominantMotion: false, content: .video)
+            XCTAssertEqual(result.meanLumaDelta, 0.125)
+            XCTAssertEqual(result.lowConfidenceFraction, Float(w) / Float(moving))
+            XCTAssertFalse(result.isFadeOrFlash)
+            XCTAssertEqual(result.shouldGate, moving >= 32)
+        }
+    }
+
     func testVideoChangeMaskCoversTheGapBetweenFastMovingObjects() throws {
         let fixture = try Fixture()
         let flow = try FlowEstimator(device: fixture.device)

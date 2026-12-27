@@ -30,19 +30,7 @@ final class Renderer {
     let device: MTLDevice
     private let queue: MTLCommandQueue
     private let blitPipeline: MTLRenderPipelineState
-    private let interpPipeline: MTLRenderPipelineState
-    private let neuralPipeline: MTLRenderPipelineState
-    private let interpNoDebugPipeline: MTLRenderPipelineState
-    private let neuralNoDebugPipeline: MTLRenderPipelineState
-    private let interpFastPipeline: MTLRenderPipelineState
-    private let interpComplexPipeline: MTLRenderPipelineState
-    private let neuralFastPipeline: MTLRenderPipelineState
-    private let neuralFastConfidencePipeline: MTLRenderPipelineState
-    private let videoNeuralFastPipeline: MTLRenderPipelineState
-    private let videoNeuralFastConfidencePipeline: MTLRenderPipelineState
-    private let neuralComplexPipeline: MTLRenderPipelineState
-    private let fastStencilState: MTLDepthStencilState
-    private let complexStencilState: MTLDepthStencilState
+    private let interpolation: InterpolationPipelines?
     private let stencilLock = NSLock()
     private var stencilTexture: MTLTexture?
     private let sampler: MTLSamplerState
@@ -81,7 +69,7 @@ final class Renderer {
         var lowOverhead: Int32
     }
 
-    static let shaderSource = """
+    private static let blitSource = """
     #include <metal_stdlib>
     using namespace metal;
 
@@ -101,7 +89,9 @@ final class Renderer {
                             sampler s [[sampler(0)]]) {
         return half4(tex.sample(s, in.uv).rgb, 1.0h);
     }
+    """
 
+    static let shaderSource = blitSource + "\n\n" + """
     struct InterpParams { float t; int debugFlow; float2 flowScale; int globalCount; int hasMask; int content; float tol; int hasHUDMask; int lowOverhead; };
     struct NeuralParams { float t; int debugFlow; float2 scale; int globalCount; int hasMask; int content; float tol; float2 fscale; int hasHUDMask; int hasLearnedConf; int lowOverhead; };
     constant bool diagnostics [[function_constant(0)]];
@@ -1061,18 +1051,26 @@ final class Renderer {
     }
     """
 
-    init(device: MTLDevice, pixelFormat: MTLPixelFormat) throws {
-        self.device = device
-        guard let q = device.makeCommandQueue() else { throw FGError("no Metal command queue") }
-        queue = q
+    private struct InterpolationPipelines {
+        let interpPipeline: MTLRenderPipelineState
+        let neuralPipeline: MTLRenderPipelineState
+        let interpNoDebugPipeline: MTLRenderPipelineState
+        let neuralNoDebugPipeline: MTLRenderPipelineState
+        let interpFastPipeline: MTLRenderPipelineState
+        let interpComplexPipeline: MTLRenderPipelineState
+        let neuralFastPipeline: MTLRenderPipelineState
+        let neuralFastConfidencePipeline: MTLRenderPipelineState
+        let videoNeuralFastPipeline: MTLRenderPipelineState
+        let videoNeuralFastConfidencePipeline: MTLRenderPipelineState
+        let neuralComplexPipeline: MTLRenderPipelineState
+        let fastStencilState: MTLDepthStencilState
+        let complexStencilState: MTLDepthStencilState
 
-        let library = try device.makeLibrary(source: Self.shaderSource, options: nil)
-        func pipeline(_ frag: String, stencil: Bool = false, diagnostics: Bool? = nil,
-                      needsHDR: Bool = true, learnedConfidence: Bool? = nil,
-                      videoFastPass: Bool = false) throws -> MTLRenderPipelineState {
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = library.makeFunction(name: "fg_vertex")
-            if needsHDR {
+        init(device: MTLDevice, library: MTLLibrary, vertex: MTLFunction, pixelFormat: MTLPixelFormat) throws {
+            func pipeline(_ frag: String, stencil: Bool = false, diagnostics: Bool? = nil,
+                          learnedConfidence: Bool? = nil, videoFastPass: Bool = false) throws -> MTLRenderPipelineState {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vertex
                 let constants = MTLFunctionConstantValues()
                 if var diagnostics {
                     constants.setConstantValue(&diagnostics, type: .bool, index: 0)
@@ -1085,42 +1083,60 @@ final class Renderer {
                     constants.setConstantValue(&video, type: .bool, index: 3)
                 }
                 desc.fragmentFunction = try library.makeFunction(name: frag, constantValues: constants)
-            } else {
-                desc.fragmentFunction = library.makeFunction(name: frag)
+                desc.colorAttachments[0].pixelFormat = pixelFormat
+                if stencil { desc.stencilAttachmentPixelFormat = .stencil8 }
+                return try device.makeRenderPipelineState(descriptor: desc)
             }
-            desc.colorAttachments[0].pixelFormat = pixelFormat
-            if stencil { desc.stencilAttachmentPixelFormat = .stencil8 }
-            return try device.makeRenderPipelineState(descriptor: desc)
-        }
-        blitPipeline = try pipeline("fg_blit", needsHDR: false)
-        interpPipeline = try pipeline("fg_interp", diagnostics: true)
-        neuralPipeline = try pipeline("fg_neural", diagnostics: true)
-        interpNoDebugPipeline = try pipeline("fg_interp", diagnostics: false)
-        neuralNoDebugPipeline = try pipeline("fg_neural", diagnostics: false)
-        interpFastPipeline = try pipeline("fg_interp_fast", stencil: true)
-        interpComplexPipeline = try pipeline("fg_interp", stencil: true, diagnostics: false)
-        neuralFastPipeline = try pipeline("fg_neural_fast", stencil: true, learnedConfidence: false)
-        neuralFastConfidencePipeline = try pipeline("fg_neural_fast", stencil: true, learnedConfidence: true)
-        videoNeuralFastPipeline = try pipeline("fg_neural_fast", stencil: true, learnedConfidence: false, videoFastPass: true)
-        videoNeuralFastConfidencePipeline = try pipeline("fg_neural_fast", stencil: true, learnedConfidence: true, videoFastPass: true)
-        neuralComplexPipeline = try pipeline("fg_neural", stencil: true, diagnostics: false)
+            interpPipeline = try pipeline("fg_interp", diagnostics: true)
+            neuralPipeline = try pipeline("fg_neural", diagnostics: true)
+            interpNoDebugPipeline = try pipeline("fg_interp", diagnostics: false)
+            neuralNoDebugPipeline = try pipeline("fg_neural", diagnostics: false)
+            interpFastPipeline = try pipeline("fg_interp_fast", stencil: true)
+            interpComplexPipeline = try pipeline("fg_interp", stencil: true, diagnostics: false)
+            neuralFastPipeline = try pipeline("fg_neural_fast", stencil: true, learnedConfidence: false)
+            neuralFastConfidencePipeline = try pipeline("fg_neural_fast", stencil: true, learnedConfidence: true)
+            videoNeuralFastPipeline = try pipeline("fg_neural_fast", stencil: true, learnedConfidence: false,
+                                                   videoFastPass: true)
+            videoNeuralFastConfidencePipeline = try pipeline("fg_neural_fast", stencil: true, learnedConfidence: true,
+                                                             videoFastPass: true)
+            neuralComplexPipeline = try pipeline("fg_neural", stencil: true, diagnostics: false)
 
-        func stencilState(compare: MTLCompareFunction, pass: MTLStencilOperation) throws -> MTLDepthStencilState {
-            let stencil = MTLStencilDescriptor()
-            stencil.stencilCompareFunction = compare
-            stencil.depthStencilPassOperation = pass
-            stencil.stencilFailureOperation = .keep
-            stencil.depthFailureOperation = .keep
-            let desc = MTLDepthStencilDescriptor()
-            desc.frontFaceStencil = stencil
-            desc.backFaceStencil = stencil
-            guard let state = device.makeDepthStencilState(descriptor: desc) else {
-                throw FGError("no stencil state")
+            func stencilState(compare: MTLCompareFunction, pass: MTLStencilOperation) throws -> MTLDepthStencilState {
+                let stencil = MTLStencilDescriptor()
+                stencil.stencilCompareFunction = compare
+                stencil.depthStencilPassOperation = pass
+                stencil.stencilFailureOperation = .keep
+                stencil.depthFailureOperation = .keep
+                let desc = MTLDepthStencilDescriptor()
+                desc.frontFaceStencil = stencil
+                desc.backFaceStencil = stencil
+                guard let state = device.makeDepthStencilState(descriptor: desc) else {
+                    throw FGError("no stencil state")
+                }
+                return state
             }
-            return state
+            fastStencilState = try stencilState(compare: .always, pass: .replace)
+            complexStencilState = try stencilState(compare: .equal, pass: .keep)
         }
-        fastStencilState = try stencilState(compare: .always, pass: .replace)
-        complexStencilState = try stencilState(compare: .equal, pass: .keep)
+    }
+
+    init(device: MTLDevice, pixelFormat: MTLPixelFormat, passthroughOnly: Bool = false) throws {
+        self.device = device
+        guard let q = device.makeCommandQueue() else { throw FGError("no Metal command queue") }
+        queue = q
+
+        // Explicit 1× never interpolates. Auto can return to interpolation on any frame.
+        let source = passthroughOnly ? Self.blitSource : Self.shaderSource
+        let library = try device.makeLibrary(source: source, options: nil)
+        guard let vertex = library.makeFunction(name: "fg_vertex"),
+              let blit = library.makeFunction(name: "fg_blit") else { throw FGError("missing blit shader") }
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = vertex
+        desc.fragmentFunction = blit
+        desc.colorAttachments[0].pixelFormat = pixelFormat
+        blitPipeline = try device.makeRenderPipelineState(descriptor: desc)
+        interpolation = passthroughOnly ? nil : try InterpolationPipelines(
+            device: device, library: library, vertex: vertex, pixelFormat: pixelFormat)
 
         let sd = MTLSamplerDescriptor()
         sd.minFilter = .linear
@@ -1135,11 +1151,18 @@ final class Renderer {
         case single(CapturedFrame)
         case interpolate(CapturedFrame, CapturedFrame, flow: (a: MTLTexture, b: MTLTexture), t: Float)
 
-        /// Same frames and phase → identical output; lets the caller skip a redundant redraw.
-        var identity: String {
+        /// Identifies the displayed image without retaining frames or flow textures.
+        enum Identity: Equatable {
+            case single(UInt64, debugMode: Int32)
+            case interpolate(UInt64, UInt64, phaseBits: UInt32, debugMode: Int32)
+        }
+
+        func identity(debugMode: Int32) -> Identity {
             switch self {
-            case .single(let f): return "s\(f.index)"
-            case .interpolate(let a, let b, _, let t): return "i\(a.index)-\(b.index)@\(t)"
+            case .single(let f):
+                return .single(f.index, debugMode: debugMode)
+            case .interpolate(let a, let b, _, let t):
+                return .interpolate(a.index, b.index, phaseBits: t.bitPattern, debugMode: debugMode)
             }
         }
     }
@@ -1224,36 +1247,36 @@ final class Renderer {
         pass.colorAttachments[0].texture = target
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
-        var neural: (flow: MTLTexture, mask: MTLTexture)?
-        if case .interpolate(_, let b, _, _) = job {
-            if engine == .neural && (content != .anime || neuralForAnime) {
-                neural = b.aux?.neural
-            }
-            if useFastPass && debug == 0 && (neural != nil || content != .anime),
-               let attachment = pass.stencilAttachment,
-               let texture = stencilTexture(width: target.width, height: target.height) {
-                attachment.texture = texture
-                attachment.loadAction = .clear
-                attachment.clearStencil = 0
-                attachment.storeAction = .dontCare
-            }
+        if case .single(let f) = job {
+            guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return false }
+            enc.setFragmentSamplerState(sampler, index: 0)
+            enc.setRenderPipelineState(blitPipeline)
+            enc.setFragmentTexture(f.aux?.copy ?? f.texture, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            enc.endEncoding()
+            // Keep the source frame (and its IOSurface) alive until the GPU is done with it.
+            cmd.addCompletedHandler { _ in _ = f }
+            return true
+        }
+
+        guard case .interpolate(let a, let b, let flow, let t) = job, let pipes = interpolation else { return false }
+        // Anime keeps the classic warp unless the model was fine-tuned on anime.
+        let neural = engine == .neural && (content != .anime || neuralForAnime) ? b.aux?.neural : nil
+        if useFastPass && debug == 0 && (neural != nil || content != .anime),
+           let attachment = pass.stencilAttachment,
+           let texture = stencilTexture(width: target.width, height: target.height) {
+            attachment.texture = texture
+            attachment.loadAction = .clear
+            attachment.clearStencil = 0
+            attachment.storeAction = .dontCare
         }
         let useStencil = pass.stencilAttachment?.texture != nil
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return false }
         enc.setFragmentSamplerState(sampler, index: 0)
-
         let pipeline: MTLRenderPipelineState
-        switch job {
-        case .single(let f):
-            pipeline = blitPipeline
-            enc.setFragmentTexture(f.aux?.copy ?? f.texture, index: 0)
-            // Keep the source frame (and its IOSurface) alive until the GPU is done with it.
-            cmd.addCompletedHandler { _ in _ = f }
-        // Anime keeps the classic warp (camera motion only; drawings snap) unless the model was
-        // fine-tuned on anime.
-        case .interpolate(let a, let b, let flow, let t) where neural != nil:
-            let nf = neural!
-            pipeline = useStencil ? neuralComplexPipeline : (debug == 0 ? neuralNoDebugPipeline : neuralPipeline)
+        if let nf = neural {
+            pipeline = useStencil ? pipes.neuralComplexPipeline
+                : (debug == 0 ? pipes.neuralNoDebugPipeline : pipes.neuralPipeline)
             enc.setFragmentTexture(a.aux?.copy ?? a.texture, index: 0)
             enc.setFragmentTexture(b.aux?.copy ?? b.texture, index: 1)
             enc.setFragmentTexture(nf.flow, index: 2)
@@ -1280,9 +1303,9 @@ final class Renderer {
             if globals.isEmpty { globals = [SIMD2(0, 0)] }
             enc.setFragmentBytes(&p, length: MemoryLayout<NeuralParams>.stride, index: 0)
             enc.setFragmentBytes(&globals, length: MemoryLayout<SIMD2<Float>>.stride * globals.count, index: 1)
-            cmd.addCompletedHandler { _ in _ = (a, b) }
-        case .interpolate(let a, let b, let flow, let t):
-            pipeline = useStencil ? interpComplexPipeline : (debug == 0 ? interpNoDebugPipeline : interpPipeline)
+        } else {
+            pipeline = useStencil ? pipes.interpComplexPipeline
+                : (debug == 0 ? pipes.interpNoDebugPipeline : pipes.interpPipeline)
             enc.setFragmentTexture(a.aux?.copy ?? a.texture, index: 0)
             enc.setFragmentTexture(b.aux?.copy ?? b.texture, index: 1)
             enc.setFragmentTexture(flow.a, index: 2)
@@ -1305,22 +1328,23 @@ final class Renderer {
             if globals.isEmpty { globals = [SIMD2(0, 0)] }
             enc.setFragmentBytes(&p, length: MemoryLayout<InterpParams>.stride, index: 0)
             enc.setFragmentBytes(&globals, length: MemoryLayout<SIMD2<Float>>.stride * globals.count, index: 1)
-            cmd.addCompletedHandler { _ in _ = (a, b) }
         }
+        cmd.addCompletedHandler { _ in _ = (a, b) }
         if useStencil {
             // Only pixels written by the fast shader replace stencil. Discards leave it at zero.
             let fastPipeline = if let neural, content == .video {
-                neural.mask.pixelFormat == .rg16Float ? videoNeuralFastConfidencePipeline : videoNeuralFastPipeline
+                neural.mask.pixelFormat == .rg16Float ? pipes.videoNeuralFastConfidencePipeline
+                    : pipes.videoNeuralFastPipeline
             } else if let neural {
-                neural.mask.pixelFormat == .rg16Float ? neuralFastConfidencePipeline : neuralFastPipeline
+                neural.mask.pixelFormat == .rg16Float ? pipes.neuralFastConfidencePipeline : pipes.neuralFastPipeline
             } else {
-                interpFastPipeline
+                pipes.interpFastPipeline
             }
             enc.setRenderPipelineState(fastPipeline)
-            enc.setDepthStencilState(fastStencilState)
+            enc.setDepthStencilState(pipes.fastStencilState)
             enc.setStencilReferenceValue(1)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            enc.setDepthStencilState(complexStencilState)
+            enc.setDepthStencilState(pipes.complexStencilState)
             enc.setStencilReferenceValue(0)
         }
         enc.setRenderPipelineState(pipeline)

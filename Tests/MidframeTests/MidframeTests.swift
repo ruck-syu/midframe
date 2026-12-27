@@ -5,6 +5,49 @@ import XCTest
 @testable import Midframe
 
 final class FrameStoreAndStatsTests: XCTestCase {
+    func testOnlyExplicitPassthroughReleasesAllButLatestFrame() throws {
+        let texture = try makeTexture()
+        for multiplier in [0, 1, 2, 3] {
+            let store = FrameStore(sessionMultiplier: multiplier)
+            weak var previous: CapturedFrame?
+            for index in 0...6 {
+                previous = store.latest()
+                push(store, texture, index: index, at: Double(index) / 60)
+            }
+
+            XCTAssertEqual(previous == nil, multiplier == 1)
+            XCTAssertEqual(store.latest()?.index, 6)
+            XCTAssertEqual(store.snapshot().frames.map(\.index), multiplier == 1 ? [6] : [2, 3, 4, 5, 6])
+            XCTAssertEqual(store.displayTimes(), (2...6).map { Double($0) / 60 })
+        }
+    }
+
+    func testPassthroughPacingMatchesFiveFramesAcrossDropsAndResets() throws {
+        let texture = try makeTexture()
+        let reference = FrameStore()
+        let passthrough = FrameStore(sessionMultiplier: 1)
+        let tick = 1.0 / 60
+        // Include a missed tick, a gap too short for cadence smoothing, and three discontinuities.
+        let gaps = [tick, tick, tick, tick, 2 * tick, tick, tick, tick, tick,
+                    0.001, tick, 0.25, tick, 0, tick, -tick, tick]
+        var time = 0.0
+        for (index, gap) in gaps.enumerated() {
+            time += gap
+            for store in [reference, passthrough] {
+                push(store, texture, index: index, at: time)
+            }
+            XCTAssertEqual(passthrough.displayTimes(), reference.all().map(\.displayTime))
+            XCTAssertEqual(passthrough.snapshot().generation, reference.snapshot().generation)
+            XCTAssertTrue(passthrough.cadence() == reference.cadence())
+        }
+
+        passthrough.clear()
+        XCTAssertTrue(passthrough.displayTimes().isEmpty)
+        XCTAssertNil(passthrough.latest())
+        push(passthrough, texture, index: gaps.count, at: time + tick)
+        XCTAssertEqual(passthrough.displayTimes(), [time + tick])
+    }
+
     func testStoreEvictsOldestFramesAndResetsAtQuarterSecondGap() throws {
         let texture = try makeTexture()
         let store = FrameStore(capacity: 3)
@@ -40,6 +83,31 @@ final class FrameStoreAndStatsTests: XCTestCase {
         XCTAssertEqual(cadence.baseInterval, 0.016, accuracy: 1e-9)
         XCTAssertEqual(cadence.gameInterval, 0.032, accuracy: 1e-9)
         XCTAssertGreaterThan(cadence.interval, cadence.baseInterval)
+    }
+
+    func testDrawIdentityUsesFrameIndicesExactPhaseAndDebugMode() throws {
+        let texture = try makeTexture()
+        func frame(_ index: UInt64) -> CapturedFrame {
+            CapturedFrame(index: index, texture: texture, displayTime: 0, arrivalTime: 0, aux: nil)
+        }
+        func pair(_ a: UInt64, _ b: UInt64, _ t: Float) -> Renderer.Job {
+            .interpolate(frame(a), frame(b), flow: (texture, texture), t: t)
+        }
+
+        let a = UInt64.max - 2, b = UInt64.max
+        let single = Renderer.Job.single(frame(a)).identity(debugMode: 0)
+        XCTAssertEqual(single, Renderer.Job.single(frame(a)).identity(debugMode: 0))
+        XCTAssertNotEqual(single, Renderer.Job.single(frame(b)).identity(debugMode: 0))
+        XCTAssertNotEqual(single, Renderer.Job.single(frame(a - (1 << 32))).identity(debugMode: 0))
+        XCTAssertNotEqual(single, Renderer.Job.single(frame(a)).identity(debugMode: 1))
+
+        let generated = pair(a, b, 0.5).identity(debugMode: 0)
+        XCTAssertNotEqual(generated, single)
+        XCTAssertEqual(generated, pair(a, b, 0.5).identity(debugMode: 0))
+        XCTAssertNotEqual(generated, pair(a + 1, b, 0.5).identity(debugMode: 0))
+        XCTAssertNotEqual(generated, pair(a, b - 1, 0.5).identity(debugMode: 0))
+        XCTAssertNotEqual(generated, pair(a, b, Float(0.5).nextUp).identity(debugMode: 0))
+        XCTAssertNotEqual(generated, pair(a, b, 0.5).identity(debugMode: 1))
     }
 
     func testStatsSeparatesPresentationTicksFromDistinctDraws() {
@@ -113,6 +181,38 @@ final class FrameStoreAndStatsTests: XCTestCase {
 }
 
 final class GlobalMotionTests: XCTestCase {
+    func testTileSpectraStayIndependentAcrossChangingTileCounts() {
+        let n = GlobalMotion.tileSize, area = n * n
+        var seed: UInt32 = 42
+        let texture = (0..<(GlobalMotion.maxTiles * area)).map { _ -> Float in
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            return Float(seed >> 24) / 255
+        }
+        func frame(_ t: Int) -> [Float] {
+            // Two tiles support the same pan. The others have distinct motions, including zero.
+            let shifts = [0, 4, -3, 4, 8]
+            return texture.indices.map { i in
+                let x = (i % n - shifts[i / area] * t + n) % n
+                return texture[i - i % n + x]
+            }
+        }
+
+        let cached = GlobalMotion(), reference = GlobalMotion()
+        var previous = texture
+        for (t, count) in [5, 5, 1, 5, 0, 5, 3, 5].enumerated() {
+            let current = frame(t + 1)
+            let expected = reference.estimate(tilesA: previous, tilesB: current, count: count)
+            let actual = cached.estimate(tilesA: previous, tilesB: current, count: count,
+                                         tileSetIDA: UInt64(t), tileSetIDB: UInt64(t + 1))
+            XCTAssertEqual(actual, expected, "pair \(t), \(count) tiles")
+            if count == 5 {
+                XCTAssertEqual(actual.count, 4)
+                XCTAssertEqual(actual.first?.x ?? .nan, 8, accuracy: 0.1)
+            }
+            previous = current
+        }
+    }
+
     func testTileOriginsDeduplicateClampedPositionsInOrder() {
         XCTAssertEqual(GlobalMotion.tileOrigins(width: 512, height: 512), [.zero])
         XCTAssertEqual(GlobalMotion.tileOrigins(width: 1280, height: 512),
@@ -198,6 +298,31 @@ final class HotKeyAndProfileTests: XCTestCase {
 }
 
 final class TargetingTests: XCTestCase {
+    func testProgramLookupOncePerProcessIncludingMisses() {
+        var names = Targeting.AppNames()
+        var lookups: [pid_t: Int] = [:]
+        for i in 0..<4096 {
+            let pid = pid_t(i % 32 + 1)
+            let result = names.program(for: pid) { id in
+                lookups[id, default: 0] += 1
+                return id.isMultiple(of: 2) ? "Game \(id)" : nil
+            }
+            XCTAssertEqual(result, pid.isMultiple(of: 2) ? "Game \(pid)" : nil)
+        }
+        XCTAssertEqual(lookups.count, 32)
+        XCTAssertTrue(lookups.values.allSatisfy { $0 == 1 })
+    }
+
+    func testNewSnapshotRetriesFailuresAndReusedPIDs() {
+        var first = Targeting.AppNames()
+        XCTAssertNil(first.program(for: 101) { _ in nil })
+        XCTAssertEqual(first.program(for: 102) { _ in "First" }, "First")
+
+        var next = Targeting.AppNames()
+        XCTAssertEqual(next.program(for: 101) { _ in "Recovered" }, "Recovered")
+        XCTAssertEqual(next.program(for: 102) { _ in "Replacement" }, "Replacement")
+    }
+
     func testCocoaRectFlipsYAxisUsingPrimaryScreenHeight() async {
         await MainActor.run {
             let height = NSScreen.screens.first?.frame.height ?? 0

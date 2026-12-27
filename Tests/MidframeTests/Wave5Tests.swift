@@ -95,6 +95,35 @@ final class Wave5Tests: XCTestCase {
         XCTAssertNil(partial.t)
     }
 
+    func testLoadDumpsRechecksImagesWithoutFollowingSymlinks() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let folder = root.appendingPathComponent("pair_01", isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+
+        let generated = folder.appendingPathComponent("generated.png")
+        let frame = folder.appendingPathComponent("A.png")
+        try Data().write(to: generated)
+        try files.createSymbolicLink(at: root.appendingPathComponent("pair_02"), withDestinationURL: folder)
+        try files.createSymbolicLink(at: frame, withDestinationURL: generated)
+        try files.createDirectory(at: folder.appendingPathComponent("B.png"), withIntermediateDirectories: false)
+
+        let dumps = FrameDumpEntry.loadDumps(in: root)
+        XCTAssertEqual(dumps.map(\.folderName), ["pair_01"])
+        let dump = try XCTUnwrap(dumps.first)
+        XCTAssertNil(dump.aURL)
+        XCTAssertNil(dump.bURL)
+
+        try files.removeItem(at: frame)
+        try Data().write(to: frame)
+        XCTAssertEqual(FrameDumpEntry.loadDumps(in: root).first?.aURL?.lastPathComponent, "A.png")
+
+        try files.removeItem(at: generated)
+        try files.createSymbolicLink(at: generated, withDestinationURL: frame)
+        XCTAssertTrue(FrameDumpEntry.loadDumps(in: root).isEmpty)
+    }
+
     @MainActor
     func testDumpShortcutPersistsClearsAndRejectsConflicts() throws {
         let suite = "MidframeTests.Wave5.\(UUID().uuidString)"
