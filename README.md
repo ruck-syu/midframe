@@ -26,8 +26,8 @@
 > [!IMPORTANT]
 > The **0.0.1 Alpha** release is **self-signed (not Apple Developer ID signed or notarized)**. macOS Gatekeeper will block it on first launch until you remove the quarantine attribute or allow it in System Settings.
 
-1. Download `Midframe-0.0.1.zip` from the [**Latest Release**](https://github.com/ruck-syu/midframe/releases/latest). *(No DMG is needed.)*
-2. Extract it and drag **`Midframe.app`** into **`/Applications`**.
+1. Download `Midframe-0.0.1.dmg` (or `Midframe-0.0.1.zip`) from the [**Latest Release**](https://github.com/ruck-syu/midframe/releases/latest).
+2. Open the DMG and drag **`Midframe.app`** into **`/Applications`** (or extract the ZIP and move it there).
 3. Remove the quarantine attribute so macOS lets it launch:
    ```sh
    xattr -dr com.apple.quarantine /Applications/Midframe.app

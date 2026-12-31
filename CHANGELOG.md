@@ -15,6 +15,6 @@ Initial public alpha release of Midframe for Apple Silicon Macs (macOS 14.0+).
 
 ### Known alpha notes
 - `VERSION` uses strict `0.0.1` (`MAJOR.MINOR.PATCH`) to satisfy the auto-updater version validator.
-- **Self-signed (not notarized) build:** distributed as `Midframe-0.0.1.zip` (no DMG). On first launch, run `xattr -dr com.apple.quarantine /Applications/Midframe.app` (or allow it in **System Settings → Privacy & Security**).
+- **Self-signed (not notarized) build:** distributed as `Midframe-0.0.1.dmg` and `Midframe-0.0.1.zip` (auto-updater uses the ZIP). On first launch, run `xattr -dr com.apple.quarantine /Applications/Midframe.app` (or allow it in **System Settings → Privacy & Security**).
 - Future releases signed with the same `Midframe Local Signing` certificate support pinned-leaf in-place auto-updates. Moving to a Developer ID signed release later will require one manual reinstall.
 - See [README.md](README.md#known-limitations) for current latency, occlusion, and window-mode limitations.
