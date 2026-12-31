@@ -15,5 +15,6 @@ Initial public alpha release of Midframe for Apple Silicon Macs (macOS 14.0+).
 
 ### Known alpha notes
 - `VERSION` uses strict `0.0.1` (`MAJOR.MINOR.PATCH`) to satisfy the auto-updater version validator.
-- Developer ID signing and notarization are required before publishing a Gatekeeper-friendly downloadable binary via `scripts/release.sh`.
+- **Unsigned (ad-hoc signed) build:** this release is not Developer ID signed or notarized. On first launch, run `xattr -dr com.apple.quarantine /Applications/Midframe.app` (or allow it in **System Settings → Privacy & Security**).
+- Ad-hoc builds can check for new releases, but in-place auto-updates are disabled without a signing identity — install future alpha builds manually from GitHub Releases.
 - See [README.md](README.md#known-limitations) for current latency, occlusion, and window-mode limitations.
