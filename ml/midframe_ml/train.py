@@ -27,14 +27,21 @@ import random
 import time
 from pathlib import Path
 
-import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
+from .losses import (
+    charbonnier,
+    edge_aware_flow_smoothness,
+    laplacian_loss,
+    motion_weighted_charbonnier,
+    moving_and_tail_metrics,
+    multiscale_photometric_loss,
+    ternary_census_loss,
+)
 from .rife_teacher import RIFETeacher
-from .student import MidNet, count_params, synthesize
+from .student import build_student, count_params, synthesize
 
 
 # ----------------------------------------------------------------------------- data
@@ -69,12 +76,14 @@ def collate(batch):
     return batch   # list of ([a, b, c] byte tensors, t)
 
 
-def decode(batch, device, crop: int | None):
+def decode(batch, device, crop: int | tuple[int, int] | None, *, random_scale_crop: bool = False):
     """Decode a batch of triplets on `device` (nvJPEG on CUDA) → three (B,3,H,W) float tensors and
     the middle frames' time positions (B,). Training: random crop, flips and time reversal,
-    identical across each triplet."""
+    identical across each triplet. Scale augmentation crops a fraction of the largest fitting
+    window at the output aspect ratio, then resizes to the requested dimensions."""
     from torchvision.io import decode_jpeg
 
+    crop_size = (crop, crop) if crop and isinstance(crop, int) else crop
     times = [t for _, t in batch]
     fulls = []
     batch = [trip for trip, _ in batch]
@@ -88,9 +97,16 @@ def decode(batch, device, crop: int | None):
         a, b, c = imgs[3 * k: 3 * k + 3]
         _, h, w = a.shape
         fulls.append(a)
-        if crop:
-            y, x = random.randint(0, h - crop), random.randint(0, w - crop)
-            a, b, c = (t[:, y:y + crop, x:x + crop] for t in (a, b, c))
+        if crop_size:
+            ch, cw = crop_size
+            if random_scale_crop:
+                scale = random.uniform(0.5, 1.0) * min(h / ch, w / cw)
+                ch, cw = max(1, round(ch * scale)), max(1, round(cw * scale))
+            y, x = random.randint(0, h - ch), random.randint(0, w - cw)
+            a, b, c = (t[:, y:y + ch, x:x + cw] for t in (a, b, c))
+            if (ch, cw) != crop_size:
+                a, b, c = F.interpolate(torch.stack((a, b, c)).float(), size=crop_size,
+                                        mode="bilinear", align_corners=False)
             if random.random() < 0.5:
                 a, b, c = (t.flip(2) for t in (a, b, c))
             if random.random() < 0.1:
@@ -107,24 +123,8 @@ def decode(batch, device, crop: int | None):
 
 # ----------------------------------------------------------------------------- losses
 
-def charbonnier(x, y, eps=1e-3):
-    return torch.sqrt((x - y) ** 2 + eps * eps).mean()
-
-
 def _confidence_target(err):
     return 1.0 - ((err - 0.015).clamp(min=0.0) / 0.135).clamp(0.0, 1.0)
-
-
-def laplacian_loss(x, y, levels=4):
-    loss = 0.0
-    for _ in range(levels):
-        xd, yd = F.avg_pool2d(x, 2), F.avg_pool2d(y, 2)
-        loss = loss + (
-            (x - F.interpolate(xd, size=x.shape[-2:], mode="bilinear", align_corners=False))
-            - (y - F.interpolate(yd, size=y.shape[-2:], mode="bilinear", align_corners=False))
-        ).abs().mean()
-        x, y = xd, yd
-    return loss
 
 
 def psnr(x, y):
@@ -132,6 +132,9 @@ def psnr(x, y):
 
 
 def _teacher_targets(teacher, x0, xm, x1, t, real, teacher_rows, *, amp, amp_dtype):
+    if teacher is None:
+        return xm, None
+
     a = x0[teacher_rows]
     if a.shape[0] == 0:
         return xm, None
@@ -152,7 +155,7 @@ def _teacher_targets(teacher, x0, xm, x1, t, real, teacher_rows, *, amp, amp_dty
 
 
 def _teacher_matching_losses(fields, flow_up, mask_up, teacher_rows, distill):
-    if fields is None:
+    if fields is None or distill == 0.0:
         zero = flow_up.new_zeros(())
         return zero, zero
 
@@ -178,7 +181,8 @@ def pick_device(name: str) -> torch.device:
 @torch.no_grad()
 def evaluate(student, teacher, loader, device, max_batches=40):
     student.eval()
-    s, te, cf, n = 0.0, 0.0, 0.0, 0
+    s = te = cf = moving = worst = 0.0
+    n = 0
     for i, raw in enumerate(loader):
         if i >= max_batches:
             break
@@ -186,12 +190,16 @@ def evaluate(student, teacher, loader, device, max_batches=40):
         t = tm.view(-1, 1, 1, 1)
         flow, mask = student(a, c, t)
         out, _, _ = synthesize(a, c, flow, mask)
-        s += psnr(out, b)
-        te += psnr(teacher(a, c, t)[2], b)
+        scores = moving_and_tail_metrics(out, b, a, c)
+        s += scores["psnr"]
+        moving += scores["moving_psnr"]
+        worst += scores["worst5_psnr"]
+        if teacher is not None:
+            te += psnr(teacher(a, c, t)[2], b)
         cf += psnr((a + c) / 2, b)
         n += 1
     student.train()
-    return s / n, te / n, cf / n
+    return s / n, te / n, cf / n, moving / n, worst / n
 
 
 def main():
@@ -203,13 +211,22 @@ def main():
     ap.add_argument("--steps", type=int, default=100_000)
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--crop", type=int, default=256)
+    ap.add_argument("--crop-w", type=int, default=0, help="crop width (defaults to --crop)")
+    ap.add_argument("--crop-h", type=int, default=0, help="crop height (defaults to --crop)")
+    ap.add_argument("--random-scale-crop", action="store_true", help="vary the crop scale before resizing")
+    ap.add_argument("--grad-accum", type=int, default=1, help="micro-batches per optimizer step")
     ap.add_argument("--lr", type=float, default=4e-4)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--device", default="auto")
     ap.add_argument("--contents", default="", help="only these content types, e.g. anime,video (fine-tuning)")
     ap.add_argument("--init", type=Path, help="start from this checkpoint (fine-tuning)")
-    ap.add_argument("--widths", default="24,48,96,128,160",
-                    help="MidNet channel widths per level (base: 24,48,96,128,160; M: 32,64,128,176,224)")
+    ap.add_argument("--arch", choices=["v1", "v2"], default=None, help="defaults to the checkpoint architecture or v1")
+    ap.add_argument("--widths", default="",
+                    help="channel widths per level (v1 default: 24,48,96,128,160)")
+    ap.add_argument("--midpoint-only", action="store_true", help="train at the ground-truth frame time on every sample")
+    ap.add_argument("--teacher-weight", type=float, default=1.0,
+                    help="flow/mask distillation weight (0 turns off RIFE in midpoint-only training)")
+    ap.add_argument("--game-losses", action="store_true", help="use motion and artifact losses and validation metrics")
     ap.add_argument("--confidence-head", action="store_true", help="learn per-pixel synthesis confidence")
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--log-every", type=int, default=100)
@@ -218,6 +235,11 @@ def main():
     ap.add_argument("--synth", type=float, default=0.0,
                     help="fraction of each batch made of synthetic large-motion / text / HUD samples (see synthetic.py)")
     a = ap.parse_args()
+    if a.grad_accum < 1:
+        ap.error("--grad-accum must be at least 1")
+    crop_h = a.crop_h if a.crop_h > 0 else a.crop
+    crop_w = a.crop_w if a.crop_w > 0 else a.crop
+    crop = crop_h if crop_h == crop_w else (crop_h, crop_w)
     started = time.time()
 
     device = pick_device(a.device)
@@ -236,21 +258,43 @@ def main():
     val_idx = list(range(0, len(val_ds), max(1, len(val_ds) // 40)))[:40]
     val_loader = DataLoader(torch.utils.data.Subset(val_ds, val_idx), batch_size=1, collate_fn=collate)
 
-    widths = tuple(int(w) for w in a.widths.split(","))
     resume = a.run / "last.pt"
     resuming = resume.exists()
     checkpoint = resume if resuming else a.init
     ck = torch.load(checkpoint, map_location="cpu", weights_only=not resuming) if checkpoint else None
+    metadata = ck if ck is not None else {}
+    checkpoint_arch = metadata.get("arch", "v1")
+    arch = a.arch or checkpoint_arch
+    if ck is not None and arch != checkpoint_arch:
+        raise SystemExit(f"checkpoint was trained with architecture {checkpoint_arch}, requested {arch}")
+    saved_widths = metadata.get("widths")
+    if a.widths:
+        widths_arg = tuple(int(w) for w in a.widths.split(","))
+    elif saved_widths:
+        widths_arg = tuple(saved_widths)
+    else:
+        widths_arg = (24, 48, 96, 128, 160) if arch == "v1" else None
+    if resuming and saved_widths and tuple(saved_widths) != widths_arg:
+        raise SystemExit(f"checkpoint was trained with widths {saved_widths}, requested {widths_arg}")
+    midpoint_only = a.midpoint_only or bool(metadata.get("midpoint_only"))
     confidence_head = a.confidence_head
+    head_name = "head" if arch == "v1" else "head2"
+    upgrading_confidence = False
     if ck is not None:
-        if resuming and tuple(ck.get("widths", widths)) != widths:
-            raise SystemExit(f"checkpoint was trained with widths {ck['widths']}, not {widths}")
         student_state = ck["student"]
-        confidence_head = confidence_head or bool(ck.get("confidence_head")) or student_state["head.weight"].shape[0] == 6
-    student = MidNet(widths, confidence_head=confidence_head).to(device)
+        confidence_head = confidence_head or bool(ck.get("confidence_head"))
+        head_weight = student_state.get(f"{head_name}.weight")
+        if head_weight is not None:
+            head_channels = head_weight.shape[0]
+            confidence_head = confidence_head or head_channels == 6
+            upgrading_confidence = confidence_head and head_channels == 5
+    student = build_student(arch, widths=widths_arg, confidence_head=confidence_head, midpoint_only=midpoint_only)
+    student = student.to(device)
+    widths = tuple(student.widths) if hasattr(student, "widths") else widths_arg
     if ck is not None:
-        student.load_compatible_state_dict(student_state)
-    teacher = RIFETeacher(a.teacher).to(device)
+        load_state = getattr(student, "load_compatible_state_dict", student.load_state_dict)
+        load_state(student_state)
+    teacher = None if midpoint_only and a.teacher_weight == 0.0 else RIFETeacher(a.teacher).to(device)
     opt = torch.optim.AdamW(student.parameters(), lr=a.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min(1.0, s / 1000) * 0.5 * (1 + math.cos(math.pi * min(s, a.steps) / a.steps)))
@@ -265,10 +309,10 @@ def main():
     if resuming:
         if "opt" in ck:
             opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"]); scaler.load_state_dict(ck["scaler"])
-            if student.confidence_head and student_state["head.weight"].shape[0] == 5:
+            if upgrading_confidence:
                 # Retain the old moments and step. Start the new channel with zero first moment
                 # and the mean second moment to avoid an inflated update at the inherited step.
-                for param in (student.head.weight, student.head.bias):
+                for param in student.get_submodule(head_name).parameters():
                     moments = opt.state[param]
                     for name, value in moments.items():
                         if torch.is_tensor(value) and value.shape == param[:5].shape:
@@ -276,15 +320,22 @@ def main():
                                 value.mean(dim=0, keepdim=True) if name == "exp_avg_sq" else torch.zeros_like(value[:1])
                             )
                             moments[name] = torch.cat((value, new_channel), dim=0)
-        step, best = ck["step"], ck.get("best", -1.0)
+        step = ck["step"]
+        if bool(ck.get("game_losses")) == a.game_losses:
+            best = ck.get("best", -1.0)
         print(f"resumed from {resume} at step {step} (best {best:.2f} dB)", flush=True)
     if ck is not None:
         del ck, student_state
+    del metadata
+
+    def student_checkpoint():
+        return {"student": student.state_dict(), "arch": arch, "widths": widths,
+                "midpoint_only": midpoint_only, "confidence_head": confidence_head,
+                "game_losses": a.game_losses, "step": step}
 
     def save(path):
-        torch.save({"student": student.state_dict(), "widths": widths, "confidence_head": student.confidence_head,
-                    "opt": opt.state_dict(),
-                    "sched": sched.state_dict(), "scaler": scaler.state_dict(), "step": step, "best": best}, path)
+        torch.save({**student_checkpoint(), "opt": opt.state_dict(), "sched": sched.state_dict(),
+                    "scaler": scaler.state_dict(), "best": best}, path)
 
     print(f"widths {widths} | device {device} | student {count_params(student) / 1e6:.2f}M params | "
           f"{len(train_ds)} train / {len(val_ds)} val triplets", flush=True)
@@ -293,9 +344,9 @@ def main():
     synth = synth_val = None
     if a.synth > 0:
         from .synthetic import Synth
-        synth = Synth(device, crop=a.crop, seed=step)
+        synth = Synth(device, crop=crop, seed=step)
         # A fixed synthetic validation set, made from validation frames.
-        vs = Synth(device, crop=a.crop, seed=12345)
+        vs = Synth(device, crop=crop, seed=12345)
         vfull = [decode(raw, device, None)[4][0].float() / 255 for raw, _ in zip(val_loader, range(16))]
         synth_val = [vs.batch(vfull, 8) for _ in range(8)]
         print(f"synthetic samples: {a.synth:.0%} of each batch", flush=True)
@@ -312,6 +363,8 @@ def main():
     t0 = time.time()
     out_of_time = False
     bad_steps = 0
+    micro_batches = samples_since_log = 0
+    opt.zero_grad(set_to_none=True)
     log = (a.run / "log.jsonl").open("a")
     while step < a.steps and not out_of_time:
         for raw in loader:
@@ -323,7 +376,7 @@ def main():
                       flush=True)
                 out_of_time = True
                 break
-            x0, xm, x1, tm, fulls = decode(raw, device, a.crop)
+            x0, xm, x1, tm, fulls = decode(raw, device, crop, random_scale_crop=a.random_scale_crop)
             bsz = x0.shape[0]
             is_syn = torch.zeros(bsz, dtype=torch.bool, device=device)
             if synth is not None:
@@ -332,34 +385,53 @@ def main():
                 x0, xm, x1 = (torch.cat((x[:bsz - k], y)) for x, y in ((x0, sa), (xm, sb), (x1, sc)))
                 tm = torch.cat((tm[:bsz - k], torch.full((k,), 0.5, device=device)))
                 is_syn[bsz - k:] = True
-            # Half the batch against the real middle frame (at its time, usually 0.5), half at random
-            # t against RIFE.
-            t = torch.rand(bsz, device=device) * 0.9 + 0.05
-            real = (torch.rand(bsz, device=device) < 0.5) | is_syn    # synthetic samples: exact ground truth
-            t = torch.where(real, tm, t).view(bsz, 1, 1, 1)
+            if midpoint_only:
+                real = torch.ones_like(is_syn)
+                t = tm
+            else:
+                # Half against the middle frame, half at random times against RIFE.
+                t = torch.rand(bsz, device=device) * 0.9 + 0.05
+                real = (torch.rand(bsz, device=device) < 0.5) | is_syn
+                t = torch.where(real, tm, t)
+            t = t.view(bsz, 1, 1, 1)
             # Gather the non-synthetic rows once for both inference and loss computation.
             teacher_rows = (~is_syn).nonzero(as_tuple=True)[0] if synth is not None else slice(None)
             target, teacher_fields = _teacher_targets(teacher, x0, xm, x1, t, real, teacher_rows,
                                                       amp=amp, amp_dtype=amp_dtype)
 
+            aux = []
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
-                flow, mask, conf = student(x0, x1, t, return_confidence=True)
+                if a.game_losses and arch == "v2":
+                    flow, mask, conf, aux = student(x0, x1, t, return_confidence=True, return_aux=True)
+                else:
+                    flow, mask, conf = student(x0, x1, t, return_confidence=True)
             flow, mask = flow.float(), mask.float()
             out, flow_up, mask_up = synthesize(x0, x1, flow, mask)
 
-            distill = max(0.1, 1.0 - step / (0.5 * a.steps))   # fade teacher matching to 10%
-            loss_img = charbonnier(out, target) + 0.5 * laplacian_loss(out, target)
+            distill = a.teacher_weight * max(0.1, 1.0 - step / (0.5 * a.steps))
+            if a.game_losses:
+                loss_img = (motion_weighted_charbonnier(out, target, x0, x1)
+                            + 0.15 * ternary_census_loss(out, target)
+                            + 0.02 * edge_aware_flow_smoothness(flow, target))
+                if aux:
+                    loss_img = loss_img + 0.25 * multiscale_photometric_loss(aux, x0, x1, target, synthesize)
+            else:
+                loss_img = charbonnier(out, target)
+            loss_img = loss_img + 0.5 * laplacian_loss(out, target)
             loss_flow, loss_mask = _teacher_matching_losses(teacher_fields, flow_up, mask_up, teacher_rows, distill)
             loss = loss_img + loss_flow + loss_mask
             conf_loss = None
             if conf is not None:
-                err = (out - target).abs().mean(dim=1, keepdim=True).detach()
-                target_conf = _confidence_target(err)
-                conf_up = F.interpolate(conf.float(), size=target_conf.shape[-2:], mode="bilinear", align_corners=False)
-                conf_loss = F.l1_loss(conf_up, target_conf)
-                loss = loss + 0.1 * conf_loss
+                conf_rows = real if a.game_losses and not midpoint_only else slice(None)
+                conf_pred = conf[conf_rows]
+                if conf_pred.shape[0]:
+                    err = (out.detach()[conf_rows] - target[conf_rows]).abs().mean(dim=1, keepdim=True)
+                    target_conf = _confidence_target(err)
+                    conf_up = F.interpolate(conf_pred.float(), size=target_conf.shape[-2:],
+                                            mode="bilinear", align_corners=False)
+                    conf_loss = F.l1_loss(conf_up, target_conf)
+                    loss = loss + 0.1 * conf_loss
 
-            opt.zero_grad(set_to_none=True)
             if not torch.isfinite(loss):
                 # Never let a bad batch reach the weights; report where it came from.
                 bad_steps += 1
@@ -374,12 +446,27 @@ def main():
                 if bad_steps > 50 or not parts["params"]:
                     raise SystemExit("too many non-finite steps / corrupted weights; stopping")
                 continue
-            bad_steps = 0
-            scaler.scale(loss).backward()
+            scaler.scale(loss / a.grad_accum).backward()
+            micro_batches += 1
+            samples_since_log += bsz
+            if micro_batches < a.grad_accum:
+                continue
             scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+            grad_norm = torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+            if not torch.isfinite(grad_norm):
+                scaler.update()
+                opt.zero_grad(set_to_none=True)
+                micro_batches = 0
+                bad_steps += 1
+                print(json.dumps({"step": step, "skipped_nonfinite": {"gradients": False}}), flush=True)
+                if bad_steps > 50:
+                    raise SystemExit("too many non-finite steps / corrupted weights; stopping")
+                continue
             scaler.step(opt)
             scaler.update()
+            opt.zero_grad(set_to_none=True)
+            micro_batches = 0
+            bad_steps = 0
             sched.step()
             step += 1
             if step % a.save_every == 0:
@@ -388,30 +475,33 @@ def main():
             if step % a.log_every == 0:
                 rec = {"step": step, "loss": loss.item(), "img": loss_img.item(), "flow": loss_flow.item(),
                        "mask": loss_mask.item(), "lr": sched.get_last_lr()[0],
-                       "samples_per_s": a.log_every * a.batch / (time.time() - t0)}
+                       "samples_per_s": samples_since_log / (time.time() - t0)}
                 if conf_loss is not None:
                     rec["conf_loss"] = conf_loss.item()
                 print(json.dumps(rec), flush=True)
                 log.write(json.dumps(rec) + "\n"); log.flush()
                 t0 = time.time()
+                samples_since_log = 0
             if step % a.eval_every == 0 or step == a.steps:
-                s, te, cf = evaluate(student, teacher, val_loader, device)
-                rec = {"step": step, "val_psnr": s, "teacher_psnr": te, "crossfade_psnr": cf}
+                s, te, cf, moving, worst = evaluate(student, teacher, val_loader, device)
+                rec = {"step": step, "val_psnr": s, "teacher_psnr": te, "crossfade_psnr": cf,
+                       "moving_psnr": moving, "worst5_psnr": worst}
                 score = s
                 if synth_val is not None:
                     rec["synth_psnr"] = eval_synth()
                     score = 0.5 * (s + rec["synth_psnr"])   # best = good on both real and synthetic
+                if a.game_losses:
+                    score = 0.5 * (moving + worst)
                 print(json.dumps(rec), flush=True)
                 log.write(json.dumps(rec) + "\n"); log.flush()
                 if score > best:
                     best = score
-                    torch.save({"student": student.state_dict(), "widths": widths,
-                                "confidence_head": student.confidence_head, "step": step, "val_psnr": s},
-                               a.run / "best.pt")
+                    torch.save({**student_checkpoint(), "val_psnr": s, "moving_psnr": moving,
+                                "worst5_psnr": worst}, a.run / "best.pt")
                 save(a.run / "last.pt")
     log.close()
     if not out_of_time:
-        print(f"done; best val PSNR {best:.2f} dB", flush=True)
+        print(f"done, best validation score {best:.2f} dB", flush=True)
 
 
 if __name__ == "__main__":

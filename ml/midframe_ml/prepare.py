@@ -112,7 +112,8 @@ def prepare(video: Path, name: str, content: str, out: Path, width: int, gaps: l
             if any(np.abs(pairs[k][2] - pairs[k + 1][2]).mean() > CUT_THRESHOLD for k in range(len(pairs) - 1)):
                 stats["cut"] += 1
                 continue
-            if mad(fa, fc) < STATIC_THRESHOLD and rng.random() > KEEP_STATIC:
+            mad_val = mad(fa, fc)
+            if mad_val < STATIC_THRESHOLD and rng.random() > KEEP_STATIC:
                 stats["static"] += 1
                 continue
             split = "val" if val_start is not None and ia >= val_start else "train"
@@ -121,6 +122,7 @@ def prepare(video: Path, name: str, content: str, out: Path, width: int, gaps: l
                 Image.fromarray(img).save(out_dir / f"{base}_{tag}.jpg", quality=92, subsampling=0)
             manifest.write(json.dumps({
                 "video": name, "content": content, "split": split, "fps": fps, "gap": g,
+                "mad_ac": round(mad_val, 5),
                 "frames": [f"{name}/{base}_{t}.jpg" for t in "abc"]}) + "\n")
             stats["kept"] += 1
     manifest.close()
@@ -172,7 +174,8 @@ def prepare_held(video: Path, name: str, content: str, out: Path, width: int, st
         if max(np.abs(ta - tb).mean(), np.abs(tb - tc).mean()) > CUT_THRESHOLD:
             stats["cut"] += 1
             continue
-        if mad(fa, fc) < STATIC_THRESHOLD and rng.random() > KEEP_STATIC:
+        mad_val = mad(fa, fc)
+        if mad_val < STATIC_THRESHOLD and rng.random() > KEEP_STATIC:
             stats["static"] += 1
             continue
         split = "val" if val_start is not None and ia >= val_start else "train"
@@ -181,6 +184,7 @@ def prepare_held(video: Path, name: str, content: str, out: Path, width: int, st
             Image.fromarray(img).save(out_dir / f"{base}_{tag}.jpg", quality=92, subsampling=0)
         manifest.write(json.dumps({
             "video": name, "content": content, "split": split, "fps": fps, "gap": ic - ia, "t": round(t, 4),
+            "mad_ac": round(mad_val, 5),
             "frames": [f"{name}/{base}_{x}.jpg" for x in "abc"]}) + "\n")
         stats["kept"] += 1
     manifest.close()

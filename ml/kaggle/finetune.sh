@@ -11,13 +11,19 @@
 # DRY_RUN=1 stops after step 1 (check the triplet counts first).
 # GAME_STRIDE=16 samples high-frame-rate game footage every 16 frames (default: 4).
 # REUSE_PREPARED=1 uploads the triplets from a completed dry run.
+# MIDFRAME_ARCH selects v1 or v2 (default: v2 for game, v1 for anime and video).
 set -euo pipefail
 KAGGLE_USER="${KAGGLE_USER:?Set KAGGLE_USER to your Kaggle username}"
 CONTENT=${1:?content: anime, game or video}; SRC=${2:?folder with clips}
 case "$CONTENT" in anime|game|video) ;; *) echo "content must be anime, game or video" >&2; exit 2 ;; esac
+DEFAULT_ARCH=v1
+if [[ $CONTENT == game ]]; then DEFAULT_ARCH=v2; fi
+ARCH=${MIDFRAME_ARCH:-$DEFAULT_ARCH}
+case "$ARCH" in v1|v2) ;; *) echo "MIDFRAME_ARCH must be v1 or v2" >&2; exit 2 ;; esac
 if [[ -d $SRC ]]; then SRC=$(cd "$SRC" && pwd); fi
 cd "$(dirname "$0")/.."
 KG="uvx --from kaggle kaggle"
+if command -v kaggle >/dev/null 2>&1; then KG="kaggle"; fi
 DATA=data/ft_$CONTENT
 GAME_STRIDE=${GAME_STRIDE:-4}
 if [[ $CONTENT == game && ! $GAME_STRIDE =~ ^[1-9][0-9]*$ ]]; then
@@ -59,14 +65,21 @@ if not counts["train"] or not counts["val"]:
 PY
 [[ -n ${DRY_RUN:-} ]] && exit 0
 
-# Start the game run from the synthetic checkpoint. Other runs can use the older base.
-CHECKPOINTS="\"$KAGGLE_USER/midframe-ckpt\""
 SLUG=midframe-$CONTENT-tune
-if [[ $CONTENT == game ]]; then
-    $KG datasets status "$KAGGLE_USER/midframe-ckpt-synth"
-    CHECKPOINTS="\"$KAGGLE_USER/midframe-ckpt-synth\""
-elif $KG datasets status "$KAGGLE_USER/midframe-ckpt-synth" >/dev/null 2>&1; then
-    CHECKPOINTS+=", \"$KAGGLE_USER/midframe-ckpt-synth\""
+CHECKPOINTS=""
+if [[ $ARCH == v1 ]]; then
+    if [[ $CONTENT == game ]]; then
+        $KG datasets status "$KAGGLE_USER/midframe-ckpt-synth"
+        CHECKPOINTS=", \"$KAGGLE_USER/midframe-ckpt-synth\""
+    else
+        CHECKPOINTS=", \"$KAGGLE_USER/midframe-ckpt\""
+        if $KG datasets status "$KAGGLE_USER/midframe-ckpt-synth" >/dev/null 2>&1; then
+            CHECKPOINTS+=", \"$KAGGLE_USER/midframe-ckpt-synth\""
+        fi
+    fi
+fi
+if [[ $CONTENT == game ]] && $KG datasets status "$KAGGLE_USER/midframe-ft-game-ckpt" >/dev/null 2>&1; then
+    CHECKPOINTS+=", \"$KAGGLE_USER/midframe-ft-game-ckpt\""
 fi
 
 echo "==> Uploading dataset midframe-ft-$CONTENT"
@@ -83,18 +96,22 @@ fi
 
 echo "==> Refreshing the code dataset"
 ./kaggle/build_code_dataset.sh >/dev/null
-$KG datasets version -p kaggle/code_ds -m "code $(date +%F_%H%M)" -q
+CODE_STAGE="$(mktemp -d)"
+trap 'rm -rf "$CODE_STAGE"' EXIT
+cp kaggle/code_ds/common.py kaggle/code_ds/midframe_ml.tar.gz "$CODE_STAGE/"
+sed "s|<KAGGLE_USER>|$KAGGLE_USER|g" kaggle/code_ds/dataset-metadata.json > "$CODE_STAGE/dataset-metadata.json"
+$KG datasets version -p "$CODE_STAGE" -m "code $(date +%F_%H%M)" -q
 
-echo "==> Starting the fine-tune notebook"
+echo "==> Starting the fine-tune notebook ($ARCH)"
 K=kaggle/ft_kernel_$CONTENT
 rm -rf "$K"; mkdir -p "$K"
-sed "s/__CONTENT__/$CONTENT/" kaggle/finetune/midframe_finetune.py > "$K/midframe_ft_$CONTENT.py"
+sed -e "s/__CONTENT__/$CONTENT/" -e "s/__ARCH__/$ARCH/" kaggle/finetune/midframe_finetune.py > "$K/midframe_ft_$CONTENT.py"
 cat > "$K/kernel-metadata.json" <<META
 {
   "id": "$KAGGLE_USER/$SLUG", "title": "$SLUG", "code_file": "midframe_ft_$CONTENT.py",
   "language": "python", "kernel_type": "script", "is_private": "true", "enable_gpu": "true",
   "enable_tpu": "false", "enable_internet": "false", "machine_shape": "NvidiaTeslaT4",
-  "dataset_sources": ["$KAGGLE_USER/midframe-ml-code", "$KAGGLE_USER/midframe-ft-$CONTENT", $CHECKPOINTS],
+  "dataset_sources": ["$KAGGLE_USER/midframe-ml-code", "$KAGGLE_USER/midframe-ft-$CONTENT"$CHECKPOINTS],
   "competition_sources": [], "kernel_sources": ["$KAGGLE_USER/midframe-prep"], "model_sources": []
 }
 META

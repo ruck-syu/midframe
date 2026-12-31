@@ -27,15 +27,22 @@ GAMES = (
     ("ghost-of-tsushima", "Ghost of Tsushima"),
     ("spider-man-2", "Marvel's Spider-Man 2"),
     ("zenless-zone-zero", "Zenless Zone Zero"),
+    ("apex-legends", "Apex Legends"),
+    ("doom-eternal", "DOOM Eternal"),
+    ("forza-horizon-5", "Forza Horizon 5"),
+    ("hades-ii", "Hades II"),
+    ("black-myth-wukong", "Black Myth: Wukong"),
+    ("lies-of-p", "Lies of P"),
 )
 SKIP = re.compile(r"interpolat|frame gen|\bDLSS\b|\bAFMF\b|trailer|reaction|benchmark|cutscenes? only", re.I)
 YTDLP = ["uvx", "yt-dlp", "--ignore-config", "--no-update", "--no-playlist"]
 VIDEO_FORMAT = "bv[height=1080][fps>=50][fps<=61][ext=mp4]/bv[height=1080][fps>=50][fps<=61]"
 SECONDS = 65
+MAX_REPEAT = 0.10
 
 
 def search(game: str, limit: int) -> list[dict]:
-    query = f"{game} combat gameplay 60fps no commentary"
+    query = f"{game} gameplay 60fps no commentary"
     result = subprocess.run([*YTDLP, "--flat-playlist", "-j", f"ytsearch{limit}:{query}"],
                             capture_output=True, text=True, timeout=90)
     if result.returncode and not result.stdout:
@@ -63,7 +70,7 @@ def repeat_fraction(path: Path, duration: float) -> float:
     return repeated / pairs
 
 
-def verify(path: Path) -> dict:
+def verify(path: Path, max_repeat: float = MAX_REPEAT) -> dict:
     result = subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=width,height,avg_frame_rate,duration:format=duration",
@@ -78,13 +85,13 @@ def verify(path: Path) -> dict:
     if not SECONDS - 1 <= duration <= SECONDS + 6:
         raise ValueError(f"expected a {SECONDS} s section, got {duration:.2f} s")
     repeated = repeat_fraction(path, duration)
-    if repeated >= 0.45:
+    if repeated > max_repeat:
         raise ValueError(f"{repeated:.1%} repeated frames in cadence samples")
     return {"fps": round(fps, 5), "duration": round(duration, 3),
             "repeat_fraction": round(repeated, 4)}
 
 
-def download(out: Path, slug: str, game: str, entry: dict) -> dict | None:
+def download(out: Path, slug: str, game: str, entry: dict, max_repeat: float = MAX_REPEAT) -> dict | None:
     video_id, title = entry["id"], entry["title"]
     duration = int(entry["duration"])
     start = min(90, max(25, duration // 4), duration - SECONDS - 5)
@@ -101,7 +108,7 @@ def download(out: Path, slug: str, game: str, entry: dict) -> dict | None:
             if result.returncode:
                 print(f"skip {game} {video_id}: {result.stderr.strip()[-400:]}", flush=True)
                 return None
-            metadata = verify(clip)
+            metadata = verify(clip, max_repeat)
             clip.replace(out / name)
     except (subprocess.SubprocessError, ValueError, KeyError, IndexError, ZeroDivisionError) as error:
         print(f"skip {game} {video_id}: {error}", flush=True)
@@ -112,13 +119,14 @@ def download(out: Path, slug: str, game: str, entry: dict) -> dict | None:
             "section": [start, end], **metadata}
 
 
-def collect(out: Path, slug: str, game: str, entries: list[dict], seen: set[str]) -> dict | None:
+def collect(out: Path, slug: str, game: str, entries: list[dict], seen: set[str],
+            max_repeat: float = MAX_REPEAT) -> dict | None:
     for entry in entries:
         video_id = entry["id"]
         if video_id in seen:
             continue
         seen.add(video_id)
-        row = download(out, slug, game, entry)
+        row = download(out, slug, game, entry, max_repeat)
         if row:
             return row
     return None
@@ -127,18 +135,25 @@ def collect(out: Path, slug: str, game: str, entries: list[dict], seen: set[str]
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[1] / "data/raw_games")
-    parser.add_argument("--max-clips", type=int, default=12)
+    parser.add_argument("--max-clips", type=int, default=16)
     parser.add_argument("--per-query", type=int, default=15)
+    parser.add_argument("--max-repeat", type=float, default=MAX_REPEAT,
+                        help="maximum fraction of repeated frames allowed (default: %(default)s)")
     args = parser.parse_args()
     if not 1 <= args.max_clips <= 2 * len(GAMES) or args.per_query < 1:
         parser.error(f"max-clips must be 1–{2 * len(GAMES)} and per-query must be positive")
+    if not 0 <= args.max_repeat <= 1:
+        parser.error("max-repeat must be in [0, 1]")
     args.out.mkdir(parents=True, exist_ok=True)
     manifest = args.out / "sources.jsonl"
     existing = [json.loads(line) for line in manifest.read_text().splitlines() if line] if manifest.exists() else []
     existing = {row["id"]: row for row in existing if (args.out / row["file"]).is_file()}
-    counts = Counter(row["game"] for row in existing.values())
     seen = set(existing)
-    kept = len(existing)
+    accepted = [row for row in existing.values() if row["repeat_fraction"] <= args.max_repeat]
+    counts = Counter(row["game"] for row in accepted)
+    kept = len(accepted)
+    if kept < len(existing):
+        print(f"{len(existing) - kept} existing clips exceed --max-repeat and are excluded from the count", flush=True)
     if kept >= args.max_clips:
         print(f"{kept} verified clips from {len(counts)} games in {args.out}", flush=True)
         return 0
@@ -174,7 +189,7 @@ def main() -> int:
                 batch_size = args.max_clips - kept
                 batch, remaining = remaining[:batch_size], remaining[batch_size:]
                 downloads = [
-                    pool.submit(collect, args.out, slug, game, candidates[game], attempted[game])
+                    pool.submit(collect, args.out, slug, game, candidates[game], attempted[game], args.max_repeat)
                     for slug, game in batch
                 ]
                 for future in as_completed(downloads):
