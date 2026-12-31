@@ -44,17 +44,17 @@ Open **About Midframe** in the menu bar popover or **Settings → About**. Versi
 
 The updater fetches `releases/latest/download/latest.json` over HTTPS without using the rate-limited GitHub API. The release tag must be `vMAJOR.MINOR.PATCH`, with a `Midframe-MAJOR.MINOR.PATCH.zip` asset. The manifest supplies the version, notes, archive size in bytes and SHA-256 digest. Midframe checks the size and digest before extraction, then requires the signed app to satisfy the running app's macOS designated requirement, bundle ID and advertised version. Developer ID updates must keep the same team. Local builds require the same local certificate. Moving from local or ad-hoc builds to Developer ID requires a manual install.
 
-**Private source repository.** The default `ruck-syu/midframe` is private. Anonymous checks will report an unavailable release until there is a public feed. Create an initialized public distribution repository with a default branch for **only** the ZIP, manifest and release notes. Set `MIDFRAME_RELEASE_REPO=owner/repository` when building the first distributed app and all subsequent releases. Changing the repository requires delivering a build with the new setting through the old channel or reinstalling manually. If binaries must stay private, this anonymous channel is unsuitable. Never ship a GitHub token in the bundle.
+**Public repository.** The default `ruck-syu/midframe` repository is public and hosts source releases. If you want a separate distribution repository containing **only** the ZIP, manifest and release notes, set `MIDFRAME_RELEASE_REPO=owner/repository` when building the first distributed app and all subsequent releases. Changing the repository requires delivering a build with the new setting through the old channel or reinstalling manually. Never ship a GitHub token in the bundle.
 
-On the publishing Mac, ensure `jq` and the GitHub CLI are available and sign in with `gh auth login` using an account with Contents write access to the distribution repository. Install the Developer ID identity and create the notary profile as above. From a clean checkout, set `VERSION` to a higher stable version, prepare public release notes, then run the following with your actual repository and identity.
+On the publishing Mac, ensure `jq` and the GitHub CLI are available and sign in with `gh auth login` using an account with Contents write access to the release repository. Install the Developer ID identity and create the notary profile as above. From a clean checkout, set `VERSION` to a higher stable `MAJOR.MINOR.PATCH` version, prepare public release notes (for example from `CHANGELOG.md`), then run the following with your repository and identity:
 
 ```sh
-MIDFRAME_RELEASE_REPO=ruck-syu/midframe-releases \
+MIDFRAME_RELEASE_REPO=ruck-syu/midframe \
 SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" \
 NOTARY_PROFILE=fg ./scripts/release.sh release-notes.md
 ```
 
-The script builds, signs, notarizes and staples via `scripts/build-app.sh`, validates the package and publishes a latest GitHub Release. With a separate distribution repository, GitHub tags its default branch. Keep the corresponding source revision in the private repo. CI runs the offline `--check-package` path with ad-hoc signing. It needs no distribution secrets. Install the first signed ZIP manually in a writable Applications folder and reopen it there. A read-only disk image or App Translocation prevents in-place updates.
+The script builds, signs, notarizes and staples via `scripts/build-app.sh`, validates the package and publishes a latest GitHub Release targeting the current commit (or the default branch when using a separate distribution repository). CI runs the offline `--check-package` path with ad-hoc signing and needs no distribution secrets. Install the first signed ZIP manually in a writable Applications folder and reopen it there. A read-only disk image or App Translocation prevents in-place updates.
 
 ## Command line
 

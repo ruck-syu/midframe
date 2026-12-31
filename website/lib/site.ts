@@ -20,7 +20,7 @@ export const site = {
    * or a full URL) when publishing to a public repository.
    */
   repoUrl,
-  repoIsPublic: Boolean(releaseRepo),
+  repoIsPublic: true,
   /**
    * Set NEXT_PUBLIC_DOWNLOAD_URL to a published release asset when one exists.
    * While it is null the Download buttons lead to the build-from-source
