@@ -19,6 +19,10 @@
   <a href="#known-limitations">Limitations</a>
 </p>
 
+<p align="center">
+  <img src="docs/images/home-screen.png" alt="Midframe home screen showing Content Mode, Target, and Output settings" width="760" />
+</p>
+
 ---
 
 ## Install (0.0.1 Alpha)
