@@ -24,9 +24,9 @@
 ## Install (0.0.1 Alpha)
 
 > [!IMPORTANT]
-> The **0.0.1 Alpha** release is **ad-hoc signed (unsigned / not notarized)**. macOS Gatekeeper will block it on first launch until you remove the quarantine attribute or allow it in System Settings.
+> The **0.0.1 Alpha** release is **self-signed (not Apple Developer ID signed or notarized)**. macOS Gatekeeper will block it on first launch until you remove the quarantine attribute or allow it in System Settings.
 
-1. Download `Midframe-0.0.1.zip` from the [**Latest Release**](https://github.com/ruck-syu/midframe/releases/latest).
+1. Download `Midframe-0.0.1.zip` from the [**Latest Release**](https://github.com/ruck-syu/midframe/releases/latest). *(No DMG is needed.)*
 2. Extract it and drag **`Midframe.app`** into **`/Applications`**.
 3. Remove the quarantine attribute so macOS lets it launch:
    ```sh
@@ -36,7 +36,7 @@
 4. Launch **Midframe** from `/Applications`, look for the three-frame icon in your menu bar, and grant **Screen Recording** permission when prompted.
 
 > [!NOTE]
-> Because ad-hoc builds have no signing certificate, Midframe can notify you of new releases but cannot auto-install updates in place — install newer alpha builds manually. macOS may also ask for Screen Recording permission again after replacing an ad-hoc build.
+> Because the `.app` is signed with a persistent self-signed certificate (`Midframe Local Signing`), in-place auto-updates are pinned to that certificate and work across future self-signed releases — you only need to clear quarantine on your first install. Moving to a Developer ID release later will require one manual reinstall.
 
 ### Build from source
 
@@ -226,8 +226,8 @@ On synthetic self-test scenes, Neural is within `0.6 dB` of Classic or better ev
 
 Versioned GUI builds with `MidframeReleaseRepository` set check `releases/latest/download/latest.json` over HTTPS on launch and every 24 hours (no GitHub API rate limits, no embedded tokens).
 
-- **Alpha (unsigned / ad-hoc) builds** notify you of newer versions, but in-place updates are intentionally disabled because there is no signing identity to verify against. Download new zips manually from [Releases](https://github.com/ruck-syu/midframe/releases).
-- **Signed & notarized releases** support verified in-place updates with SHA-256 checks, macOS designated-requirement validation, atomic bundle swap, and crash rollback (see [SECURITY.md](SECURITY.md)). To publish a signed release from a clean checkout with `jq`, `gh`, a Developer ID certificate, and a notary profile:
+- **Self-signed alpha releases** pin updates to the same `Midframe Local Signing` leaf certificate, so verified in-place updates work across self-signed releases (SHA-256 check, designated-requirement validation, atomic swap, and crash rollback). Moving to a Developer ID build later requires one manual reinstall. Keep a private backup of the signing keychain and never commit it to Git.
+- **Signed & notarized releases** add Apple Developer ID verification and notarization (see [SECURITY.md](SECURITY.md)). To publish a notarized release from a clean checkout with `jq`, `gh`, a Developer ID certificate, and a notary profile:
 
 ```sh
 MIDFRAME_RELEASE_REPO=ruck-syu/midframe \
