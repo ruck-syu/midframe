@@ -5,7 +5,7 @@ import SwiftUI
 struct ShortcutRecorderView: View {
     let actionName: String
     let shortcut: KeyShortcut?
-    let allowClear: Bool
+    var clearButtonEdge: HorizontalEdge = .trailing
     @Binding var isRecordingGlobally: Bool
     @Binding var conflictMessage: String?
     let onRecord: (KeyShortcut) -> Bool
@@ -18,26 +18,17 @@ struct ShortcutRecorderView: View {
         let hint = conflict ?? capture.hint
         VStack(alignment: .trailing, spacing: 4) {
             HStack(spacing: 8) {
+                if clearButtonEdge == .leading { clearButton }
+
                 recorderButton
                     .background { ButtonAnchor(capture: capture).allowsHitTesting(false) }
                     .accessibilityLabel(actionName)
                     .accessibilityValue(capture.isRecording ? "Recording shortcut" : shortcut?.displayString ?? "No shortcut assigned")
                     .help(capture.isRecording
-                          ? (allowClear ? "Press Escape to cancel or Delete to clear" : "Press Escape to cancel")
+                          ? (onClear != nil ? "Press Escape to cancel or Delete to clear" : "Press Escape to cancel")
                           : "Click to record a shortcut")
 
-                if allowClear, shortcut != nil, let onClear {
-                    Button {
-                        capture.stop()
-                        onClear()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("Clear shortcut")
-                    .help("Clear shortcut")
-                }
+                if clearButtonEdge == .trailing { clearButton }
             }
 
             if let hint {
@@ -65,6 +56,22 @@ struct ShortcutRecorderView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             capture.stop()
+        }
+    }
+
+    @ViewBuilder
+    private var clearButton: some View {
+        if shortcut != nil, let onClear {
+            Button {
+                capture.stop()
+                onClear()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Clear shortcut")
+            .help("Clear shortcut")
         }
     }
 
@@ -108,7 +115,7 @@ struct ShortcutRecorderView: View {
             capture.start(recordingFlag: $isRecordingGlobally,
                           conflictMessage: $conflictMessage,
                           onRecord: onRecord,
-                          onClear: allowClear ? onClear : nil)
+                          onClear: onClear)
         }
     }
 

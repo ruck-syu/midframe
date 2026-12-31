@@ -762,7 +762,7 @@ struct SettingsView: View {
                 settingsRow {
                     LabeledContent("Start / Stop Frame Generation") {
                         ShortcutRecorderView(actionName: "Start or Stop Frame Generation",
-                                             shortcut: model.startStopShortcut, allowClear: false,
+                                             shortcut: model.startStopShortcut,
                                              isRecordingGlobally: $model.isRecordingShortcut,
                                              conflictMessage: $model.shortcutConflictMessage,
                                              onRecord: model.setStartStopShortcut)
@@ -774,7 +774,7 @@ struct SettingsView: View {
                 settingsRow {
                     LabeledContent("Toggle On-Screen HUD") {
                         ShortcutRecorderView(actionName: "Toggle On-Screen HUD",
-                                             shortcut: model.toggleHUDShortcut, allowClear: true,
+                                             shortcut: model.toggleHUDShortcut, clearButtonEdge: .leading,
                                              isRecordingGlobally: $model.isRecordingShortcut,
                                              conflictMessage: $model.shortcutConflictMessage,
                                              onRecord: { model.setToggleHUDShortcut($0) },
@@ -788,7 +788,7 @@ struct SettingsView: View {
                     settingsRow {
                         LabeledContent("Capture frame dump") {
                             ShortcutRecorderView(actionName: "Capture frame dump",
-                                                 shortcut: model.dumpShortcut, allowClear: true,
+                                                 shortcut: model.dumpShortcut,
                                                  isRecordingGlobally: $model.isRecordingShortcut,
                                                  conflictMessage: $model.shortcutConflictMessage,
                                                  onRecord: { model.setDumpShortcut($0) },

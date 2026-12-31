@@ -24,6 +24,7 @@ final class NeuralFlow {
     var outputHeight: Int { inputHeight / 4 }
 
     let modelURL: URL
+    let hasTimeInput: Bool
     // Protected by inferenceLock after initialization. Only a stopped session can
     // relinquish its model. Queued work from that session must never use it again.
     private var model: MLModel?
@@ -35,7 +36,7 @@ final class NeuralFlow {
     private let fastShrinkPipelines: (sdr: MTLComputePipelineState, hdr: MTLComputePipelineState)
     private let textureCache: CVMetalTextureCache
     private let bufferPool: CVPixelBufferPool
-    private let tInput: MLMultiArray
+    private let tInput: MLMultiArray?
     private let outputShape: [NSNumber]
     private let outputBacking: (array: MLMultiArray, strides: [NSNumber])?
     private var predictionOptions: MLPredictionOptions?
@@ -269,8 +270,14 @@ final class NeuralFlow {
             throw FGError("failed to create pixel buffer pool")
         }
         bufferPool = pool
-        tInput = try MLMultiArray(shape: [1, 1, 1, 1], dataType: .float32)
-        tInput[0] = 0.5
+        hasTimeInput = model.modelDescription.inputDescriptionsByName["t"] != nil
+        if hasTimeInput {
+            let t = try MLMultiArray(shape: [1, 1, 1, 1], dataType: .float32)
+            t[0] = 0.5
+            tInput = t
+        } else {
+            tInput = nil
+        }
         let w = img.pixelsWide / 4, h = img.pixelsHigh / 4
         let pixels = w * h
         let shape: [NSNumber] = [1, NSNumber(value: outputChannels), NSNumber(value: h), NSNumber(value: w)]
@@ -295,6 +302,24 @@ final class NeuralFlow {
         maskConfStaging?.deallocate()
     }
 
+    /// Uses the 2x2 bilinear shrink up to 2x downscale; larger ratios (e.g. Retina -> 960x544)
+    /// use the 4x4 box filter to match training area-filter anti-aliasing.
+    static func shouldUseFastShrink(srcWidth: Int, srcHeight: Int, inputWidth: Int, inputHeight: Int) -> Bool {
+        srcWidth <= inputWidth * 2 && srcHeight <= inputHeight * 2
+    }
+
+    static func makeFeatureDictionary(img0: MLFeatureValue, img1: MLFeatureValue,
+                                      tInput: MLMultiArray?) -> [String: MLFeatureValue] {
+        var features: [String: MLFeatureValue] = [
+            "img0": img0,
+            "img1": img1,
+        ]
+        if let tInput {
+            features["t"] = MLFeatureValue(multiArray: tInput)
+        }
+        return features
+    }
+
     /// Encodes the model input downscale. Keep the returned retention object until GPU completion.
     func encodeShrink(from src: MTLTexture, on encoder: MTLComputeCommandEncoder)
         -> (buffer: CVPixelBuffer, retention: AnyObject)? {
@@ -304,7 +329,8 @@ final class NeuralFlow {
         guard CVMetalTextureCacheCreateTextureFromImage(nil, textureCache, pb, nil, .bgra8Unorm,
                                                         inputWidth, inputHeight, 0, &cvTex) == kCVReturnSuccess,
               let cvTex, let dst = CVMetalTextureGetTexture(cvTex) else { return nil }
-        let useFastShrink = src.width <= inputWidth * 4 && src.height <= inputHeight * 4
+        let useFastShrink = Self.shouldUseFastShrink(srcWidth: src.width, srcHeight: src.height,
+                                                     inputWidth: inputWidth, inputHeight: inputHeight)
         let pipelines = useFastShrink ? fastShrinkPipelines : shrinkPipelines
         let shrinkPipe = src.pixelFormat == .rgba16Float ? pipelines.hdr : pipelines.sdr
         encoder.setComputePipelineState(shrinkPipe)
@@ -344,11 +370,9 @@ final class NeuralFlow {
                 return false
             }
             let blank = MLFeatureValue(pixelBuffer: buffer)
-            warmUpInput = try? MLDictionaryFeatureProvider(dictionary: [
-                "img0": blank,
-                "img1": blank,
-                "t": MLFeatureValue(multiArray: tInput),
-            ])
+            warmUpInput = try? MLDictionaryFeatureProvider(
+                dictionary: Self.makeFeatureDictionary(img0: blank, img1: blank, tInput: tInput)
+            )
         }
         guard let warmUpInput else { return false }
         let succeeded = (try? model.prediction(from: warmUpInput)) != nil
@@ -386,11 +410,11 @@ final class NeuralFlow {
         guard let model else { throw FGError("neural model transferred to a new session") }
         var succeeded = false
         defer { if !succeeded { modelHealthy = false } }
-        let input = try MLDictionaryFeatureProvider(dictionary: [
-            "img0": MLFeatureValue(pixelBuffer: a),
-            "img1": MLFeatureValue(pixelBuffer: b),
-            "t": MLFeatureValue(multiArray: tInput),
-        ])
+        let input = try MLDictionaryFeatureProvider(
+            dictionary: Self.makeFeatureDictionary(img0: MLFeatureValue(pixelBuffer: a),
+                                                   img1: MLFeatureValue(pixelBuffer: b),
+                                                   tInput: tInput)
+        )
         let out: MLFeatureProvider
         if let predictionOptions {
             do {
