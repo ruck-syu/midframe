@@ -101,7 +101,7 @@ open build/Midframe.app`}</code>
             </p>
             <div className="flex flex-wrap items-center gap-4 shrink-0">
               {site.downloadUrl && (
-                <a href={site.downloadUrl} rel="noopener" className="hover:text-fg">
+                <a href={`${site.repoUrl}/releases`} rel="noopener" className="hover:text-fg">
                   Releases
                 </a>
               )}

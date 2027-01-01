@@ -7,9 +7,6 @@ import { useDisplayHz } from '@/lib/refreshRate'
 import type { DemoScene, SceneFactory, ViewTime } from '@/scenes/types'
 import { Range, Segmented } from './ui'
 
-/** The comparison player always targets 60 fps, whatever the visitor's display. */
-const DEMO_TARGET_FPS = 60
-
 export interface FrameGenDemoProps {
   scene: SceneFactory
   /** Used if `scene` can't mount (e.g. WebGL unavailable). */
@@ -38,7 +35,7 @@ export function FrameGenDemo({
   fallback,
   defaultSplit = 50,
   defaultSourceFps = 30,
-  defaultMode = '2x',
+  defaultMode = '3x',
   sourceOptions = SOURCE_FPS,
   pointerMode = 'split',
   aspect = '16 / 9',
@@ -191,7 +188,7 @@ export function FrameGenDemo({
 
       const t = c.t
       const src = st.srcFps
-      const target = targetOutputFps(st.mode, src, DEMO_TARGET_FPS)
+      const target = targetOutputFps(st.mode, src, st.displayHz)
       const tSrc = quantize(t, src)
       // Output frames: if the target is at or above what the browser can
       // present, every animation frame is fresh; otherwise quantize to it.
@@ -280,7 +277,9 @@ export function FrameGenDemo({
     }
   }
 
-  const target = targetOutputFps(mode, srcFps, DEMO_TARGET_FPS)
+  const target = targetOutputFps(mode, srcFps, displayHz)
+  const uncapped = mode === 'off' ? srcFps : mode === '2x' ? srcFps * 2 : mode === '3x' ? srcFps * 3 : Math.max(displayHz, srcFps)
+  const capped = uncapped > displayHz
 
   return (
     <div
@@ -428,7 +427,9 @@ export function FrameGenDemo({
         )}
         {extraControls?.(sceneObj)}
       </div>
-      <p className="simulation">Simulation · {DEMO_TARGET_FPS} fps target</p>
+      <p className="simulation">
+        {capped ? `Simulation · ${uncapped} fps target, capped at ${displayHz} Hz` : `Simulation · ${displayHz} Hz display`}
+      </p>
     </div>
   )
 }

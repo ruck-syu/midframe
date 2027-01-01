@@ -1,5 +1,7 @@
 const releaseRepo = process.env.NEXT_PUBLIC_RELEASE_REPO?.trim() || ''
-const downloadUrl = process.env.NEXT_PUBLIC_DOWNLOAD_URL?.trim() || null
+const downloadUrl =
+  process.env.NEXT_PUBLIC_DOWNLOAD_URL?.trim() ||
+  'https://github.com/ruck-syu/midframe/releases/download/v0.0.1/Midframe-0.0.1.dmg'
 const repoUrl = releaseRepo
   ? /^https?:\/\//.test(releaseRepo)
     ? releaseRepo

@@ -1,6 +1,5 @@
 'use client'
 import { useEffect, useRef, useState } from 'react'
-import { drawArrows } from '@/components/FrameGenDemo'
 import { LogoMark } from '@/components/Logo'
 import { Switch } from '@/components/ui'
 import { generatedFps, illustrativeDelayMs, quantize, targetOutputFps, type GenMode } from '@/lib/framegen'
@@ -11,13 +10,58 @@ import { site } from '@/lib/site'
 import type { DemoScene } from '@/scenes/types'
 
 type Content = 'games' | 'anime' | 'video'
-type Tab = 'general' | 'display' | 'shortcuts'
+type Tab = 'general' | 'display' | 'shortcuts' | 'about'
+type RenderScale = '1.0' | '0.75' | '0.67' | '0.5'
+type HUDCorner = 'topLeft' | 'topRight' | 'bottomLeft' | 'bottomRight'
+type HUDStyle = 'compact' | 'detailed'
+type HDRMode = 'auto' | 'on' | 'off'
 
-const CONTENT: Record<Content, { title: string; subtitle: string; src: number; file: string; icon: React.ReactNode }> = {
-  games: { title: 'Games', subtitle: 'Lowest latency', src: 40, file: 'Arena', icon: <GameIcon /> },
-  anime: { title: 'Anime', subtitle: 'Smooth pans', src: 24, file: 'episode-07.mkv', icon: <SparkIcon /> },
-  video: { title: 'Movies & Shows', subtitle: 'Steady A/V', src: 24, file: 'coast-road.mov', icon: <FilmIcon /> },
+const CONTENT: Record<
+  Content,
+  { title: string; subtitle: string; src: number; file: string; tint: string; icon: React.ReactNode }
+> = {
+  games: { title: 'Games', subtitle: 'Lowest latency', src: 40, file: 'Arena', tint: '#0a84ff', icon: <GameIcon /> },
+  anime: { title: 'Anime', subtitle: 'Smooth pans', src: 24, file: 'episode-07.mkv', tint: '#5e5ce6', icon: <SparkIcon /> },
+  video: { title: 'Video', subtitle: 'Steady A/V', src: 24, file: 'coast-road.mov', tint: '#30b0c7', icon: <FilmIcon /> },
 }
+
+const RENDER_SCALES: { value: RenderScale; label: string }[] = [
+  { value: '1.0', label: 'Native (100%)' },
+  { value: '0.75', label: 'Quality (75%)' },
+  { value: '0.67', label: 'Performance (67%)' },
+  { value: '0.5', label: 'Half (50%)' },
+]
+
+const TABS: { id: Tab; name: string; subtitle: string; tint: string; icon: React.ReactNode }[] = [
+  {
+    id: 'general',
+    name: 'General',
+    subtitle: 'Choose what Midframe captures and how it generates frames.',
+    tint: '#0a84ff',
+    icon: <SlidersIcon />,
+  },
+  {
+    id: 'display',
+    name: 'HUD & Display',
+    subtitle: 'Set up the on-screen HUD and HDR output.',
+    tint: '#5e5ce6',
+    icon: <DisplayIcon />,
+  },
+  {
+    id: 'shortcuts',
+    name: 'Shortcuts',
+    subtitle: 'Set global shortcuts for frame generation, the HUD, and frame dumps.',
+    tint: '#ff9f0a',
+    icon: <KeyboardIcon />,
+  },
+  {
+    id: 'about',
+    name: 'About',
+    subtitle: 'Frame generation for games, anime and video on Apple silicon.',
+    tint: '#30b0c7',
+    icon: <InfoIcon />,
+  },
+]
 
 const SCENES = { games: gameScene, anime: animeScene, video: filmSceneFull }
 
@@ -88,14 +132,19 @@ function Keycaps() {
 function Desktop() {
   const reduced = useReducedMotion()
   const { hz } = useDisplayHz()
-  const [content, setContent] = useState<Content>('anime')
-  const [mode, setMode] = useState<GenMode>('auto')
-  const [engine, setEngine] = useState<'neural' | 'classic'>('neural')
-  const [halfRes, setHalfRes] = useState(false)
+  const [content, setContent] = useState<Content>('video')
+  const [mode, setMode] = useState<GenMode>('3x')
+  const [renderScale, setRenderScale] = useState<RenderScale>('1.0')
   const [targetKind, setTargetKind] = useState<'app' | 'display'>('app')
   const [app, setApp] = useState('Player')
-  const [stats, setStats] = useState(true)
-  const [motionViz, setMotionViz] = useState(false)
+  const [autoStart, setAutoStart] = useState(true)
+  const [perAppProfiles, setPerAppProfiles] = useState(true)
+  const [profileSaved, setProfileSaved] = useState(true)
+  const [keepANEWarm, setKeepANEWarm] = useState(false)
+  const [showHUD, setShowHUD] = useState(true)
+  const [hudStyle, setHudStyle] = useState<HUDStyle>('detailed')
+  const [hudCorner, setHudCorner] = useState<HUDCorner>('topRight')
+  const [hdrMode, setHdrMode] = useState<HDRMode>('auto')
   const [running, setRunning] = useState(false)
   const [busy, setBusy] = useState(false)
   const [tab, setTab] = useState<Tab>('general')
@@ -107,7 +156,6 @@ function Desktop() {
   const steady = content !== 'games'
   const delay = running ? illustrativeDelayMs(mode, src, hz, steady) : 0
 
-  // Changing content or frame rate while running restarts the session.
   const busyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -137,10 +185,6 @@ function Desktop() {
     }, 350)
   }
 
-  useEffect(() => {
-    if (content === 'games') setHalfRes(false)
-  }, [content])
-
   // ⌃⌥F anywhere on the page toggles the preview.
   const toggleRef = useRef(toggle)
   toggleRef.current = toggle
@@ -168,6 +212,7 @@ function Desktop() {
 
   const status = busy ? (running ? 'Restarting…' : 'Starting…') : running ? 'Running' : 'Idle'
   const statusColor = busy ? '#f5a524' : running ? '#34c759' : '#8e8e93'
+  const activeTab = TABS.find((t) => t.id === tab)!
 
   return (
     <div className="desktop relative overflow-hidden rounded-3xl lg:aspect-[16/10]">
@@ -198,9 +243,10 @@ function Desktop() {
           mode={mode}
           src={src}
           hz={hz}
-          stats={stats}
-          motionViz={motionViz}
-          halfRes={halfRes}
+          showHUD={showHUD}
+          hudStyle={hudStyle}
+          hudCorner={hudCorner}
+          renderScale={Number(renderScale)}
           reduced={reduced}
           display={targetKind === 'display'}
           out={out}
@@ -209,98 +255,112 @@ function Desktop() {
         />
 
         {/* Settings window — mirrors Sources/Midframe/GUI/SettingsView.swift */}
-        <div className="z-10 flex w-full overflow-hidden rounded-[12px] border border-white/10 bg-[#1e1f23] text-[13px] shadow-[0_30px_80px_-20px_rgba(0,0,0,0.8)] lg:absolute lg:bottom-[5%] lg:right-[3%] lg:h-[78%] lg:w-[min(640px,56%)]">
+        <div className="z-10 flex w-full overflow-hidden rounded-[16px] border border-white/[0.12] bg-[#1b1b1e] text-[13px] shadow-[0_30px_80px_-20px_rgba(0,0,0,0.85)] lg:absolute lg:bottom-[4%] lg:right-[3%] lg:h-[82%] lg:w-[min(660px,59%)]">
           {/* Sidebar */}
-          <div className="hidden w-[188px] shrink-0 flex-col gap-5 border-r border-white/[0.06] bg-[#26272c] px-3.5 pb-4 pt-3 sm:flex">
-            <div className="flex gap-1.5" aria-hidden>
+          <div className="hidden w-[184px] shrink-0 flex-col gap-5 border-r border-white/[0.08] bg-[#242427]/95 px-3 pb-3.5 pt-3 sm:flex">
+            <div className="flex gap-2 px-1" aria-hidden>
               <span className="size-3 rounded-full bg-[#ff5f57]" />
               <span className="size-3 rounded-full bg-[#febc2e]" />
               <span className="size-3 rounded-full bg-[#28c840]" />
             </div>
             <div className="flex items-center gap-2.5 px-1">
-              <span className="grid size-9 place-items-center rounded-[10px] bg-[#0a84ff]/20">
-                <LogoMark size={18} />
+              <span className="grid size-9 shrink-0 place-items-center rounded-[10px] border border-white/[0.08] bg-white/[0.07]">
+                <LogoMark size={20} />
               </span>
-              <div>
-                <p className="text-[13px] font-bold">Midframe</p>
-                <p className="mt-0.5 inline-flex items-center gap-1.5 rounded-full bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-muted" aria-live="polite">
+              <div className="min-w-0">
+                <p className="text-[13px] font-bold leading-tight">Midframe</p>
+                <p className="mt-1 inline-flex items-center gap-1.5 rounded-full bg-white/[0.07] px-1.5 py-0.5 text-[10px] text-white/65" aria-live="polite">
                   <span className="size-1.5 rounded-full" style={{ background: statusColor }} aria-hidden />
                   {status}
                 </p>
               </div>
             </div>
             <div role="tablist" aria-label="Settings sections" className="flex flex-col gap-1">
-              {(
-                [
-                  ['general', 'General', '#0a84ff'],
-                  ['display', 'HUD & Display', '#5e5ce6'],
-                  ['shortcuts', 'Shortcuts', '#ff9f0a'],
-                ] as const
-              ).map(([id, name, tint]) => (
-                <button
-                  key={id}
-                  id={`preview-tab-${id}`}
-                  role="tab"
-                  aria-selected={tab === id}
-                  aria-controls="preview-tab-panel"
-                  onClick={() => setTab(id)}
-                  className={`flex items-center gap-2 rounded-[8px] px-2 py-1.5 text-left ${tab === id ? 'bg-white/[0.09] font-semibold' : 'hover:bg-white/[0.04]'}`}
-                >
-                  <span className="size-5 rounded-[5px]" style={{ background: tint }} aria-hidden />
-                  {name}
-                </button>
-              ))}
+              {TABS.map((item) => {
+                const selected = tab === item.id
+                return (
+                  <button
+                    key={item.id}
+                    id={`preview-tab-${item.id}`}
+                    role="tab"
+                    aria-selected={selected}
+                    aria-controls="preview-tab-panel"
+                    onClick={() => setTab(item.id)}
+                    className={`flex items-center gap-2.5 rounded-[10px] px-2 py-1.5 text-left transition-colors ${selected ? 'bg-white/[0.11] font-semibold text-white' : 'text-white/80 hover:bg-white/[0.05]'}`}
+                  >
+                    <span
+                      className="grid size-6 shrink-0 place-items-center rounded-[6px] text-white shadow-inner"
+                      style={{ background: item.tint }}
+                      aria-hidden
+                    >
+                      {item.icon}
+                    </span>
+                    <span className="truncate">{item.name}</span>
+                  </button>
+                )
+              })}
             </div>
-            <div className="mt-auto flex flex-col gap-2.5 border-t border-white/[0.06] pt-3">
-              <div className="px-1">
-                <p className="text-[10px] text-muted">Capture target</p>
-                <p className="truncate text-[13px] font-medium">{targetKind === 'app' ? app : 'Built-in Display'}</p>
+            <div className="mt-auto flex flex-col gap-2.5 border-t border-white/[0.08] pt-3">
+              <div className="flex items-center gap-2 px-1">
+                <span className="grid size-6 shrink-0 place-items-center text-white/55" aria-hidden>
+                  {targetKind === 'app' ? <WindowIcon /> : <DisplayIcon />}
+                </span>
+                <div className="min-w-0">
+                  <p className="flex items-center gap-1 text-[10px] text-white/55">
+                    Capture target
+                    {targetKind === 'app' && autoStart && (
+                      <span title="Auto-start when app launches" aria-label="Auto-start on launch">
+                        <BoltIcon />
+                      </span>
+                    )}
+                  </p>
+                  <p className="truncate text-[13px] font-medium text-white">
+                    {targetKind === 'app' ? app : 'Built-in Display'}
+                  </p>
+                </div>
               </div>
               <StartButton running={running} busy={busy} onClick={toggle} />
             </div>
           </div>
 
-          {/* Detail */}
+          {/* Detail pane */}
           <div
             id="preview-tab-panel"
             role="tabpanel"
             aria-labelledby={`preview-tab-${tab}`}
-            className="min-w-0 flex-1 overflow-y-auto bg-[#1e1f23] p-3 sm:p-5"
+            className="min-w-0 flex-1 overflow-y-auto bg-[#1b1b1e] p-3.5 sm:p-5"
           >
             <select
-              className="mb-3 rounded-md bg-white/10 p-2 sm:hidden"
+              className="mb-3 w-full rounded-md border border-white/10 bg-white/10 p-2 text-white sm:hidden"
               aria-label="Settings section"
               value={tab}
               onChange={(e) => setTab(e.target.value as Tab)}
             >
-              <option value="general">General</option>
-              <option value="display">HUD &amp; Display</option>
-              <option value="shortcuts">Shortcuts</option>
+              {TABS.map((item) => (
+                <option key={item.id} value={item.id} className="bg-[#1b1b1e]">
+                  {item.name}
+                </option>
+              ))}
             </select>
+
             <div className="mb-4 flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-[19px] font-bold">{tab === 'general' ? 'General' : tab === 'display' ? 'HUD & Display' : 'Shortcuts'}</h3>
-                <p className="text-[12px] text-muted">
-                  {tab === 'general'
-                    ? 'Choose what Midframe captures and how it generates frames.'
-                    : tab === 'display'
-                      ? 'Set up the on-screen stats and debug views.'
-                      : 'Start and stop frame generation from anywhere.'}
-                </p>
+                <h3 className="text-[20px] font-bold tracking-tight text-white">{activeTab.name}</h3>
+                <p className="mt-0.5 text-[12px] text-white/55">{activeTab.subtitle}</p>
               </div>
               <div className="sm:hidden">
                 <StartButton running={running} busy={busy} onClick={toggle} compact />
               </div>
             </div>
 
-            {running && !busy && (
-              <div className="mb-4 rounded-[12px] border border-white/[0.06] bg-[#0a84ff]/[0.07] p-3" aria-label="Live telemetry (simulated)">
+            {tab !== 'about' && running && !busy && (
+              <div className="mb-4 rounded-[12px] border border-white/[0.08] bg-[#0a84ff]/[0.09] p-3" aria-label="Live telemetry (simulated)">
                 <div className="flex flex-wrap items-end justify-between gap-3">
-                  <p className="font-semibold tnum">
+                  <p className="font-semibold text-white tnum">
                     <span className="text-[19px]">
                       {src} → {out}
                     </span>{' '}
-                    <span className="text-[11px] font-normal text-muted">fps</span>
+                    <span className="text-[11px] font-normal text-white/55">fps</span>
                   </p>
                   <dl className="flex gap-4 text-[11px]">
                     <Metric k="Latency" v={mode === 'off' ? '—' : `≈${delay} ms`} />
@@ -309,12 +369,12 @@ function Desktop() {
                   </dl>
                 </div>
                 {steady && mode !== 'off' && (
-                  <div className="mt-2.5 flex items-center gap-2 border-t border-white/[0.06] pt-2.5 text-[11px]">
+                  <div className="mt-2.5 flex items-center gap-2 border-t border-white/[0.08] pt-2.5 text-[11px] text-white/80">
                     <span className="text-[#ff9f0a]" aria-hidden>≋</span>
-                    Audio delay <span className="font-semibold tnum">+{delay} ms</span>
+                    Audio delay <span className="font-semibold text-white tnum">+{delay} ms</span>
                     <button
                       type="button"
-                      className="ml-auto rounded-[6px] bg-white/[0.08] px-2 py-0.5 text-[11px] hover:bg-white/[0.14]"
+                      className="ml-auto rounded-[6px] bg-white/[0.1] px-2 py-0.5 text-[11px] text-white hover:bg-white/[0.16]"
                       onClick={async () => {
                         try {
                           await navigator.clipboard.writeText(String(delay))
@@ -333,34 +393,42 @@ function Desktop() {
                     </button>
                   </div>
                 )}
-                <p className="mt-2 text-[10px] text-muted">Simulated preview values.</p>
+                <p className="mt-2 text-[10px] text-white/45">Simulated preview values.</p>
               </div>
             )}
 
             {tab === 'general' && (
-              <div className="flex flex-col gap-4">
+              <div className="flex flex-col gap-3.5">
                 <div>
                   <SectionTitle>Content Mode</SectionTitle>
                   <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="Content mode">
-                    {(Object.keys(CONTENT) as Content[]).map((c) => (
-                      <button
-                        key={c}
-                        role="radio"
-                        aria-checked={content === c}
-                        onClick={() => {
-                          setContent(c)
-                          restart()
-                        }}
-                        className={`flex flex-col items-start gap-0.5 rounded-[10px] border px-1.5 py-2 text-left transition-colors sm:px-2.5 ${content === c ? 'border-[#0a84ff]/50 bg-[#0a84ff]/15' : 'border-white/[0.06] bg-white/[0.03] hover:bg-white/[0.06]'}`}
-                      >
-                        <span className="flex w-full items-center justify-between text-[#64a8ff]">
-                          {CONTENT[c].icon}
-                          {content === c && <span aria-hidden className="text-[10px]">●</span>}
-                        </span>
-                        <span className="text-[12px] font-semibold leading-tight">{CONTENT[c].title}</span>
-                        <span className="text-[10px] text-muted">{CONTENT[c].subtitle}</span>
-                      </button>
-                    ))}
+                    {(Object.keys(CONTENT) as Content[]).map((c) => {
+                      const selected = content === c
+                      const tint = CONTENT[c].tint
+                      return (
+                        <button
+                          key={c}
+                          role="radio"
+                          aria-checked={selected}
+                          onClick={() => {
+                            setContent(c)
+                            restart()
+                          }}
+                          className="flex flex-col items-start gap-1 rounded-[12px] border px-2 py-2.5 text-left transition-colors sm:px-3"
+                          style={{
+                            borderColor: selected ? `${tint}70` : 'rgba(255,255,255,0.08)',
+                            background: selected ? `${tint}22` : 'rgba(255,255,255,0.045)',
+                          }}
+                        >
+                          <span className="flex w-full items-center justify-between" style={{ color: tint }}>
+                            {CONTENT[c].icon}
+                            {selected && <CheckCircleIcon />}
+                          </span>
+                          <span className="text-[12.5px] font-semibold leading-tight text-white">{CONTENT[c].title}</span>
+                          <span className="text-[10.5px] text-white/55">{CONTENT[c].subtitle}</span>
+                        </button>
+                      )
+                    })}
                   </div>
                 </div>
 
@@ -379,21 +447,59 @@ function Desktop() {
                   </Row>
                   <Row label={targetKind === 'app' ? 'App' : 'Display'}>
                     {targetKind === 'app' ? (
-                      <select
-                        aria-label="App"
-                        value={app}
-                        disabled={running}
-                        onChange={(e) => setApp(e.target.value)}
-                        className="rounded-[6px] border border-white/10 bg-white/[0.06] px-2 py-1 text-[12px] disabled:opacity-50"
-                      >
-                        <option>Player</option>
-                        <option>Arena</option>
-                        <option>Browser</option>
-                      </select>
+                      <div className="flex items-center gap-2">
+                        <span className="text-white/55" aria-hidden title="Refresh targets">
+                          <RefreshIcon />
+                        </span>
+                        <select
+                          aria-label="App"
+                          value={app}
+                          disabled={running}
+                          onChange={(e) => setApp(e.target.value)}
+                          className="rounded-[7px] border border-white/[0.12] bg-white/[0.08] px-2.5 py-1 text-[12px] text-white disabled:opacity-50"
+                        >
+                          <option className="bg-[#1b1b1e]">Player</option>
+                          <option className="bg-[#1b1b1e]">Arena</option>
+                          <option className="bg-[#1b1b1e]">Browser</option>
+                        </select>
+                      </div>
                     ) : (
-                      <span className="text-[12px] text-muted tnum">Built-in Display · {hz} Hz</span>
+                      <span className="text-[12px] text-white/60 tnum">Built-in Display · {hz} Hz</span>
                     )}
                   </Row>
+                  {targetKind === 'app' && (
+                    <div className="px-3 py-2">
+                      <Switch label="Auto-start when app launches" checked={autoStart} onChange={setAutoStart} />
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                    <span className="text-[12px] text-white">Remember settings per app</span>
+                    <div className="flex items-center gap-2">
+                      {perAppProfiles && profileSaved && (
+                        <>
+                          <span className="rounded-full bg-white/[0.08] px-2 py-0.5 text-[10px] text-white/60">Saved</span>
+                          <button
+                            type="button"
+                            onClick={() => setProfileSaved(false)}
+                            className="rounded-[6px] bg-white/[0.1] px-2 py-0.5 text-[11px] font-medium text-white hover:bg-white/[0.16]"
+                          >
+                            Reset
+                          </button>
+                        </>
+                      )}
+                      <input
+                        type="checkbox"
+                        role="switch"
+                        aria-label="Remember settings per app"
+                        className="switch"
+                        checked={perAppProfiles}
+                        onChange={(e) => {
+                          setPerAppProfiles(e.target.checked)
+                          if (e.target.checked) setProfileSaved(true)
+                        }}
+                      />
+                    </div>
+                  </div>
                 </Group>
 
                 <Group title="Output">
@@ -413,27 +519,36 @@ function Desktop() {
                       ]}
                     />
                   </Row>
-                  <Row label="Engine">
-                    <MacSeg
-                      ariaLabel="Engine"
-                      value={engine}
-                      onChange={(e) => {
-                        setEngine(e)
-                        restart()
-                      }}
-                      options={[
-                        ['neural', 'Neural'],
-                        ['classic', 'Classic'],
-                      ]}
-                    />
-                  </Row>
-                  <div className="px-3 py-2">
+                  <div className="px-3 py-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label htmlFor="preview-render-scale" className="text-[12px] text-white">
+                        Resolution Scale
+                      </label>
+                      <select
+                        id="preview-render-scale"
+                        value={renderScale}
+                        onChange={(e) => setRenderScale(e.target.value as RenderScale)}
+                        className="rounded-[7px] border border-white/[0.12] bg-white/[0.08] px-2 py-1 text-[11.5px] text-white"
+                      >
+                        {RENDER_SCALES.map((s) => (
+                          <option key={s.value} value={s.value} className="bg-[#1b1b1e]">
+                            {s.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <p className="mt-1 text-[10.5px] text-white/50">
+                      {content === 'games'
+                        ? 'On Retina, 75% renders 44% fewer pixels. Try 67% for demanding games.'
+                        : 'Lower scales reduce GPU load with a softer image.'}
+                    </p>
+                  </div>
+                  <div className="px-3 py-2.5">
                     <Switch
-                      label="Half resolution"
-                      hint={content === 'games' ? 'Not available for Games — always native.' : 'Less GPU, softer image.'}
-                      checked={halfRes}
-                      disabled={content === 'games'}
-                      onChange={setHalfRes}
+                      label="Keep Neural Engine warm (Games, plugged in)"
+                      hint="Reduces inference latency in 30 fps games. Pauses on battery or under thermal pressure."
+                      checked={keepANEWarm}
+                      onChange={setKeepANEWarm}
                     />
                   </div>
                 </Group>
@@ -441,29 +556,131 @@ function Desktop() {
             )}
 
             {tab === 'display' && (
-              <Group title="On-screen">
-                <div className="px-3 py-2.5">
-                  <Switch label="Stats overlay" hint="Source, output and generated fps, plus latency." checked={stats} onChange={setStats} />
+              <div className="flex flex-col gap-3.5">
+                <div className="mx-auto w-full max-w-[340px]">
+                  <div className="relative aspect-[16/9] overflow-hidden rounded-[12px] border border-white/[0.12] bg-gradient-to-br from-[#5d4099] via-[#b8677f] to-[#f1b66d] p-2">
+                    <div className="absolute inset-x-0 top-0 h-3.5 bg-black/30" />
+                    {(
+                      [
+                        ['topLeft', 'left-2 top-5', 'Top Left'],
+                        ['topRight', 'right-2 top-5', 'Top Right'],
+                        ['bottomLeft', 'bottom-2 left-2', 'Bottom Left'],
+                        ['bottomRight', 'bottom-2 right-2', 'Bottom Right'],
+                      ] as const
+                    ).map(([corner, pos, label]) => {
+                      const active = hudCorner === corner
+                      return (
+                        <button
+                          key={corner}
+                          type="button"
+                          onClick={() => setHudCorner(corner)}
+                          aria-label={`Place HUD at ${label}`}
+                          aria-pressed={active}
+                          className={`absolute rounded-[5px] px-1.5 py-1 font-mono text-[9px] transition-all ${pos} ${
+                            active
+                              ? 'bg-black/75 text-white ring-1 ring-white/40'
+                              : 'border border-dashed border-white/50 bg-black/20 text-white/75 hover:bg-black/40'
+                          }`}
+                        >
+                          {active ? (hudStyle === 'detailed' ? `${src}→${out} fps` : `${out} fps`) : label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                  <p className="mt-1.5 text-[10.5px] text-white/50">Click a corner to move the HUD.</p>
                 </div>
-                <div className="px-3 py-2.5">
-                  <Switch label="Motion visualization" hint="Shows motion direction and magnitude." checked={motionViz} onChange={setMotionViz} />
-                </div>
-              </Group>
+
+                <Group title="On-screen HUD">
+                  <div className="px-3 py-2">
+                    <Switch label="Show on-screen HUD" checked={showHUD} onChange={setShowHUD} />
+                  </div>
+                  <Row label="HUD style">
+                    <MacSeg
+                      ariaLabel="HUD style"
+                      value={hudStyle}
+                      onChange={setHudStyle}
+                      options={[
+                        ['compact', 'Compact'],
+                        ['detailed', 'Detailed'],
+                      ]}
+                    />
+                  </Row>
+                </Group>
+
+                <Group title="Display">
+                  <div className="px-3 py-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[12px] text-white">HDR / EDR</span>
+                      <MacSeg
+                        ariaLabel="HDR / EDR"
+                        value={hdrMode}
+                        onChange={setHdrMode}
+                        options={[
+                          ['auto', 'Auto'],
+                          ['on', 'On'],
+                          ['off', 'Off'],
+                        ]}
+                      />
+                    </div>
+                    <p className="mt-1.5 text-[10.5px] text-white/50">
+                      Preserves 10-bit HDR highlights on XDR displays. Auto enables HDR only on HDR-capable screens.
+                    </p>
+                  </div>
+                </Group>
+              </div>
             )}
 
             {tab === 'shortcuts' && (
-              <Group title="Global shortcuts">
-                <Row label="Start / stop frame generation">
-                  <span className="flex gap-1">
-                    {site.shortcut.map((k) => (
-                      <kbd key={k} className="grid h-6 min-w-6 place-items-center rounded-[5px] border border-white/10 bg-white/[0.08] px-1 text-[12px]">
-                        {k}
-                      </kbd>
-                    ))}
-                  </span>
-                </Row>
-                <p className="px-3 pb-2.5 text-[11px] text-muted">Works inside fullscreen games without Accessibility permission.</p>
-              </Group>
+              <div className="flex flex-col gap-3">
+                <Group title="Global Shortcuts">
+                  <Row label="Start / Stop Frame Generation">
+                    <span className="flex gap-1">
+                      {site.shortcut.map((k) => (
+                        <kbd
+                          key={k}
+                          className="grid h-6 min-w-6 place-items-center rounded-[5px] border border-white/12 bg-white/[0.08] px-1 text-[12px] text-white"
+                        >
+                          {k}
+                        </kbd>
+                      ))}
+                    </span>
+                  </Row>
+                  <Row label="Toggle On-Screen HUD">
+                    <span className="rounded-[5px] border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[11px] text-white/55">
+                      Not set
+                    </span>
+                  </Row>
+                </Group>
+                <p className="px-1 text-[10.5px] text-white/50">
+                  Global shortcuts work inside fullscreen games without Accessibility permission.
+                </p>
+              </div>
+            )}
+
+            {tab === 'about' && (
+              <div className="flex flex-col gap-4">
+                <div className="flex items-center gap-3.5">
+                  <img src="/icon.svg" alt="" width={60} height={60} className="size-15 shrink-0" />
+                  <div>
+                    <p className="text-[19px] font-bold leading-tight text-white">Midframe</p>
+                    <p className="mt-0.5 text-[12px] text-white/65">
+                      {site.version ? `Version ${site.version} (Alpha)` : 'Development build'}
+                    </p>
+                    <a
+                      href={`${site.repoUrl}/releases`}
+                      rel="noopener"
+                      className="mt-0.5 inline-block text-[12px] text-[#64a8ff] hover:underline"
+                    >
+                      Releases on GitHub
+                    </a>
+                  </div>
+                </div>
+                <Group title="Software Updates">
+                  <div className="px-3 py-2.5 text-[12px] text-white/70">
+                    Checks GitHub Releases automatically for signed updates. No telemetry is collected.
+                  </div>
+                </Group>
+              </div>
             )}
           </div>
         </div>
@@ -478,11 +695,13 @@ function StartButton({ running, busy, onClick, compact }: { running: boolean; bu
       type="button"
       onClick={onClick}
       disabled={busy}
-      className={`flex items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-[13px] font-semibold text-white transition-colors disabled:opacity-70 ${running ? 'bg-[#ff453a] hover:bg-[#ff5a50]' : 'bg-[#0a84ff] hover:bg-[#2b95ff]'} ${compact ? '' : 'w-full'}`}
+      className={`flex items-center gap-1.5 rounded-[10px] px-3 py-2 text-[13px] font-semibold text-white transition-colors disabled:opacity-70 ${
+        running ? 'bg-[#ff453a] hover:bg-[#ff5a50]' : 'bg-[#0a84ff] hover:bg-[#2b95ff]'
+      } ${compact ? '' : 'w-full'}`}
     >
-      <span aria-hidden className="text-[10px]">{running ? '■' : '▶'}</span>
+      <span aria-hidden className="text-[9px]">{running ? '■' : '▶'}</span>
       {running ? 'Stop' : 'Start'}
-      {!compact && <span className="ml-auto rounded-[4px] bg-white/20 px-1 py-px font-mono text-[10px] font-medium">⌃⌥F</span>}
+      {!compact && <span className="ml-auto rounded-[4px] bg-white/20 px-1.5 py-px font-mono text-[10px] font-medium">⌃⌥F</span>}
     </button>
   )
 }
@@ -490,21 +709,21 @@ function StartButton({ running, busy, onClick, compact }: { running: boolean; bu
 function Metric({ k, v }: { k: string; v: string }) {
   return (
     <div>
-      <dt className="text-[10px] text-muted">{k}</dt>
-      <dd className="font-semibold tnum">{v}</dd>
+      <dt className="text-[10px] text-white/55">{k}</dt>
+      <dd className="font-semibold text-white tnum">{v}</dd>
     </div>
   )
 }
 
 function SectionTitle({ children }: { children: React.ReactNode }) {
-  return <p className="mb-1.5 px-1 text-[11px] font-semibold text-muted">{children}</p>
+  return <p className="mb-1.5 px-1 text-[11.5px] font-semibold text-white/90">{children}</p>
 }
 
 function Group({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <div>
       <SectionTitle>{title}</SectionTitle>
-      <div className="divide-y divide-white/[0.06] rounded-[10px] border border-white/[0.06] bg-white/[0.03]">{children}</div>
+      <div className="divide-y divide-white/[0.08] rounded-[12px] border border-white/[0.08] bg-white/[0.045]">{children}</div>
     </div>
   )
 }
@@ -512,7 +731,7 @@ function Group({ title, children }: { title: string; children: React.ReactNode }
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
-      <span className="text-[12px]">{label}</span>
+      <span className="text-[12px] text-white">{label}</span>
       {children}
     </div>
   )
@@ -532,7 +751,7 @@ function MacSeg<T extends string>({
   disabled?: boolean
 }) {
   return (
-    <div role="radiogroup" aria-label={ariaLabel} className={`inline-flex rounded-[7px] bg-white/[0.07] p-0.5 ${disabled ? 'opacity-50' : ''}`}>
+    <div role="radiogroup" aria-label={ariaLabel} className={`inline-flex rounded-[8px] bg-white/[0.09] p-0.5 ${disabled ? 'opacity-50' : ''}`}>
       {options.map(([v, l]) => (
         <button
           key={v}
@@ -541,7 +760,9 @@ function MacSeg<T extends string>({
           aria-checked={value === v}
           disabled={disabled}
           onClick={() => onChange(v)}
-          className={`rounded-[5px] px-2 py-0.5 text-[11px] ${value === v ? 'bg-[#636366] text-white shadow-sm' : 'text-fg/80'}`}
+          className={`rounded-[6px] px-2.5 py-0.5 text-[11.5px] transition-colors ${
+            value === v ? 'bg-[#5c5c60] font-medium text-white shadow-sm' : 'text-white/75 hover:text-white'
+          }`}
         >
           {l}
         </button>
@@ -559,21 +780,21 @@ function PlayerWindow(props: {
   mode: GenMode
   src: number
   hz: number
-  stats: boolean
-  motionViz: boolean
-  halfRes: boolean
+  showHUD: boolean
+  hudStyle: HUDStyle
+  hudCorner: HUDCorner
+  renderScale: number
   reduced: boolean
   display: boolean
   out: number
   gen: number
   delay: number
 }) {
-  const { content, app, running, stats, display, src, out, gen, delay, mode } = props
+  const { content, app, running, showHUD, hudStyle, hudCorner, display, src, out, gen, delay, mode } = props
   const propsRef = useRef(props)
   propsRef.current = props
   const { ref, active } = useActive<HTMLDivElement>()
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const vecRef = useRef<HTMLCanvasElement | null>(null)
   const [scene, setScene] = useState<DemoScene | null>(null)
   const [usedFallback, setUsedFallback] = useState(false)
   const t = useRef(1.2)
@@ -588,7 +809,6 @@ function PlayerWindow(props: {
       let sc = await SCENES[content]()
       if (disposed) return sc.dispose()
       if (!sc.mount(c)) {
-        // No WebGL: fall back to the 2D film scene.
         sc.dispose()
         sc = await filmSceneFull()
         if (disposed || !sc.mount(c)) return sc.dispose()
@@ -622,7 +842,7 @@ function PlayerWindow(props: {
       if (!c || !box) return
       const w = box.clientWidth
       const h = box.clientHeight
-      const scale = p.halfRes ? 0.5 : 1
+      const scale = p.renderScale
       if (c.dataset.size !== `${w}x${h}x${scale}`) {
         c.dataset.size = `${w}x${h}x${scale}`
         scene.resize(w, h, (window.devicePixelRatio || 1) * scale)
@@ -632,23 +852,6 @@ function PlayerWindow(props: {
       const tShow = p.running && p.mode !== 'off' ? (target >= p.hz - 0.5 ? t.current : quantize(t.current, target)) : tSrc
       const v = { tCam: tShow, tContent: tSrc, tRaw: t.current, generated: tShow !== tSrc }
       scene.render({ left: v, right: v, splitPx: w, w, h, dpr: window.devicePixelRatio || 1, srcFps: p.src })
-      const vc = vecRef.current
-      if (vc) {
-        const g = vc.getContext('2d')
-        if (g) {
-          const d = Math.min(2, window.devicePixelRatio || 1)
-          if (vc.width !== Math.round(w * d)) {
-            vc.width = Math.round(w * d)
-            vc.height = Math.round(h * d)
-          }
-          g.setTransform(1, 0, 0, 1, 0, 0)
-          g.clearRect(0, 0, vc.width, vc.height)
-          if (p.motionViz && p.running && scene.vectors) {
-            g.setTransform(d, 0, 0, d, 0, 0)
-            drawArrows(g, scene.vectors(tSrc, tSrc + 1 / p.src, w, h))
-          }
-        }
-      }
     }
     const resize = new ResizeObserver(() => {
       cancelAnimationFrame(id)
@@ -661,6 +864,15 @@ function PlayerWindow(props: {
       cancelAnimationFrame(id)
     }
   }, [active, scene, ref])
+
+  const hudPos =
+    hudCorner === 'topLeft'
+      ? 'left-2 top-2'
+      : hudCorner === 'topRight'
+        ? 'right-2 top-2'
+        : hudCorner === 'bottomLeft'
+          ? 'bottom-2 left-2'
+          : 'bottom-2 right-2'
 
   return (
     <div
@@ -678,28 +890,28 @@ function PlayerWindow(props: {
       </div>
       <div ref={ref} className="relative aspect-[16/9] w-full">
         <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" aria-hidden />
-        <canvas ref={vecRef} className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden />
         {usedFallback && (
           <p className="pointer-events-none absolute left-2 top-2 max-w-[calc(100%-8.5rem)] rounded-[6px] bg-black/70 px-2 py-1 text-[10px] leading-tight text-white">
             Showing a movie scene because WebGL is unavailable.
           </p>
         )}
-        {stats && (
-          <div className="pointer-events-none absolute right-2 top-2 rounded-[6px] bg-black/70 px-2 py-1.5 font-mono text-[10px] leading-[1.5] text-white tnum">
+        {showHUD && (
+          <div className={`pointer-events-none absolute rounded-[6px] bg-black/70 px-2 py-1.5 font-mono text-[10px] leading-[1.5] text-white tnum ${hudPos}`}>
             {running ? (
-              <>
-                <div>src {src} · out {out}</div>
-                <div>gen {gen} · hold 0</div>
-                <div>glass {mode === 'off' ? '—' : `≈${delay} ms`}</div>
-              </>
+              hudStyle === 'detailed' ? (
+                <>
+                  <div>src {src} · out {out}</div>
+                  <div>gen {gen} · hold 0</div>
+                  <div>glass {mode === 'off' ? '—' : `≈${delay} ms`}</div>
+                </>
+              ) : (
+                <div>{out} fps</div>
+              )
             ) : (
               <div className="text-white/60">Midframe idle · {src} fps</div>
             )}
           </div>
         )}
-        <div className="pointer-events-none absolute bottom-2 left-2 rounded bg-black/60 px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.1em] text-white/80">
-          {running ? (mode === 'off' ? 'Passthrough' : 'Frame generation on') : 'Original'}
-        </div>
       </div>
     </div>
   )
@@ -707,14 +919,14 @@ function PlayerWindow(props: {
 
 function GameIcon() {
   return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
       <path d="M4.5 4h7A3.5 3.5 0 0 1 15 7.5v1.8a2.2 2.2 0 0 1-3.9 1.4L10 9.5H6l-1.1 1.2A2.2 2.2 0 0 1 1 9.3V7.5A3.5 3.5 0 0 1 4.5 4Zm-.2 2v1.1H3.2v.9h1.1v1.1h.9V8h1.1v-.9H5.2V6h-.9Zm6.8.4a.6.6 0 1 0 0 1.2.6.6 0 0 0 0-1.2Zm1.4 1.3a.6.6 0 1 0 0 1.2.6.6 0 0 0 0-1.2Z" />
     </svg>
   )
 }
 function SparkIcon() {
   return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
       <rect x="1" y="3.5" width="14" height="9.5" rx="1.6" fill="none" stroke="currentColor" strokeWidth="1.4" />
       <path d="M8 5.2 8.8 7.4 11 8.2 8.8 9 8 11.2 7.2 9 5 8.2 7.2 7.4Z" />
     </svg>
@@ -722,8 +934,72 @@ function SparkIcon() {
 }
 function FilmIcon() {
   return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
       <path d="M2 2.5h12v11H2zM3.2 3.7v1.4h1.4V3.7zm0 3.6v1.4h1.4V7.3zm0 3.6v1.4h1.4v-1.4zm8.2-7.2v1.4h1.4V3.7zm0 3.6v1.4h1.4V7.3zm0 3.6v1.4h1.4v-1.4zM5.8 3.7v8.6h4.4V3.7z" fillRule="evenodd" />
+    </svg>
+  )
+}
+function CheckCircleIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
+      <path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Zm3.1 4.9-3.6 3.7a.75.75 0 0 1-1.06 0L4.9 8.56a.75.75 0 1 1 1.06-1.06l1 1 3.08-3.16a.75.75 0 1 1 1.06 1.06Z" />
+    </svg>
+  )
+}
+function SlidersIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden>
+      <path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
+      <circle cx="5.5" cy="4" r="1.4" fill="currentColor" />
+      <circle cx="10.5" cy="8" r="1.4" fill="currentColor" />
+      <circle cx="6.5" cy="12" r="1.4" fill="currentColor" />
+    </svg>
+  )
+}
+function DisplayIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <rect x="1.8" y="2.8" width="12.4" height="8.4" rx="1.4" />
+      <path d="M5.5 13.4h5M8 11.2v2.2" />
+    </svg>
+  )
+}
+function KeyboardIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <rect x="1.5" y="3.8" width="13" height="8.4" rx="1.4" />
+      <path d="M4 6.8h.8M6.6 6.8h.8M9.2 6.8h.8M11.8 6.8h.4M4 9.5h8" />
+    </svg>
+  )
+}
+function InfoIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden>
+      <circle cx="8" cy="8" r="5.8" />
+      <path d="M8 7.5v3.3" />
+      <circle cx="8" cy="5.2" r="0.6" fill="currentColor" stroke="none" />
+    </svg>
+  )
+}
+function WindowIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden>
+      <rect x="1.8" y="3" width="12.4" height="10" rx="1.8" />
+      <path d="M1.8 6h12.4" />
+    </svg>
+  )
+}
+function RefreshIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M13 8a5 5 0 1 1-1.3-3.35M13 3.2v2.4h-2.4" />
+    </svg>
+  )
+}
+function BoltIcon() {
+  return (
+    <svg width="9" height="9" viewBox="0 0 12 12" fill="currentColor" aria-hidden>
+      <path d="M7.2 1 2.2 6.8H6L4.8 11l5-5.8H6L7.2 1Z" />
     </svg>
   )
 }

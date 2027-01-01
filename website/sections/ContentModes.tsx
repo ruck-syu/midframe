@@ -73,7 +73,7 @@ export function ContentModes() {
         pointerMode={scene === gameScene ? 'scene' : 'split'}
         defaultSplit={scene === animeScene ? 35 : scene === gameScene ? 40 : 50}
         defaultSourceFps={fps}
-        defaultMode={fps === 30 ? '2x' : 'auto'}
+        defaultMode={fps === 30 ? '3x' : 'auto'}
         sourceOptions={fps === 24 ? [24, 30] : undefined}
         aspect="2.55 / 1"
         viewportClassName={scene === gameScene ? 'cursor-grab active:cursor-grabbing' : 'cursor-ew-resize'}

@@ -319,7 +319,8 @@ summary:hover,
   background: var(--paper);
 }
 .option[aria-pressed='true'],
-.settings .seg label:has(input:checked) {
+.settings .seg label:has(input:checked),
+.settings .seg.seg-accent label:has(input:checked) {
   background: var(--plum);
   color: var(--paper);
 }

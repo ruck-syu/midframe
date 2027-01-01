@@ -6,20 +6,52 @@
       <stop offset="100%" stop-color="#151022" />
     </linearGradient>
     <radialGradient id="glow1" cx="0.82" cy="0.28" r="0.52">
-      <stop offset="0%" stop-color="#7953ff" stop-opacity="0.42" />
-      <stop offset="100%" stop-color="#7953ff" stop-opacity="0" />
+      <stop offset="0%" stop-color="#8860f4" stop-opacity="0.44" />
+      <stop offset="100%" stop-color="#8860f4" stop-opacity="0" />
     </radialGradient>
-    <radialGradient id="glow2" cx="0.72" cy="0.78" r="0.42">
-      <stop offset="0%" stop-color="#ff654e" stop-opacity="0.26" />
-      <stop offset="100%" stop-color="#ff654e" stop-opacity="0" />
+    <radialGradient id="glow2" cx="0.72" cy="0.72" r="0.44">
+      <stop offset="0%" stop-color="#58f8bf" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#58f8bf" stop-opacity="0" />
     </radialGradient>
     <radialGradient id="glow3" cx="0.18" cy="0.88" r="0.45">
-      <stop offset="0%" stop-color="#ffba39" stop-opacity="0.14" />
-      <stop offset="100%" stop-color="#ffba39" stop-opacity="0" />
+      <stop offset="0%" stop-color="#6336cc" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#6336cc" stop-opacity="0" />
     </radialGradient>
     <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
       <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#ffffff" stroke-opacity="0.035" stroke-width="1" />
     </pattern>
+    <linearGradient id="violet-face" x1="-60" y1="-188" x2="24" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#b497ff" />
+      <stop offset="100%" stop-color="#8a5cf0" />
+    </linearGradient>
+    <radialGradient id="violet-glow" cx="-90" cy="-165" r="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#d9c8ff" stop-opacity="0.44" />
+      <stop offset="100%" stop-color="#d9c8ff" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="mint-face" x1="-60" y1="-188" x2="24" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c6ffe0" />
+      <stop offset="100%" stop-color="#58f8bf" />
+    </linearGradient>
+    <radialGradient id="mint-glow" cx="-90" cy="-165" r="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e4fff0" stop-opacity="0.44" />
+      <stop offset="100%" stop-color="#e4fff0" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="tile-base" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c5aaff" />
+      <stop offset="50%" stop-color="#8860f4" />
+      <stop offset="100%" stop-color="#361072" />
+    </linearGradient>
+    <linearGradient id="tile-face" x1="420" y1="106" x2="604" y2="918" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9565ff" />
+      <stop offset="50%" stop-color="#6336cc" />
+      <stop offset="100%" stop-color="#44209f" />
+    </linearGradient>
+    <filter id="frame-shadow" x="-30%" y="-25%" width="160%" height="170%">
+      <feDropShadow dx="0" dy="18" stdDeviation="16" flood-color="#130734" flood-opacity="0.42" />
+    </filter>
+    <clipPath id="card-clip">
+      <rect x="-155" y="-188" width="310" height="376" rx="74" />
+    </clipPath>
   </defs>
 
   <!-- Base background -->
@@ -32,27 +64,75 @@
   <!-- Subtle outer frame -->
   <rect x="32" y="32" width="1136" height="566" rx="28" fill="none" stroke="#ffffff" stroke-opacity="0.09" stroke-width="1.5" />
 
-  <!-- Right-side stylized motion frames artwork -->
-  <g transform="translate(808 152) scale(0.92) skewX(-15)">
-    <!-- Trailing ghost frame outlines -->
-    <rect x="-42" y="128" width="170" height="228" rx="34" fill="none" stroke="#ffba39" stroke-opacity="0.18" stroke-width="2" />
-    <rect x="26" y="74" width="170" height="228" rx="34" fill="none" stroke="#ff654e" stroke-opacity="0.22" stroke-width="2" />
-    <!-- Primary three-frame brand mark scaled up -->
-    <rect x="10" y="95" width="150" height="210" rx="46" fill="#ffba39" />
-    <rect x="90" y="45" width="150" height="220" rx="46" fill="#ff654e" />
-    <rect x="170" y="-5" width="150" height="230" rx="46" fill="#7953ff" />
-    <!-- Subtle inner highlight sheen on front frame -->
-    <rect x="184" y="9" width="122" height="202" rx="36" fill="none" stroke="#ffffff" stroke-opacity="0.28" stroke-width="2" />
+  <!-- Right-side Midframe app icon artwork -->
+  <g transform="translate(724 105) scale(0.45) translate(-100 -100)">
+    <rect x="100" y="100" width="824" height="824" rx="190" fill="url(#tile-base)" />
+    <rect x="108" y="108" width="808" height="808" rx="184" fill="url(#tile-face)" />
+
+    <g transform="translate(352 596) matrix(1 0 -0.21 1 0 0)" filter="url(#frame-shadow)">
+      <rect x="-174" y="-207" width="348" height="414" rx="93" fill="#2a1c42" />
+      <rect x="-155" y="-171" width="310" height="376" rx="74" fill="#5428b8" />
+      <g clip-path="url(#card-clip)">
+        <rect x="-155" y="-188" width="310" height="376" rx="74" fill="url(#violet-face)" />
+        <rect x="-155" y="-188" width="310" height="376" rx="74" fill="url(#violet-glow)" />
+      </g>
+      <path d="M -130 -126 Q -122 -163 -81 -165" fill="none" stroke="#d9c8ff" stroke-opacity="0.92" stroke-width="14" stroke-linecap="round" />
+      <circle cx="-49.5" cy="-164.5" r="7.5" fill="#d9c8ff" fill-opacity="0.85" />
+    </g>
+
+    <g transform="translate(672 404) matrix(1 0 -0.21 1 0 0)" filter="url(#frame-shadow)">
+      <rect x="-174" y="-207" width="348" height="414" rx="93" fill="#2a1c42" />
+      <rect x="-155" y="-171" width="310" height="376" rx="74" fill="#5428b8" />
+      <g clip-path="url(#card-clip)">
+        <rect x="-155" y="-188" width="310" height="376" rx="74" fill="url(#violet-face)" />
+        <rect x="-155" y="-188" width="310" height="376" rx="74" fill="url(#violet-glow)" />
+      </g>
+      <path d="M -130 -126 Q -122 -163 -81 -165" fill="none" stroke="#d9c8ff" stroke-opacity="0.92" stroke-width="14" stroke-linecap="round" />
+      <circle cx="-49.5" cy="-164.5" r="7.5" fill="#d9c8ff" fill-opacity="0.85" />
+    </g>
+
+    <g transform="translate(512 500) matrix(1 0 -0.21 1 0 0)" filter="url(#frame-shadow)">
+      <rect x="-174" y="-207" width="348" height="414" rx="93" fill="#2a1c42" />
+      <rect x="-155" y="-171" width="310" height="376" rx="74" fill="#14b2a0" />
+      <g clip-path="url(#card-clip)">
+        <rect x="-155" y="-188" width="310" height="376" rx="74" fill="url(#mint-face)" />
+        <rect x="-155" y="-188" width="310" height="376" rx="74" fill="url(#mint-glow)" />
+      </g>
+      <path d="M -130 -126 Q -122 -163 -81 -165" fill="none" stroke="#e4fff0" stroke-opacity="0.92" stroke-width="14" stroke-linecap="round" />
+      <circle cx="-49.5" cy="-164.5" r="7.5" fill="#e4fff0" fill-opacity="0.85" />
+      <rect x="-76" y="-55" width="56" height="128" rx="28" fill="#e4fff0" fill-opacity="0.7" />
+      <rect x="-76" y="-60" width="56" height="128" rx="28" fill="#2a1c42" />
+      <rect x="-62" y="-45" width="17" height="26" rx="8.5" fill="#e4fff0" fill-opacity="0.94" />
+      <rect x="38" y="-55" width="56" height="128" rx="28" fill="#e4fff0" fill-opacity="0.7" />
+      <rect x="38" y="-60" width="56" height="128" rx="28" fill="#2a1c42" />
+      <rect x="52" y="-45" width="17" height="26" rx="8.5" fill="#e4fff0" fill-opacity="0.94" />
+    </g>
   </g>
 
   <!-- Brand badge top-left -->
-  <g transform="translate(88 96)">
-    <g transform="skewX(-15) translate(10 0)">
-      <rect y="12" width="18" height="25" rx="6" fill="#ffba39" />
-      <rect x="9.5" y="6" width="18" height="26" rx="6" fill="#ff654e" />
-      <rect x="19" width="18" height="27" rx="6" fill="#7953ff" />
+  <g transform="translate(88 92)">
+    <g transform="scale(0.056) translate(-118 -182)">
+      <g transform="translate(352 596) matrix(1 0 -0.21 1 0 0)">
+        <rect x="-174" y="-207" width="348" height="414" rx="93" fill="#2a1c42" />
+        <rect x="-155" y="-171" width="310" height="376" rx="74" fill="#5428b8" />
+        <rect x="-155" y="-188" width="310" height="376" rx="74" fill="url(#violet-face)" />
+      </g>
+      <g transform="translate(672 404) matrix(1 0 -0.21 1 0 0)">
+        <rect x="-174" y="-207" width="348" height="414" rx="93" fill="#2a1c42" />
+        <rect x="-155" y="-171" width="310" height="376" rx="74" fill="#5428b8" />
+        <rect x="-155" y="-188" width="310" height="376" rx="74" fill="url(#violet-face)" />
+      </g>
+      <g transform="translate(512 500) matrix(1 0 -0.21 1 0 0)">
+        <rect x="-174" y="-207" width="348" height="414" rx="93" fill="#2a1c42" />
+        <rect x="-155" y="-171" width="310" height="376" rx="74" fill="#14b2a0" />
+        <rect x="-155" y="-188" width="310" height="376" rx="74" fill="url(#mint-face)" />
+        <rect x="-76" y="-60" width="56" height="128" rx="28" fill="#2a1c42" />
+        <rect x="-62" y="-45" width="17" height="26" rx="8.5" fill="#e4fff0" fill-opacity="0.94" />
+        <rect x="38" y="-60" width="56" height="128" rx="28" fill="#2a1c42" />
+        <rect x="52" y="-45" width="17" height="26" rx="8.5" fill="#e4fff0" fill-opacity="0.94" />
+      </g>
     </g>
-    <text x="58" y="29" fill="#fff7e9" font-family="system-ui, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="30" font-weight="700" letter-spacing="-0.5">Midframe</text>
+    <text x="58" y="30" fill="#fff7e9" font-family="system-ui, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="30" font-weight="700" letter-spacing="-0.5">Midframe</text>
   </g>
 
   <!-- Main headline -->
@@ -70,11 +150,11 @@
     <text x="36" y="26" fill="#fff7e9" font-family="system-ui, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600">Apple Silicon</text>
 
     <rect x="192" y="0" width="154" height="40" rx="20" fill="#302345" stroke="#695a7e" stroke-opacity="0.7" stroke-width="1" />
-    <circle cx="214" cy="20" r="5" fill="#ffba39" />
+    <circle cx="214" cy="20" r="5" fill="#c4a8ff" />
     <text x="228" y="26" fill="#fff7e9" font-family="system-ui, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600">macOS 14+</text>
 
     <rect x="362" y="0" width="152" height="40" rx="20" fill="#302345" stroke="#695a7e" stroke-opacity="0.7" stroke-width="1" />
-    <circle cx="384" cy="20" r="5" fill="#ff654e" />
+    <circle cx="384" cy="20" r="5" fill="#8860f4" />
     <text x="398" y="26" fill="#fff7e9" font-family="system-ui, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600">Local only</text>
   </g>
 </svg>
